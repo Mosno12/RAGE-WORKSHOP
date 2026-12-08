@@ -1,0 +1,346 @@
+@import "tailwindcss";
+@import "@fontsource/outfit/500.css";
+@import "@fontsource/outfit/600.css";
+@import "@fontsource/outfit/700.css";
+@import "@fontsource/source-sans-3/400.css";
+@import "@fontsource/source-sans-3/600.css";
+@import "@fontsource/roboto-mono/400.css";
+@import "@fontsource/roboto-mono/500.css";
+@import "material-symbols/outlined.css";
+
+@theme {
+  --color-primary: var(--rw-primary);
+  --color-on-primary: var(--rw-on-primary);
+  --color-primary-container: var(--rw-primary-container);
+  --color-on-primary-container: var(--rw-on-primary-container);
+  --color-secondary: var(--rw-secondary);
+  --color-on-secondary: var(--rw-on-secondary);
+  --color-secondary-container: var(--rw-secondary-container);
+  --color-on-secondary-container: var(--rw-on-secondary-container);
+  --color-surface: var(--rw-surface);
+  --color-surface-container-lowest: var(--rw-surface-lowest);
+  --color-surface-container-low: var(--rw-surface-low);
+  --color-surface-container: var(--rw-surface-mid);
+  --color-surface-container-high: var(--rw-surface-high);
+  --color-surface-variant: var(--rw-surface-variant);
+  --color-on-surface: var(--rw-on-surface);
+  --color-on-surface-variant: var(--rw-on-surface-variant);
+  --color-outline: var(--rw-outline);
+  --color-outline-variant: var(--rw-outline-variant);
+  --color-success: var(--rw-success);
+  --color-success-container: var(--rw-success-container);
+  --color-on-success-container: var(--rw-on-success-container);
+  --color-warning: var(--rw-warning);
+  --color-warning-container: var(--rw-warning-container);
+  --color-on-warning-container: var(--rw-on-warning-container);
+  --color-error: var(--rw-error);
+  --color-error-container: var(--rw-error-container);
+  --color-on-error-container: var(--rw-on-error-container);
+
+  --font-display: "Outfit", sans-serif;
+  --font-headline: "Outfit", sans-serif;
+  --font-body: "Source Sans 3", sans-serif;
+  --font-label: "Source Sans 3", sans-serif;
+  --font-mono: "Roboto Mono", monospace;
+}
+
+/* =========================================================================
+   Vice Light
+   ========================================================================= */
+:root {
+  --rw-primary: #80008C;
+  --rw-on-primary: #FFFFFF;
+  --rw-primary-container: #A21CAF;
+  --rw-on-primary-container: #FFCAFB;
+  --rw-secondary: #006A63;
+  --rw-on-secondary: #FFFFFF;
+  --rw-secondary-container: #99EFE5;
+  --rw-on-secondary-container: #003733;
+
+  --rw-surface: #FBF9FC;
+  --rw-surface-lowest: #FFFFFF;
+  --rw-surface-low: #F5F3F6;
+  --rw-surface-mid: #EFEDF0;
+  --rw-surface-high: #E9E7EA;
+  --rw-surface-variant: #F3DCEE;
+  --rw-on-surface: #1B1B1E;
+  --rw-on-surface-variant: #524250;
+  --rw-outline: #847181;
+  --rw-outline-variant: #D6C0D2;
+
+  --rw-success: #146C43;
+  --rw-success-container: #D1FAE5;
+  --rw-on-success-container: #064E3B;
+  --rw-warning: #9A3412;
+  --rw-warning-container: #FFEDD5;
+  --rw-on-warning-container: #7C2D12;
+  --rw-error: #BA1A1A;
+  --rw-error-container: #FFDAD6;
+  --rw-on-error-container: #93000A;
+}
+
+/* Oceanic Teal Accent Skin (Light) */
+html.skin-oceanic-teal:not(.dark) {
+  --rw-primary: #006A63;
+  --rw-primary-container: #0F766E;
+  --rw-on-primary-container: #CCFBF1;
+  --rw-secondary: #80008C;
+  --rw-secondary-container: #F3DCEE;
+  --rw-on-secondary-container: #580060;
+  --rw-surface: #F7FBFA;
+  --rw-surface-low: #EEF5F4;
+  --rw-surface-mid: #E6F0EE;
+  --rw-surface-high: #DCEAE7;
+  --rw-surface-variant: #CCFBF1;
+  --rw-outline-variant: #B8D6D1;
+}
+
+/* =========================================================================
+   Night Studio (Deep Dark Theme)
+   ========================================================================= */
+html.dark {
+  --rw-primary: #E879F9;
+  --rw-on-primary: #1A061E;
+  --rw-primary-container: #A21CAF;
+  --rw-on-primary-container: #FFCAFB;
+  --rw-secondary: #2DD4BF;
+  --rw-on-secondary: #042F2E;
+  --rw-secondary-container: #0F3A37;
+  --rw-on-secondary-container: #99EFE5;
+
+  --rw-surface: #111115;
+  --rw-surface-lowest: #18181E;
+  --rw-surface-low: #1F1F27;
+  --rw-surface-mid: #262630;
+  --rw-surface-high: #2E2E3A;
+  --rw-surface-variant: #3A1F3E;
+  --rw-on-surface: #F3F1F6;
+  --rw-on-surface-variant: #B4AEB9;
+  --rw-outline: #6E6875;
+  --rw-outline-variant: #34323D;
+
+  --rw-success: #34D399;
+  --rw-success-container: #093824;
+  --rw-on-success-container: #A7F3D0;
+  --rw-warning: #FB923C;
+  --rw-warning-container: #431907;
+  --rw-on-warning-container: #FED7AA;
+  --rw-error: #F87171;
+  --rw-error-container: #4C1116;
+  --rw-on-error-container: #FFDAD6;
+}
+
+html.dark.skin-oceanic-teal {
+  --rw-primary: #2DD4BF;
+  --rw-on-primary: #042F2E;
+  --rw-primary-container: #0D9488;
+  --rw-secondary: #E879F9;
+  --rw-secondary-container: #3A1F3E;
+  --rw-on-secondary-container: #F5D0FE;
+}
+
+/* =========================================================================
+   Native Desktop Launcher Lockdown (No Browser Selection / Drag)
+   ========================================================================= */
+*, *::before, *::after {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+}
+
+html, body {
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--rw-surface);
+  color: var(--rw-on-surface);
+  font-family: "Source Sans 3", system-ui, sans-serif;
+  cursor: default;
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+              color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+#root {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Re-enable selection strictly inside explicit editable text inputs */
+input[type="text"],
+input[type="number"],
+input[type="search"],
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+button, a, select, label, [role="switch"] {
+  cursor: pointer;
+}
+
+button:disabled, select:disabled, input:disabled {
+  cursor: not-allowed;
+}
+
+/* Subtle tactile click feel on launcher buttons */
+button:not(:disabled):active {
+  transform: scale(0.985);
+}
+
+.material-symbols-outlined {
+  font-variation-settings: 'FILL' 0, 'wght' 500, 'GRAD' 0, 'opsz' 24;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  user-select: none;
+  vertical-align: middle;
+}
+
+.material-symbols-outlined.filled {
+  font-variation-settings: 'FILL' 1, 'wght' 500, 'GRAD' 0, 'opsz' 24;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* =========================================================================
+   Refined Launcher Motion System (Spring-Eased Desktop Transitions)
+   ========================================================================= */
+@keyframes rwViewIn {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.988);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes rwSlideDown {
+  0% {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.99);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes rwModalBackdrop {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes rwModalPop {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes rwToastPop {
+  0% {
+    opacity: 0;
+    transform: translateX(18px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes rwTooltipPop {
+  0% {
+    opacity: 0;
+    transform: translateY(4px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-panel-enter {
+  animation: rwViewIn 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-slide-down {
+  animation: rwSlideDown 250ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-modal-backdrop {
+  animation: rwModalBackdrop 200ms ease-out both;
+}
+
+.animate-modal-pop {
+  animation: rwModalPop 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-toast-enter {
+  animation: rwToastPop 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-tooltip-pop {
+  animation: rwTooltipPop 140ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Smooth hover lift for interactive cards */
+.rw-card-hover {
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+              border-color 160ms ease-out,
+              background-color 160ms ease-out,
+              box-shadow 180ms ease-out;
+}
+.rw-card-hover:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px -12px rgba(0, 0, 0, 0.28);
+}
+
+/* Custom Range Slider */
+input[type="range"].rw-slider {
+  accent-color: var(--rw-primary);
+}
+
+/* Clean Thin Desktop Scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--rw-outline-variant);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--rw-outline);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-panel-enter,
+  .animate-slide-down,
+  .animate-modal-backdrop,
+  .animate-modal-pop,
+  .animate-toast-enter,
+  .animate-tooltip-pop {
+    animation: none !important;
+  }
+  .rw-card-hover:hover,
+  button:not(:disabled):active {
+    transform: none !important;
+  }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+  }
+}

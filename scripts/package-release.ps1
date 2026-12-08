@@ -1,0 +1,92 @@
+param(
+    [string]$Version = "v1.0.0",
+    [string]$PortRoot = "D:\work\larp",
+    [string]$OutDir = "D:\work\rage-workshop\dist-release"
+)
+
+$ErrorActionPreference = "Stop"
+
+$LauncherExe = "D:\work\rage-workshop\src-tauri\target\release\rage-workshop.exe"
+$PortExe = Join-Path $PortRoot "target\release\rage-workshop-port.exe"
+
+if (-not (Test-Path -LiteralPath $LauncherExe)) {
+    throw "Launcher release binary not found: $LauncherExe. Run 'npx tauri build --no-bundle' first."
+}
+if (-not (Test-Path -LiteralPath $PortExe)) {
+    throw "Port release binary not found: $PortExe. Build rage-workshop-port.exe in $PortRoot first."
+}
+
+# Locate companion runtime directories (D3D12, dlss, fsr, shader-replace, controls.ini)
+$ReleaseDir = Join-Path $PortRoot "target\release"
+$FriendDir = Join-Path $PortRoot "target\dist\larp-v1.2.4-friend-pack"
+
+function Resolve-Companion([string]$Name) {
+    $c1 = Join-Path $ReleaseDir $Name
+    if (Test-Path -LiteralPath $c1) { return $c1 }
+    $c2 = Join-Path $FriendDir $Name
+    if (Test-Path -LiteralPath $c2) { return $c2 }
+    return $null
+}
+
+$D3D12Dir = Resolve-Companion "D3D12"
+$DlssDir = Resolve-Companion "dlss"
+$FsrDir = Resolve-Companion "fsr"
+$ShaderReplaceDir = Resolve-Companion "shader-replace"
+$ControlsIni = Resolve-Companion "controls.ini"
+
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+
+# 1. Copy standalone launcher binary for self-update & direct download
+$OutLauncher = Join-Path $OutDir "rage-workshop-launcher.exe"
+Copy-Item -LiteralPath $LauncherExe -Destination $OutLauncher -Force
+
+function New-ZipFromDir([string]$SourceDir, [string]$ZipPath) {
+    if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+    python -c "import os, zipfile, sys; src, dst = sys.argv[1], sys.argv[2]; zf = zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED, compresslevel=6); [zf.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), src).replace(os.sep, '/')) for r, _, fs in os.walk(src) for f in fs]; zf.close()" $SourceDir $ZipPath
+    if ($LASTEXITCODE -ne 0) { throw "Python zip creation failed for $ZipPath" }
+}
+
+$StageRoot = Join-Path $env:TEMP ("rw-release-stage-" + [guid]::NewGuid().ToString("N"))
+$FullStage = Join-Path $StageRoot "full"
+$UpdateStage = Join-Path $StageRoot "update"
+
+try {
+    # 2. Stage FULL package (first install: bin/rage-workshop-port.exe + DLLs + DLSS/FSR + shader-replace + controls.ini)
+    New-Item -ItemType Directory -Path (Join-Path $FullStage "bin") -Force | Out-Null
+    Copy-Item -LiteralPath $PortExe -Destination (Join-Path $FullStage "bin\rage-workshop-port.exe") -Force
+    if ($D3D12Dir) { Copy-Item -LiteralPath $D3D12Dir -Destination (Join-Path $FullStage "bin\D3D12") -Recurse -Force }
+    if ($DlssDir) { Copy-Item -LiteralPath $DlssDir -Destination (Join-Path $FullStage "bin\dlss") -Recurse -Force }
+    if ($FsrDir) { Copy-Item -LiteralPath $FsrDir -Destination (Join-Path $FullStage "bin\fsr") -Recurse -Force }
+    if ($ShaderReplaceDir) { Copy-Item -LiteralPath $ShaderReplaceDir -Destination (Join-Path $FullStage "bin\shader-replace") -Recurse -Force }
+    if ($ControlsIni) { Copy-Item -LiteralPath $ControlsIni -Destination (Join-Path $FullStage "controls.ini") -Force }
+
+    $OutFullZip = Join-Path $OutDir ("rage-workshop-port-" + $Version + "-windows-FULL.zip")
+    New-ZipFromDir $FullStage $OutFullZip
+
+    # 3. Stage UPDATE package (lightweight patch: bin/rage-workshop-port.exe + bin/shader-replace)
+    New-Item -ItemType Directory -Path (Join-Path $UpdateStage "bin") -Force | Out-Null
+    Copy-Item -LiteralPath $PortExe -Destination (Join-Path $UpdateStage "bin\rage-workshop-port.exe") -Force
+    if ($ShaderReplaceDir) { Copy-Item -LiteralPath $ShaderReplaceDir -Destination (Join-Path $UpdateStage "bin\shader-replace") -Recurse -Force }
+
+    $OutUpdateZip = Join-Path $OutDir ("rage-workshop-port-" + $Version + "-windows-UPDATE.zip")
+    New-ZipFromDir $UpdateStage $OutUpdateZip
+
+    # 4. Generate SHA256SUMS.txt
+    $Artifacts = @($OutLauncher, $OutFullZip, $OutUpdateZip)
+    $Lines = foreach ($f in $Artifacts) {
+        $hash = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $(Split-Path -Leaf $f)"
+    }
+    $OutSha = Join-Path $OutDir "SHA256SUMS.txt"
+    [System.IO.File]::WriteAllText($OutSha, ($Lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
+    Write-Output "=== Release $Version packaged cleanly in $OutDir ==="
+    foreach ($f in @($OutLauncher, $OutFullZip, $OutUpdateZip, $OutSha)) {
+        $item = Get-Item -LiteralPath $f
+        Write-Output ("  " + $item.Name + "  (" + [math]::Round($item.Length / 1MB, 2) + " MB)")
+    }
+} finally {
+    if (Test-Path -LiteralPath $StageRoot) {
+        Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

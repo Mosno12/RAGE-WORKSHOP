@@ -1,0 +1,754 @@
+mod config;
+mod configs;
+mod diagnostics;
+mod github;
+mod models;
+mod mods;
+mod runner;
+mod saves;
+mod vise;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use tauri::{AppHandle, Manager, State};
+
+use crate::models::{
+    CacheStatus, GithubCheckResponse, GithubInstallResult, IniEntry, IntegrityReport,
+    LaunchPresetInfo, LauncherConfig, LogFileInfo, ModEntry, ModInstallResult, NvProfileStatus,
+    PortDiskStatus, PortProfile, ProcessStatus, SavesOverview, ScanResult, SettingsIniDoc,
+    SettingsXmlDoc, SystemDiagnostics, ViseStatus, XmlParam,
+};
+use crate::runner::RunningGame;
+
+pub struct AppState {
+    pub config: Mutex<LauncherConfig>,
+    pub game: Arc<Mutex<RunningGame>>,
+}
+
+#[tauri::command]
+fn get_config(state: State<'_, AppState>) -> Result<LauncherConfig, String> {
+    let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn save_config_cmd(
+    state: State<'_, AppState>,
+    mut new_config: LauncherConfig,
+) -> Result<LauncherConfig, String> {
+    config::normalize_ports(&mut new_config);
+    config::save_config(&new_config)?;
+    config::sync_port_config_files(&new_config, "my-port");
+    config::sync_port_config_files(&new_config, "analog-port");
+    let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+    *guard = new_config.clone();
+    Ok(new_config)
+}
+
+#[tauri::command]
+fn get_presets() -> Vec<LaunchPresetInfo> {
+    config::builtin_presets()
+}
+
+#[tauri::command]
+fn get_default_storage_dir_cmd() -> String {
+    config::larp_local_dir().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+async fn run_diagnostics_cmd(state: State<'_, AppState>) -> Result<SystemDiagnostics, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    Ok(diagnostics::run_diagnostics(&cfg).await)
+}
+
+#[tauri::command]
+async fn scan_for_game_cmd(app: AppHandle, task_id: String) -> Result<ScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || diagnostics::scan_drives_for_game(&app, &task_id))
+        .await
+        .map_err(|e| format!("Scan task failed: {e}"))
+}
+
+#[tauri::command]
+fn check_integrity_cmd(state: State<'_, AppState>) -> Result<IntegrityReport, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    Ok(diagnostics::check_integrity(&cfg))
+}
+
+#[tauri::command]
+fn list_mods_cmd(state: State<'_, AppState>) -> Result<Vec<ModEntry>, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let dirs = mods::mod_search_dirs(&cfg);
+    Ok(mods::list_mods_in_dirs(&dirs))
+}
+
+#[tauri::command]
+fn get_mods_dir_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let dir = mods::primary_install_mods_dir(&cfg);
+    let _ = std::fs::create_dir_all(&dir);
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn toggle_mod_cmd(path: String) -> Result<ModEntry, String> {
+    mods::toggle_mod_file(&path)
+}
+
+#[tauri::command]
+fn delete_mod_cmd(path: String) -> Result<(), String> {
+    mods::delete_mod_file(&path)
+}
+
+#[tauri::command]
+async fn install_mod_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_path: String,
+    task_id: String,
+) -> Result<ModInstallResult, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::install_mod_with_events(&app, &cfg, &source_path, &task_id)
+    })
+    .await
+    .map_err(|e| format!("Mod install failed: {e}"))?
+}
+
+#[tauri::command]
+fn upsert_port_cmd(
+    state: State<'_, AppState>,
+    mut port: PortProfile,
+    set_active: bool,
+) -> Result<LauncherConfig, String> {
+    if port.id != "my-port" && port.id != "analog-port" {
+        return Err("Only the two official ports (RAGE Workshop & LarpCity) are supported.".into());
+    }
+    if port.shader_replace_dir.trim().is_empty() && !port.exe_path.trim().is_empty() {
+        port.shader_replace_dir = config::infer_shader_replace_dir(Path::new(port.exe_path.trim()));
+    }
+    let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+    if let Some(existing) = guard.ports.iter_mut().find(|p| p.id == port.id) {
+        *existing = port.clone();
+    }
+    if set_active {
+        guard.active_port_id = port.id.clone();
+    }
+    config::normalize_ports(&mut guard);
+    config::save_config(&guard)?;
+    config::sync_port_config_files(&guard, &port.id);
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn get_ports_disk_status_cmd(state: State<'_, AppState>) -> Result<Vec<PortDiskStatus>, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    Ok(cfg
+        .ports
+        .iter()
+        .map(|p| config::port_disk_status(&cfg, p))
+        .collect())
+}
+
+#[tauri::command]
+async fn install_or_update_port_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    port_id: String,
+    task_id: String,
+) -> Result<LauncherConfig, String> {
+    if port_id != "my-port" && port_id != "analog-port" {
+        return Err("Unsupported port id".into());
+    }
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let port = cfg
+        .ports
+        .iter()
+        .find(|p| p.id == port_id)
+        .ok_or_else(|| "Port profile not found".to_string())?
+        .clone();
+
+    let disk = config::port_disk_status(&cfg, &port);
+    let check = github::check_github_updates(
+        &port.github_repo,
+        &port.installed_version,
+        disk.installed && disk.managed,
+        env!("CARGO_PKG_VERSION"),
+        &cfg.github_token,
+    )
+    .await;
+
+    let rel = check.latest_release.ok_or_else(|| {
+        format!(
+            "No published release found on github.com/{} yet.",
+            port.github_repo
+        )
+    })?;
+    let asset = check.recommended_asset.ok_or_else(|| {
+        format!(
+            "No downloadable Windows .zip asset in release {} of {}.",
+            rel.tag_name, port.github_repo
+        )
+    })?;
+
+    let is_update = check.recommended_asset_mode == "update" && disk.installed && disk.managed;
+    let install_dir = config::managed_port_dir(&cfg, &port_id);
+    let downloads_dir = config::resolve_workshop_root(&cfg).join("downloads");
+
+    let res = github::download_and_install_release(
+        &app,
+        &install_dir,
+        &downloads_dir,
+        &rel.tag_name,
+        &asset.download_url,
+        &asset.name,
+        rel.sha256_asset_url.as_deref(),
+        is_update,
+        &cfg.github_token,
+        &task_id,
+    )
+    .await?;
+
+    let updated_cfg = {
+        let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        if let Some(p) = guard.ports.iter_mut().find(|p| p.id == port_id) {
+            p.installed_version = rel.tag_name;
+            p.install_dir = install_dir.to_string_lossy().to_string();
+            if let Some(ref exe) = res.exe_path {
+                p.exe_path = exe.clone();
+                let sr = config::infer_shader_replace_dir(Path::new(exe));
+                if !sr.is_empty() {
+                    p.shader_replace_dir = sr;
+                }
+            }
+        }
+        config::normalize_ports(&mut guard);
+        config::save_config(&guard)?;
+        config::sync_port_config_files(&guard, &port_id);
+        guard.clone()
+    };
+
+    Ok(updated_cfg)
+}
+
+#[tauri::command]
+fn uninstall_port_cmd(
+    state: State<'_, AppState>,
+    port_id: String,
+) -> Result<LauncherConfig, String> {
+    if port_id != "my-port" && port_id != "analog-port" {
+        return Err("Unsupported port id".into());
+    }
+    let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+    let managed_dir = config::managed_port_dir(&guard, &port_id);
+    // Safety guard: ONLY delete inside `<workshop_root>\ports\<slug>`
+    if managed_dir.is_dir() {
+        std::fs::remove_dir_all(&managed_dir)
+            .map_err(|e| format!("Failed to remove {}: {e}", managed_dir.display()))?;
+    }
+    if let Some(p) = guard.ports.iter_mut().find(|p| p.id == port_id) {
+        p.exe_path = String::new();
+        p.install_dir = String::new();
+        p.shader_replace_dir = String::new();
+        p.installed_version = "not-installed".into();
+    }
+    config::save_config(&guard)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn self_update_launcher_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_url: String,
+    asset_name: String,
+    sha256_asset_url: Option<String>,
+    task_id: String,
+) -> Result<(), String> {
+    let token = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.github_token.clone()
+    };
+    github::self_update_launcher(
+        &app,
+        &asset_url,
+        &asset_name,
+        sha256_asset_url.as_deref(),
+        &token,
+        &task_id,
+    )
+    .await
+}
+
+#[tauri::command]
+fn remove_port_cmd(state: State<'_, AppState>, port_id: String) -> Result<LauncherConfig, String> {
+    let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+    if guard.ports.iter().any(|p| p.id == port_id && p.is_builtin) {
+        return Err("Built-in port profiles cannot be deleted (you can edit their paths).".into());
+    }
+    guard.ports.retain(|p| p.id != port_id);
+    if guard.active_port_id == port_id {
+        if let Some(first) = guard.ports.first() {
+            guard.active_port_id = first.id.clone();
+        }
+    }
+    config::save_config(&guard)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn load_settings_xml_cmd(state: State<'_, AppState>) -> Result<SettingsXmlDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let path = configs::resolve_settings_xml_path(&cfg);
+    configs::load_settings_xml(&path)
+}
+
+#[tauri::command]
+fn save_settings_xml_params_cmd(
+    state: State<'_, AppState>,
+    params: Vec<XmlParam>,
+) -> Result<SettingsXmlDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let path = configs::resolve_settings_xml_path(&cfg);
+    configs::save_settings_xml_params(&path, &params, cfg.auto_backup)
+}
+
+#[tauri::command]
+fn save_settings_xml_raw_cmd(
+    state: State<'_, AppState>,
+    raw_xml: String,
+) -> Result<SettingsXmlDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let path = configs::resolve_settings_xml_path(&cfg);
+    configs::save_settings_xml_raw(&path, &raw_xml, cfg.auto_backup)
+}
+
+#[tauri::command]
+fn restore_settings_xml_backup_cmd(state: State<'_, AppState>) -> Result<SettingsXmlDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let path = configs::resolve_settings_xml_path(&cfg);
+    configs::restore_settings_xml_backup(&path)
+}
+
+#[tauri::command]
+fn load_settings_ini_cmd(state: State<'_, AppState>) -> Result<SettingsIniDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let path = configs::resolve_settings_ini_path(&cfg);
+    configs::load_settings_ini(&path)
+}
+
+#[tauri::command]
+fn save_settings_ini_cmd(
+    state: State<'_, AppState>,
+    entries: Vec<IniEntry>,
+) -> Result<SettingsIniDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let path = configs::resolve_settings_ini_path(&cfg);
+    configs::save_settings_ini(&path, &entries, cfg.auto_backup)
+}
+
+#[tauri::command]
+fn get_saves_overview_cmd(state: State<'_, AppState>) -> Result<SavesOverview, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    Ok(saves::get_saves_overview(&cfg))
+}
+
+#[tauri::command]
+async fn create_save_backup_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    label: Option<String>,
+    task_id: String,
+) -> Result<SavesOverview, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::create_save_backup_with_events(&app, &cfg, label.as_deref(), &task_id)
+    })
+    .await
+    .map_err(|e| format!("Backup failed: {e}"))?
+}
+
+#[tauri::command]
+async fn restore_save_backup_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_path: String,
+    is_import: bool,
+    task_id: String,
+) -> Result<SavesOverview, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let prefix = if is_import { "pre-import" } else { "pre-restore" };
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::restore_save_with_events(&app, &cfg, &source_path, prefix, &task_id)
+    })
+    .await
+    .map_err(|e| format!("Restore failed: {e}"))?
+}
+
+#[tauri::command]
+async fn check_github_updates_cmd(
+    state: State<'_, AppState>,
+    repo: Option<String>,
+    _channel: Option<String>,
+) -> Result<GithubCheckResponse, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let active_port = cfg.ports.iter().find(|p| p.id == cfg.active_port_id);
+    let eff_repo = repo
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| active_port.map(|p| p.github_repo.clone()))
+        .unwrap_or_else(|| "Mosno12/RAGE-WORKSHOP".into());
+    let installed_ver = active_port
+        .map(|p| p.installed_version.clone())
+        .unwrap_or_default();
+    let installed_on_disk = active_port
+        .map(|p| config::port_disk_status(&cfg, p).installed)
+        .unwrap_or(false);
+
+    Ok(github::check_github_updates(
+        &eff_repo,
+        &installed_ver,
+        installed_on_disk,
+        env!("CARGO_PKG_VERSION"),
+        &cfg.github_token,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn install_github_release_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    port_id: String,
+    tag_name: String,
+    asset_url: String,
+    asset_name: String,
+    sha256_asset_url: Option<String>,
+    task_id: String,
+) -> Result<GithubInstallResult, String> {
+    let (token, install_dir, downloads_dir, is_update) = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        let is_upd = asset_name.to_ascii_lowercase().contains("-update");
+        (
+            guard.github_token.clone(),
+            config::managed_port_dir(&guard, &port_id),
+            config::resolve_workshop_root(&guard).join("downloads"),
+            is_upd,
+        )
+    };
+    let res = github::download_and_install_release(
+        &app,
+        &install_dir,
+        &downloads_dir,
+        &tag_name,
+        &asset_url,
+        &asset_name,
+        sha256_asset_url.as_deref(),
+        is_update,
+        &token,
+        &task_id,
+    )
+    .await?;
+
+    if let Ok(mut guard) = state.config.lock() {
+        if let Some(port) = guard.ports.iter_mut().find(|p| p.id == port_id) {
+            port.installed_version = tag_name;
+            port.install_dir = install_dir.to_string_lossy().to_string();
+            if let Some(ref exe) = res.exe_path {
+                port.exe_path = exe.clone();
+                let sr = config::infer_shader_replace_dir(Path::new(exe));
+                if !sr.is_empty() {
+                    port.shader_replace_dir = sr;
+                }
+            }
+        }
+        let _ = config::save_config(&guard);
+        config::sync_port_config_files(&guard, &port_id);
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+fn launch_game_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ProcessStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    runner::launch_game(app, state.game.clone(), &cfg)
+}
+
+#[tauri::command]
+fn stop_game_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    runner::stop_game(state.game.clone())
+}
+
+#[tauri::command]
+fn get_process_status_cmd(state: State<'_, AppState>) -> Result<ProcessStatus, String> {
+    let mut guard = state.game.lock().map_err(|_| "Game state lock error".to_string())?;
+    Ok(guard.status())
+}
+
+#[tauri::command]
+fn get_cache_status_cmd(state: State<'_, AppState>) -> Result<CacheStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    Ok(runner::get_cache_status(&cfg))
+}
+
+#[tauri::command]
+async fn run_pack_cache_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let (exe, extra_env) = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        let exe = guard
+            .ports
+            .iter()
+            .find(|p| p.id == guard.active_port_id)
+            .map(|p| p.exe_path.clone())
+            .unwrap_or_default();
+        (exe, config::storage_env_pairs(&guard))
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        runner::run_larp_subcommand(Path::new(&exe), &["pack-cache"], &extra_env)
+    })
+    .await
+    .map_err(|e| format!("pack-cache task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_zip_logs_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let (exe, extra_env) = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        let exe = guard
+            .ports
+            .iter()
+            .find(|p| p.id == guard.active_port_id)
+            .map(|p| p.exe_path.clone())
+            .unwrap_or_default();
+        (exe, config::storage_env_pairs(&guard))
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        runner::run_larp_subcommand(Path::new(&exe), &["zip-logs"], &extra_env)
+    })
+    .await
+    .map_err(|e| format!("zip-logs task failed: {e}"))?
+}
+
+#[tauri::command]
+fn check_nv_profile_cmd(state: State<'_, AppState>) -> Result<NvProfileStatus, String> {
+    let exe = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard
+            .ports
+            .iter()
+            .find(|p| p.id == guard.active_port_id)
+            .map(|p| p.exe_path.clone())
+            .unwrap_or_default()
+    };
+    let is_nvidia = diagnostics::query_gpus()
+        .first()
+        .is_some_and(|g| g.vendor_id == 0x10DE);
+    Ok(runner::check_nv_profile_sync(&exe, is_nvidia))
+}
+
+#[tauri::command]
+fn apply_nv_profile_uac_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let exe = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard
+            .ports
+            .iter()
+            .find(|p| p.id == guard.active_port_id)
+            .map(|p| p.exe_path.clone())
+            .unwrap_or_default()
+    };
+    runner::apply_nv_profile_uac(&exe)
+}
+
+#[tauri::command]
+fn list_recent_logs_cmd(state: State<'_, AppState>) -> Result<Vec<LogFileInfo>, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    Ok(runner::list_recent_logs(&cfg))
+}
+
+#[tauri::command]
+async fn get_vise_status_cmd(state: State<'_, AppState>) -> Result<ViseStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    Ok(vise::get_vise_status(&cfg).await)
+}
+
+#[tauri::command]
+async fn install_vise_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<ViseStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    vise::install_vise_with_events(&app, &cfg, &task_id).await
+}
+
+#[tauri::command]
+fn uninstall_vise_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    vise::uninstall_vise(&cfg)
+}
+
+#[tauri::command]
+async fn install_100_save_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<SavesOverview, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    saves::install_100_percent_save_with_events(&app, &cfg, &task_id).await
+}
+
+#[tauri::command]
+fn read_log_tail_cmd(path: String, max_lines: Option<usize>) -> Result<String, String> {
+    runner::read_log_tail(&path, max_lines.unwrap_or(200))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let initial_cfg = config::load_config();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            #[cfg(windows)]
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.with_webview(|wv| unsafe {
+                    if let Ok(core) = wv.controller().CoreWebView2() {
+                        if let Ok(settings) = core.Settings() {
+                            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                            let _ = settings.SetIsZoomControlEnabled(false);
+                            let _ = settings.SetIsStatusBarEnabled(false);
+                            let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
+                        }
+                    }
+                });
+            }
+            Ok(())
+        })
+        .manage(AppState {
+            config: Mutex::new(initial_cfg),
+            game: Arc::new(Mutex::new(RunningGame::default())),
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config_cmd,
+            get_presets,
+            get_default_storage_dir_cmd,
+            run_diagnostics_cmd,
+            scan_for_game_cmd,
+            check_integrity_cmd,
+            list_mods_cmd,
+            get_mods_dir_cmd,
+            toggle_mod_cmd,
+            delete_mod_cmd,
+            install_mod_cmd,
+            get_vise_status_cmd,
+            install_vise_cmd,
+            uninstall_vise_cmd,
+            upsert_port_cmd,
+            remove_port_cmd,
+            get_ports_disk_status_cmd,
+            install_or_update_port_cmd,
+            uninstall_port_cmd,
+            self_update_launcher_cmd,
+            load_settings_xml_cmd,
+            save_settings_xml_params_cmd,
+            save_settings_xml_raw_cmd,
+            restore_settings_xml_backup_cmd,
+            load_settings_ini_cmd,
+            save_settings_ini_cmd,
+            get_saves_overview_cmd,
+            create_save_backup_cmd,
+            restore_save_backup_cmd,
+            install_100_save_cmd,
+            check_github_updates_cmd,
+            install_github_release_cmd,
+            launch_game_cmd,
+            stop_game_cmd,
+            get_process_status_cmd,
+            get_cache_status_cmd,
+            run_pack_cache_cmd,
+            run_zip_logs_cmd,
+            check_nv_profile_cmd,
+            apply_nv_profile_uac_cmd,
+            list_recent_logs_cmd,
+            read_log_tail_cmd,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running RAGE Workshop");
+}
