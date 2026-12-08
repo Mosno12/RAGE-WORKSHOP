@@ -203,7 +203,7 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
-        println!("settings       menu: menu file not written ({e})");
+        tracing::warn!("settings menu: menu file not written ({e})");
     }
 }
 
@@ -245,7 +245,7 @@ pub(super) fn set_see(s: &mut State, to: u8) {
 pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
     set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
-    println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
+    tracing::info!("settings menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
 
 /// The other style, kept in its file.
@@ -442,8 +442,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             } else {
                 match mouse::rebind_control(meta.key, vk) {
                     Ok((name, path)) => {
-                        println!(
-                            "controls       rebound {} -> {} (written to {})",
+                        tracing::info!(
+                            "controls: rebound {} -> {} (written to {})",
                             meta.key,
                             name,
                             path.display()
@@ -794,7 +794,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     };
     match res {
         Ok(msg) => {
-            println!("controls       menu: {msg}");
+            tracing::info!("controls menu: {msg}");
             s.menu.note = Some(msg);
         }
         Err(e) => {
@@ -907,8 +907,8 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
+    tracing::info!(
+        "settings menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
         opt.text(to)

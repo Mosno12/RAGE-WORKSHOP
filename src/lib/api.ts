@@ -51,8 +51,12 @@ export const api = {
     invoke<LauncherConfig>('upsert_port_cmd', { port, setActive }),
   removePort: (portId: string) => invoke<LauncherConfig>('remove_port_cmd', { portId }),
   getPortsDiskStatus: () => invoke<PortDiskStatus[]>('get_ports_disk_status_cmd'),
-  installOrUpdatePort: (portId: string, taskId: string) =>
-    invoke<LauncherConfig>('install_or_update_port_cmd', { portId, taskId }),
+  installOrUpdatePort: (portId: string, taskId: string, targetTag?: string | null) =>
+    invoke<LauncherConfig>('install_or_update_port_cmd', {
+      portId,
+      taskId,
+      targetTag: targetTag ?? null,
+    }),
   uninstallPort: (portId: string) =>
     invoke<LauncherConfig>('uninstall_port_cmd', { portId }),
   selfUpdateLauncher: (params: {
@@ -80,10 +84,11 @@ export const api = {
     invoke<SavesOverview>('restore_save_backup_cmd', { sourcePath, isImport, taskId }),
   install100Save: (taskId: string) => invoke<SavesOverview>('install_100_save_cmd', { taskId }),
 
-  checkGithubUpdates: (repo?: string, channel?: string) =>
+  checkGithubUpdates: (repo?: string, channel?: string, includePrereleases?: boolean) =>
     invoke<GithubCheckResponse>('check_github_updates_cmd', {
       repo: repo ?? null,
       channel: channel ?? null,
+      includePrereleases: includePrereleases ?? null,
     }),
   installGithubRelease: (params: {
     portId: string;
@@ -101,7 +106,8 @@ export const api = {
   runPackCache: () => invoke<string>('run_pack_cache_cmd'),
   runZipLogs: () => invoke<string>('run_zip_logs_cmd'),
   checkNvProfile: () => invoke<NvProfileStatus>('check_nv_profile_cmd'),
-  applyNvProfileUac: () => invoke<string>('apply_nv_profile_uac_cmd'),
+  applyNvProfileUac: (targetMb?: number) =>
+    invoke<string>('apply_nv_profile_uac_cmd', { targetMb: targetMb ?? null }),
   listRecentLogs: () => invoke<LogFileInfo[]>('list_recent_logs_cmd'),
   readLogTail: (path: string, maxLines = 250) =>
     invoke<string>('read_log_tail_cmd', { path, maxLines }),

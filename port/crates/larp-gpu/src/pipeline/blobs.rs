@@ -110,7 +110,7 @@ struct PackEntry {
 
 /// Read-only memory-mapped view of `blobs.pak` (zero-syscall concurrent reads)
 /// with `seek_read` fallback when `MapViewOfFile` is unavailable.
-struct MappedPack {
+pub(crate) struct MappedPack {
     _file: std::fs::File,
     mapping: windows_sys::Win32::Foundation::HANDLE,
     view: *const u8,
@@ -176,20 +176,52 @@ impl MappedPack {
     }
 
     #[inline]
-    fn slice(&self, offset: u64, len: u32) -> Option<&[u8]> {
+    fn slice_bounds(&self, offset: u64, len: u32) -> Option<(usize, usize)> {
         let start = usize::try_from(offset).ok()?;
-        let end = start.checked_add(len as usize)?;
+        let len = len as usize;
+        let end = start.checked_add(len)?;
         if end > self.len {
             return None;
         }
-        // SAFETY: `start..end` lies within the read-only mapped view `0..self.len`.
-        Some(unsafe { std::slice::from_raw_parts(self.view.add(start), len as usize) })
+        Some((start, len))
+    }
+
+    #[inline]
+    fn slice_at(&self, offset: usize, len: usize) -> &[u8] {
+        debug_assert!(offset.checked_add(len).is_some_and(|end| end <= self.len));
+        // SAFETY: `offset..offset + len` was validated against `0..self.len` via `slice_bounds`.
+        unsafe { std::slice::from_raw_parts(self.view.add(offset), len) }
+    }
+
+    #[inline]
+    fn slice(&self, offset: u64, len: u32) -> Option<&[u8]> {
+        let (start, len) = self.slice_bounds(offset, len)?;
+        Some(self.slice_at(start, len))
+    }
+}
+
+/// Advisory OS hint to fault a mapped PSO blob's pages into the working set in one
+/// batched I/O before handing the slice to `Create*PipelineState`.
+#[inline]
+fn prefetch_virtual_memory(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let entry = WIN32_MEMORY_RANGE_ENTRY {
+        VirtualAddress: bytes.as_ptr().cast_mut().cast(),
+        NumberOfBytes: bytes.len(),
+    };
+    // SAFETY: `bytes` is a live mapped slice for the duration of this advisory OS hint.
+    unsafe {
+        PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
     }
 }
 
 struct PackArchive {
     entries: HashMap<[u8; 16], PackEntry>,
-    mapped: Option<MappedPack>,
+    mapped: Option<Arc<MappedPack>>,
     data_path: PathBuf,
     data_len: u64,
 }
@@ -225,7 +257,7 @@ impl PackArchive {
         if entries.is_empty() {
             return None;
         }
-        let mapped = MappedPack::open(&data_path);
+        let mapped = MappedPack::open(&data_path).map(Arc::new);
         tracing::info!(
             folder = %dir.display(),
             entries = entries.len(),
@@ -247,13 +279,16 @@ impl PackArchive {
             return Some(Found::Damaged);
         }
         if let Some(mapped) = &self.mapped {
-            let Some(bytes) = mapped.slice(entry.offset, entry.len) else {
+            let Some((offset, len)) = mapped.slice_bounds(entry.offset, entry.len) else {
                 return Some(Found::Damaged);
             };
-            if verify_hash && blake3::hash(bytes).as_bytes()[..16] != entry.hash {
-                return Some(Found::Damaged);
+            if verify_hash {
+                let bytes = mapped.slice_at(offset, len);
+                if blake3::hash(bytes).as_bytes()[..16] != entry.hash {
+                    return Some(Found::Damaged);
+                }
             }
-            return Some(Found::Blob(Arc::from(bytes)));
+            return Some(Found::Mapped { pack: Arc::clone(mapped), offset, len });
         }
         use std::os::windows::fs::FileExt;
         let file = std::fs::File::open(&self.data_path).ok()?;
@@ -870,8 +905,8 @@ pub(crate) fn on_disk(name: &str) -> bool {
     store().is_some_and(|store| store.on_disk(name))
 }
 
-/// `make`'s result and whether it was passed over: with `warming`, a
-/// graphics or mesh pipeline [`pipeline`] is asked for on this thread
+/// `make`'s result and whether it was passed over: with `warming`, any
+/// graphics, mesh or compute pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
 /// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
@@ -920,13 +955,43 @@ fn note_in_play(from_blob: bool, driver: Duration) {
 }
 
 /// What [`read`] found for a pipeline.
-enum Found {
-    /// The host's blob.
+pub(crate) enum Found {
+    /// An owned host blob (from `pending`, loose file, or `seek_read` fallback).
     Blob(Arc<[u8]>),
+    /// Zero-copy slice directly into a memory-mapped `blobs.pak` archive.
+    Mapped { pack: Arc<MappedPack>, offset: usize, len: usize },
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
+}
+
+impl Found {
+    /// The cached blob bytes when present (`Blob` or zero-copy `Mapped`), else `None`.
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Found::Blob(blob) => Some(blob),
+            Found::Mapped { pack, offset, len } => Some(pack.slice_at(*offset, *len)),
+            Found::Absent | Found::Damaged => None,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Found {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes().unwrap_or(&[])
+    }
+}
+
+impl std::ops::Deref for Found {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_bytes().unwrap_or(&[])
+    }
 }
 
 /// The entry named `name`: in the writer's queue, in packed `blobs.pak`, in
@@ -1093,18 +1158,22 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
-        Found::Blob(blob) => {
+        found @ (Found::Blob(_) | Found::Mapped { .. }) => {
+            let blob: &[u8] = &found;
+            if matches!(found, Found::Mapped { .. }) {
+                prefetch_virtual_memory(blob);
+            }
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                create(Some(blob))
             };
             match made {
                 Ok(pso) => {
@@ -1599,4 +1668,92 @@ pub fn pack_cache_dir(dir: &Path) -> anyhow::Result<String> {
         "pipelines: packed {total_blobs} blobs ({:.1} MiB, {total_skipped} skipped) across {packed_dirs} dir(s) into blobs.pak",
         total_bytes as f64 / (1024.0 * 1024.0)
     ))
+}
+
+#[cfg(test)]
+mod zero_copy_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows::Win32::Foundation::E_ABORT;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp_blobs_{tag}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn warming_skips_compute_pipeline_already_on_disk() {
+        let root = temp_dir("warm_compute");
+        let id = WindowsIdentity { adapter: [7u8; 32], driver: 42, pix: false };
+        let store = Store::new(&root, Scope::NativeWindows(Some(id)), RETAINED_MB_DEFAULT << 20);
+        let key = "0123456789abcdef0123456789abcdef";
+        let payload = b"compute-pso-blob-bytes";
+
+        // Cold creation caches the compute blob in `pending` / on disk.
+        let cold = pipeline_in(
+            Some(&store),
+            key,
+            "compute",
+            |_| Ok(Arc::<[u8]>::from(&payload[..])),
+            |pso| Ok(pso.clone()),
+        );
+        assert!(cold.is_ok());
+        assert!(store.on_disk(key));
+
+        // Warming with `unless_on_disk(true, ...)` must skip compute PSOs in O(1) without calling `create`.
+        let (res, skipped) = unless_on_disk(true, || {
+            pipeline_in::<Arc<[u8]>>(
+                Some(&store),
+                key,
+                "compute",
+                |_| panic!("compute PSO already on disk must be skipped during WARMING"),
+                |pso| Ok(pso.clone()),
+            )
+        });
+        assert!(skipped);
+        assert_eq!(res.unwrap_err().code(), E_ABORT);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_archive_reads_zero_copy_mapped_slice() {
+        let dir = temp_dir("mmap_zero_copy");
+        let key = "fedcba9876543210fedcba9876543210";
+        let payload = b"zero-copy-mapped-pipeline-blob-payload-0123456789";
+
+        // Write a valid loose `VICBLOB1` entry and pack into `blobs.pak` + `blobs.idx`.
+        let loose = path_of(&dir, key);
+        std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        let mut raw = header(payload).to_vec();
+        raw.extend_from_slice(payload);
+        std::fs::write(&loose, &raw).unwrap();
+
+        let (count, bytes, skipped) = pack_one_blob_dir(&dir).expect("pack");
+        assert_eq!((count, bytes, skipped), (1, payload.len() as u64, 0));
+
+        let pack = PackArchive::open(&dir).expect("open pack");
+        let found = pack.read(key, true).expect("read mapped entry");
+        match &found {
+            Found::Mapped { pack: mapped, offset, len } => {
+                assert_eq!(*len, payload.len());
+                let slice: &[u8] = &found;
+                assert_eq!(slice, payload);
+                assert_eq!(found.as_bytes(), Some(&payload[..]));
+                assert_eq!(found.as_ref(), payload);
+                // Verify pointer points directly into `MappedPack::view` (zero heap copy).
+                let expected_ptr = unsafe { mapped.view.add(*offset) };
+                assert_eq!(slice.as_ptr(), expected_ptr);
+                prefetch_virtual_memory(slice);
+            }
+            _ => panic!("expected Found::Mapped zero-copy slice from mmap blobs.pak"),
+        }
+
+        drop(found);
+        drop(pack);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

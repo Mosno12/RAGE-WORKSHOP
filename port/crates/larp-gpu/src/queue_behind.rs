@@ -720,12 +720,19 @@ fn started() -> bool {
         }
         let worker = || {
             crate::host::frame_thread();
-            // SAFETY: raising our own submit worker thread priority to ABOVE_NORMAL.
+            // SAFETY: raising our own submit worker thread priority to at least
+            // ABOVE_NORMAL without clobbering a higher priority already set by
+            // `frame_thread()` (e.g. `LARP_FRAME_PRIORITY=highest` -> `+2`).
             unsafe {
                 use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    GetCurrentThread, GetThreadPriority, SetThreadPriority,
+                    THREAD_PRIORITY_ABOVE_NORMAL,
                 };
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                let thread = GetCurrentThread();
+                let cur = GetThreadPriority(thread);
+                if cur != i32::MAX && cur < THREAD_PRIORITY_ABOVE_NORMAL {
+                    SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+                }
             }
             ON_SUBMIT_THREAD.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));

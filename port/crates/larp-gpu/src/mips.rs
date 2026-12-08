@@ -226,7 +226,8 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use larp_core::fx::{FxHashMap, FxHashSet};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -363,7 +364,7 @@ struct Change {
     open: u32,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    done: FxHashSet<(u32, u32)>,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -579,8 +580,13 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// in the order queued.
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
-    /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// footprint of its bytes in `buffer`, with the RAII staging lease.
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        lease: crate::texevents::UploadLease,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -591,6 +597,21 @@ pub(crate) enum Op {
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
+
+impl Op {
+    /// Returns `(buffer, bytes)` only for an `Op::Upload` backed by a dedicated
+    /// one-shot upload buffer; returns `None` for pooled staging arenas or
+    /// non-upload ops so `Host::mips_send` skips `GetDesc().Width` + `retire_release`.
+    #[allow(dead_code)]
+    pub(crate) fn own_upload_buffer(&self) -> Option<(ID3D12Resource, usize)> {
+        match self {
+            Op::Upload { buffer, lease, .. } if lease.is_own() => {
+                Some((buffer.clone(), usize::try_from(lease.bytes()).unwrap_or(usize::MAX)))
+            }
+            _ => None,
+        }
+    }
+}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 static OPS_PENDING: AtomicBool = AtomicBool::new(false);
@@ -618,7 +639,34 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    take_in(&OPS_PENDING, &OPS)
+    let mut ops = take_in(&OPS_PENDING, &OPS);
+    if !ops.is_empty() {
+        let number = crate::host::started();
+        let mut arenas = Vec::new();
+        for op in &mut ops {
+            if let Op::Upload { lease, .. } = op
+                && let Some(arena) = lease.take_arena()
+            {
+                arenas.push(arena);
+            }
+        }
+        crate::texevents::mark_uploads_taken(&arenas, number);
+    }
+    ops
+}
+
+/// Offloads dropped `Arc<Hosted>` batches to `larp-reaper` in a single
+/// `host::retire_release` call instead of dropping each `Hosted` inline on
+/// title/worker/submit threads.
+fn retire_dropped_hosted(dropped: Vec<Arc<Hosted>>) {
+    if dropped.is_empty() {
+        return;
+    }
+    let bytes = dropped
+        .iter()
+        .filter_map(|h| h.bytes())
+        .fold(0usize, |acc, b| acc.saturating_add(usize::try_from(b).unwrap_or(usize::MAX)));
+    crate::host::retire_release(bytes, dropped);
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -675,7 +723,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), p
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: FxHashSet::default(),
         name,
         found,
         found_hashes,
@@ -719,7 +767,8 @@ pub fn hand_out(range: &Range) -> u64 {
         let (handle, overflow) = insert(m, record, &mut dropped);
         (handle, overflow, dropped)
     });
-    drop((overflow, dropped));
+    drop(overflow);
+    retire_dropped_hosted(dropped);
     handle
 }
 
@@ -922,7 +971,7 @@ pub fn issued(handle: u64) {
         advance(&mut m.store, handle, r, &mut dropped);
         dropped
     });
-    drop(dropped);
+    retire_dropped_hosted(dropped);
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -959,7 +1008,8 @@ pub fn release(handle: u64) {
         }
         (free(m, handle), dropped)
     });
-    drop((old, dropped));
+    drop(old);
+    retire_dropped_hosted(dropped);
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
@@ -1180,7 +1230,7 @@ pub fn landed(into: Destination, ok: bool) {
         advance(&mut m.store, handle, r, &mut dropped);
         (None, dropped)
     });
-    drop(early_dropped);
+    retire_dropped_hosted(early_dropped);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
@@ -1254,7 +1304,7 @@ pub fn landed(into: Destination, ok: bool) {
         advance(&mut m.store, handle, r, &mut dropped);
         dropped
     });
-    drop(dropped);
+    retire_dropped_hosted(dropped);
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1463,7 +1513,7 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let Some((buffer, at, data, lease)) = crate::texevents::upload_memory_leased(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -1520,7 +1570,7 @@ fn detile(
         if crate::perf_flags::opt_tex_workers() {
             let _ = hosted.texture(crate::texevents::Maker::Thread);
         }
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, lease });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
@@ -1739,7 +1789,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
-    by_name: HashMap<Name, Stored>,
+    by_name: FxHashMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1757,8 +1807,16 @@ struct Store {
     pressure_mode: bool,
     /// Whether the card's memory was at/over target (or unreported) at that look.
     over_target: bool,
-    /// Whether the card's memory was at/over `hard_ceiling` (emergency full drain).
+    /// Whether the card's memory was at/over `hard_ceiling`.
     critical: bool,
+    /// Whether `f.used` was within `PAGING_STALL_SYSTEM_FLOOR` (`256 MiB`) of
+    /// DXGI `f.system` (or no budget was reported) so evictions are unbounded.
+    near_system_wall: bool,
+    /// Whether `cardmem::in_paging_stall()` was active at the last frame look.
+    in_paging_stall: bool,
+    /// Bytes evicted during the current frame (`self.looked`) so large contractions
+    /// drain smoothly (`<= 24–32 MiB/frame`) instead of spiking one frame.
+    frame_evicted_bytes: u64,
 }
 
 /// Lock-free mirrors of `Store`'s kept-side state so `mips::submission()` and
@@ -1768,6 +1826,10 @@ static KEPT_COUNT: AtomicU64 = AtomicU64::new(0);
 static KEPT_BYTES_ATOMIC: AtomicU64 = AtomicU64::new(0);
 static STORE_LOOKED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static STORE_LIMIT: AtomicU64 = AtomicU64::new(0);
+/// Frame in which `Store::trim` already reached its per-frame eviction byte cap
+/// (while neither `near_system_wall` nor `in_paging_stall` was active), letting
+/// remaining `mips::submission()` calls in the same frame skip locking `MIPS`.
+static STORE_BUDGET_DONE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Lightweight always-on kept-mip hit/miss/saved-read counters surfaced in
 /// `hostmem::line()` (including release builds).
@@ -1786,6 +1848,19 @@ impl Store {
     fn sync_atomics(&self) {
         KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
         KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
+    }
+
+    #[inline]
+    fn sync_budget_done(&self, frame: u64, byte_budget: u64) {
+        if !self.near_system_wall
+            && !self.in_paging_stall
+            && byte_budget < u64::MAX
+            && self.frame_evicted_bytes >= byte_budget
+        {
+            STORE_BUDGET_DONE_FRAME.store(frame, Release);
+        } else if STORE_BUDGET_DONE_FRAME.load(Relaxed) == frame {
+            STORE_BUDGET_DONE_FRAME.store(u64::MAX, Release);
+        }
     }
 
     /// The texture of `name` for a change of a handle of description `key`
@@ -1900,17 +1975,33 @@ impl Store {
         }
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
-            let cap_evicts = if self.critical {
+            if crate::cardmem::in_paging_stall() {
+                self.in_paging_stall = true;
+            }
+            if crate::cardmem::figures()
+                .is_some_and(|f| f.used.saturating_add(PAGING_STALL_SYSTEM_FLOOR) >= f.system)
+            {
+                self.near_system_wall = true;
+            }
+            let cap_evicts = if self.near_system_wall {
                 usize::MAX
-            } else if self.over_target {
+            } else if self.critical || self.in_paging_stall || self.over_target {
                 max_evicts.saturating_mul(4)
             } else {
                 max_evicts
             };
-            self.trim_to_limit(frame, dropped, self.pressure_mode, cap_evicts);
+            let byte_budget = frame_evict_byte_budget(
+                self.near_system_wall,
+                self.over_target,
+                self.critical,
+                self.in_paging_stall,
+            );
+            self.trim_to_limit(frame, dropped, self.pressure_mode, cap_evicts, byte_budget);
+            self.sync_budget_done(frame, byte_budget);
             return;
         }
         self.looked = Some(frame);
+        self.frame_evicted_bytes = 0;
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
@@ -1923,8 +2014,11 @@ impl Store {
             self.pressure_mode = self.limit == 0;
             self.over_target = self.limit == 0;
             self.critical = self.limit == 0;
+            self.near_system_wall = self.limit == 0;
+            self.in_paging_stall = false;
             STORE_LIMIT.store(self.limit, Relaxed);
-            self.trim_to_limit(frame, dropped, self.pressure_mode, usize::MAX);
+            self.trim_to_limit(frame, dropped, self.pressure_mode, usize::MAX, u64::MAX);
+            STORE_BUDGET_DONE_FRAME.store(u64::MAX, Release);
             STORE_LOOKED_FRAME.store(frame, Release);
             return;
         };
@@ -1959,37 +2053,58 @@ impl Store {
         self.limit = new_limit;
         self.over_target = f.used >= f.target();
         self.critical = f.used >= f.hard_ceiling();
+        self.near_system_wall = f.used.saturating_add(PAGING_STALL_SYSTEM_FLOOR) >= f.system;
+        self.in_paging_stall = in_paging_stall;
         self.pressure_mode = self.over_target || f.target().saturating_sub(f.used) < eff_reserve;
         STORE_LIMIT.store(self.limit, Relaxed);
-        let cap_evicts = if self.critical {
+        let cap_evicts = if self.near_system_wall {
             usize::MAX
-        } else if self.over_target {
+        } else if self.critical || self.in_paging_stall || self.over_target {
             max_evicts.saturating_mul(4)
         } else {
             max_evicts
         };
-        let mut evicted = self.trim_to_limit(frame, dropped, self.pressure_mode, cap_evicts);
+        let byte_budget = frame_evict_byte_budget(
+            self.near_system_wall,
+            self.over_target,
+            self.critical,
+            self.in_paging_stall,
+        );
+        let mut evicted = self.trim_to_limit(frame, dropped, self.pressure_mode, cap_evicts, byte_budget);
         if (!tuned || cap.is_some()) && texheap.is_some() {
             let going: u64 = self.going.iter().map(|g| g.2).sum();
             let asked = f.used.saturating_add(eff_reserve).saturating_sub(f.target());
             if asked > 0 {
                 let mut free = texheap_free + going;
-                while free < asked && evicted < cap_evicts {
+                while free < asked && evicted < cap_evicts && self.frame_evicted_bytes < byte_budget {
                     let Some(bytes) = self.drop_oldest(frame, dropped, true) else { break };
+                    self.frame_evicted_bytes = self.frame_evicted_bytes.saturating_add(bytes);
                     free += bytes;
                     evicted += 1;
                 }
             }
         }
+        self.sync_budget_done(frame, byte_budget);
         STORE_LOOKED_FRAME.store(frame, Release);
     }
 
-    fn trim_to_limit(&mut self, frame: u64, dropped: &mut Vec<Arc<Hosted>>, for_pressure: bool, max_evicts: usize) -> usize {
+    fn trim_to_limit(
+        &mut self,
+        frame: u64,
+        dropped: &mut Vec<Arc<Hosted>>,
+        for_pressure: bool,
+        max_evicts: usize,
+        byte_budget: u64,
+    ) -> usize {
         let mut evicted = 0usize;
-        while evicted < max_evicts && (self.limit == 0 || self.kept_bytes > self.limit) {
-            if self.drop_oldest(frame, dropped, for_pressure).is_none() {
+        while evicted < max_evicts
+            && self.frame_evicted_bytes < byte_budget
+            && (self.limit == 0 || self.kept_bytes > self.limit)
+        {
+            let Some(bytes) = self.drop_oldest(frame, dropped, for_pressure) else {
                 break;
-            }
+            };
+            self.frame_evicted_bytes = self.frame_evicted_bytes.saturating_add(bytes);
             evicted += 1;
         }
         evicted
@@ -2029,12 +2144,35 @@ const KEPT_LIMIT_HYSTERESIS: u64 = 32 << 20;
 /// Hysteresis deadband inside the pressure zone (`[target - soft_reserve .. hard_ceiling]`)
 /// so small per-frame DXGI `used` / `texheap_free` fluctuations never re-trigger
 /// kept-texture eviction storms.
-const PRESSURE_HYSTERESIS: u64 = 32 << 20;
+const PRESSURE_HYSTERESIS: u64 = 64 << 20;
 
 /// Minimum frames between non-emergency `dynamic_kept_limit` changes inside
 /// `[target - soft_reserve .. hard_ceiling]` while `texheap_free` already exceeds
 /// [`ZERO_GROWTH_REAP_RESERVE`] (`64 MiB`).
-const KEPT_LIMIT_COOLDOWN_FRAMES: u64 = 30;
+const KEPT_LIMIT_COOLDOWN_FRAMES: u64 = 90;
+
+/// Hot-mip floor preserved inside already-committed `texheap` holes during a
+/// paging stall while `f.used + PAGING_STALL_SYSTEM_FLOOR < f.system`, avoiding
+/// a nuclear 0-byte drop (4,800+ textures evicted in 1 frame -> CPU detile spiral).
+const PAGING_STALL_HOT_FLOOR: u64 = 80 << 20;
+/// Headroom below raw DXGI `f.system` required before preserving
+/// [`PAGING_STALL_HOT_FLOOR`] or budgeting per-frame evictions.
+const PAGING_STALL_SYSTEM_FLOOR: u64 = 256 << 20;
+/// Per-frame eviction byte budgets so contractions drain smoothly without
+/// single-frame stalls unless within `256 MiB` of DXGI `f.system`.
+const FRAME_EVICT_BUDGET_NORMAL: u64 = 24 << 20;
+const FRAME_EVICT_BUDGET_PRESSURE: u64 = 32 << 20;
+
+#[inline]
+fn frame_evict_byte_budget(near_system_wall: bool, over_target: bool, critical: bool, in_paging_stall: bool) -> u64 {
+    if near_system_wall {
+        u64::MAX
+    } else if critical || in_paging_stall || over_target {
+        FRAME_EVICT_BUDGET_PRESSURE
+    } else {
+        FRAME_EVICT_BUDGET_NORMAL
+    }
+}
 
 /// Soft pressure reserve below `target` for `dynamic_kept_limit`: `1/2` of
 /// `Figures::reserve()`, clamped to `160..=224 MiB` (`0` if `reserve == 0`).
@@ -2146,16 +2284,24 @@ fn dynamic_kept_limit_with_cooldown(
     }
     let target = f.target();
     let hard = f.hard_ceiling();
-    let allow_zero_growth =
-        texheap_active && !in_paging_stall && f.used.saturating_add(SYSTEM_HEADROOM_FLOOR) < f.system;
-    if in_paging_stall
-        || f.used.saturating_add(SYSTEM_HEADROOM_FLOOR) >= f.system
-        || (!texheap_active && f.used >= target)
-        || (f.used >= hard && !allow_zero_growth)
-    {
+    let max_kept = max_override.unwrap_or_else(|| default_kept_max(f.budget, target));
+    if f.used.saturating_add(SYSTEM_HEADROOM_FLOOR) >= f.system || (!texheap_active && f.used >= target) {
         return 0;
     }
-    let max_kept = max_override.unwrap_or_else(|| default_kept_max(f.budget, target));
+    if in_paging_stall {
+        if !texheap_active || f.used.saturating_add(PAGING_STALL_SYSTEM_FLOOR) >= f.system {
+            return 0;
+        }
+        return kept_bytes
+            .saturating_add(texheap_free)
+            .saturating_sub(ZERO_GROWTH_REAP_RESERVE)
+            .min(PAGING_STALL_HOT_FLOOR)
+            .min(max_kept);
+    }
+    let allow_zero_growth = texheap_active && f.used.saturating_add(SYSTEM_HEADROOM_FLOOR) < f.system;
+    if f.used >= hard && !allow_zero_growth {
+        return 0;
+    }
     let soft = soft_reserve(f.reserve());
     if f.used >= target.saturating_sub(soft) || soft == 0 {
         let asked = f.used.saturating_add(soft).saturating_sub(target);
@@ -2178,11 +2324,12 @@ fn dynamic_kept_limit_with_cooldown(
                 };
                 linear_limit.max(zero_growth_holes).min(max_kept)
             } else {
-                let hole_reuse = if texheap_free >= asked {
-                    kept_bytes.saturating_add(texheap_free - asked)
-                } else {
-                    0
-                };
+                // Continuous, conservation-invariant hole reuse with zero cliff at
+                // `texheap_free == asked` and zero ratchet when `texheap_free == 0`.
+                let hole_reuse = kept_bytes
+                    .saturating_add(texheap_free)
+                    .saturating_sub(asked)
+                    .min(linear_limit.saturating_add(texheap_free));
                 linear_limit.max(hole_reuse).min(max_kept)
             };
             if desired == 0 {
@@ -2388,8 +2535,15 @@ mod kept_cap_tests {
         // At `hard` with `in_paging_stall == false` and >192 MiB below `system`, caps at 224 MiB zero-growth hole reuse.
         let at_hard = Figures { budget, system: budget, used: hard };
         assert_eq!(dynamic_kept_limit(at_hard, base, 512 * MIB, 739 * MIB, true, 512 * MIB, false, true, None, false), 224 * MIB);
-        // In paging stall OR within 192 MiB of raw DXGI `system`: immediate drain to 0.
-        assert_eq!(dynamic_kept_limit(at_hard, base, 512 * MIB, 739 * MIB, true, 512 * MIB, false, true, None, true), 0);
+        // In paging stall with >256 MiB below DXGI `system`: preserves the 80 MiB hot floor
+        // in already-committed holes instead of nuclear 0; within 256 MiB of `system` (or 192 MiB
+        // outside stall): drains immediately to 0.
+        assert_eq!(
+            dynamic_kept_limit(at_hard, base, 512 * MIB, 739 * MIB, true, 512 * MIB, false, true, None, true),
+            super::PAGING_STALL_HOT_FLOOR
+        );
+        let near_wall_stall = Figures { budget, system: budget, used: budget - super::PAGING_STALL_SYSTEM_FLOOR };
+        assert_eq!(dynamic_kept_limit(near_wall_stall, base, 512 * MIB, 739 * MIB, true, 512 * MIB, false, true, None, true), 0);
         let near_system = Figures { budget, system: budget, used: budget - 192 * MIB };
         assert_eq!(dynamic_kept_limit(near_system, base, 512 * MIB, 739 * MIB, true, 512 * MIB, false, true, None, false), 0);
     }
@@ -2440,9 +2594,15 @@ mod kept_cap_tests {
             0
         );
 
-        // Immediately drops to 0 during a paging stall OR when within 192 MiB of raw DXGI `system`.
+        // During a paging stall well below DXGI `system`: contracts to the 80 MiB hot floor
+        // instead of nuclear 0; within 256 MiB of `system` during stall or 192 MiB normally: 0.
         assert_eq!(
             dynamic_kept_limit(f_past_hard, base, 224 * MIB, 350 * MIB, true, 224 * MIB, false, true, None, true),
+            super::PAGING_STALL_HOT_FLOOR
+        );
+        let f_near_wall_stall = Figures { budget, system, used: system - super::PAGING_STALL_SYSTEM_FLOOR };
+        assert_eq!(
+            dynamic_kept_limit(f_near_wall_stall, base, 224 * MIB, 350 * MIB, true, 224 * MIB, false, true, None, true),
             0
         );
         let f_near_sys = Figures { budget, system, used: system - 192 * MIB };
@@ -2492,9 +2652,13 @@ mod kept_cap_tests {
             lim_no_free
         );
 
-        // At hard_ceiling during paging stall OR within 192 MiB of `system`: immediately returns 0.
+        // At hard_ceiling during paging stall with >256 MiB below `system`: hot floor (80 MiB);
+        // within 192 MiB of `system`: immediately returns 0.
         let at_hard = Figures { budget, system: budget, used: hard };
-        assert_eq!(dynamic_kept_limit(at_hard, base, kept, 560 * MIB, true, 512 * MIB, false, true, None, true), 0);
+        assert_eq!(
+            dynamic_kept_limit(at_hard, base, kept, 560 * MIB, true, 512 * MIB, false, true, None, true),
+            super::PAGING_STALL_HOT_FLOOR
+        );
         let over_hard = Figures { budget, system: budget, used: hard + 100 * MIB };
         assert_eq!(dynamic_kept_limit(over_hard, base, kept, 560 * MIB, true, 512 * MIB, false, true, None, false), 0);
     }
@@ -2536,7 +2700,7 @@ mod kept_cap_tests {
         assert!(lim_mid < lim && lim_mid > lim_low);
         assert_eq!(
             dynamic_kept_limit(Figures { budget, system: budget, used: hard }, base, lim, 246 * MIB, true, lim, false, true, None, true),
-            0
+            super::PAGING_STALL_HOT_FLOOR
         );
     }
 
@@ -2562,10 +2726,14 @@ mod kept_cap_tests {
         // Even huge texheap_free never exceeds the 512 MiB cap on 8 GB cards.
         assert_eq!(dynamic_kept_limit(f, base, 277 * MIB, 1200 * MIB, true, 0, false, true, None, false), 512 * MIB);
 
-        // During a paging stall or within 192 MiB of `system`, texheap_free is ignored and kept drains immediately to 0.
+        // During a paging stall with >256 MiB below `system`: preserves 80 MiB hot floor;
+        // within 192 MiB of `system`: drains immediately to 0.
         let hard = f.hard_ceiling();
         let at_hard = Figures { budget, system: budget, used: hard };
-        assert_eq!(dynamic_kept_limit(at_hard, base, 263 * MIB, 389 * MIB, true, lim, false, true, None, true), 0);
+        assert_eq!(
+            dynamic_kept_limit(at_hard, base, 263 * MIB, 389 * MIB, true, lim, false, true, None, true),
+            super::PAGING_STALL_HOT_FLOOR
+        );
         let near_sys = Figures { budget, system: budget, used: budget - 192 * MIB };
         assert_eq!(dynamic_kept_limit(near_sys, base, 263 * MIB, 389 * MIB, true, lim, false, true, None, false), 0);
     }
@@ -2599,9 +2767,13 @@ mod kept_cap_tests {
         assert!(lim_p >= 300 * MIB && lim_p < 400 * MIB, "got {} MiB", lim_p >> 20);
         assert_eq!(dynamic_kept_limit(mid_p, base, lim_p, 0, true, lim_p, false, true, None, false), lim_p);
 
-        // At hard_ceiling during paging stall or near `system`: bypasses hysteresis and immediately drains to 0.
+        // At hard_ceiling during paging stall with >256 MiB below `system`: bypasses hysteresis to hot floor (80 MiB);
+        // near `system`: drains immediately to 0.
         let at_hard = Figures { budget, system: budget, used: hard };
-        assert_eq!(dynamic_kept_limit(at_hard, base, 200 * MIB, 0, true, lim_a, false, true, None, true), 0);
+        assert_eq!(
+            dynamic_kept_limit(at_hard, base, 200 * MIB, 0, true, lim_a, false, true, None, true),
+            super::PAGING_STALL_HOT_FLOOR
+        );
         let over = Figures { budget, system: budget, used: hard + 200 * MIB };
         assert_eq!(dynamic_kept_limit(over, base, 200 * MIB, 0, true, lim_a, false, true, None, false), 0);
     }
@@ -2719,7 +2891,8 @@ mod kept_cap_tests {
             assert_eq!(next, settled);
         }
 
-        // Emergency in_paging_stall bypasses both deadband and cooldown, dropping cleanly to 0.
+        // Emergency in_paging_stall bypasses both deadband and cooldown, contracting to the
+        // 80 MiB hot floor when >256 MiB below `system` and to 0 when within 256 MiB of `system`.
         let stall_lim = dynamic_kept_limit_with_cooldown(
             Figures { budget, system, used: hard - 16 * MIB },
             base,
@@ -2733,7 +2906,49 @@ mod kept_cap_tests {
             true,
             true,
         );
-        assert_eq!(stall_lim, 0);
+        assert_eq!(stall_lim, super::PAGING_STALL_HOT_FLOOR);
+        let stall_wall = dynamic_kept_limit_with_cooldown(
+            Figures { budget, system, used: system - super::PAGING_STALL_SYSTEM_FLOOR },
+            base,
+            limit,
+            300 * MIB,
+            true,
+            limit,
+            false,
+            true,
+            None,
+            true,
+            true,
+        );
+        assert_eq!(stall_wall, 0);
+    }
+
+    #[test]
+    fn hole_reuse_has_no_cliff_at_asked_and_evict_budget_is_bounded_away_from_dxgi_wall() {
+        use super::{
+            FRAME_EVICT_BUDGET_NORMAL, FRAME_EVICT_BUDGET_PRESSURE, dynamic_kept_limit, frame_evict_byte_budget,
+        };
+
+        const MIB: u64 = 1 << 20;
+        let budget = 6737 * MIB;
+        let probe = Figures { budget, system: budget, used: 0 };
+        let target = probe.target();
+        let soft = soft_reserve(probe.reserve());
+        let base = kept_limit(Some(target), None);
+        // `asked = 140 MiB`: crossing `texheap_free = 141 -> 139 MiB` with constant
+        // `kept + texheap_free = 541 MiB` produces the exact same limit (zero cliff!).
+        let f = Figures { budget, system: budget, used: target + 140 * MIB - soft };
+        let above_asked = dynamic_kept_limit(f, base, 400 * MIB, 141 * MIB, true, 0, false, true, None, false);
+        let below_asked = dynamic_kept_limit(f, base, 402 * MIB, 139 * MIB, true, 0, false, true, None, false);
+        assert_eq!(above_asked, 401 * MIB);
+        assert_eq!(below_asked, 401 * MIB);
+
+        // Per-frame eviction budgets cap contractions cleanly unless near the DXGI system wall.
+        assert_eq!(frame_evict_byte_budget(false, false, false, false), FRAME_EVICT_BUDGET_NORMAL);
+        assert_eq!(frame_evict_byte_budget(false, true, false, false), FRAME_EVICT_BUDGET_PRESSURE);
+        assert_eq!(frame_evict_byte_budget(false, false, true, false), FRAME_EVICT_BUDGET_PRESSURE);
+        assert_eq!(frame_evict_byte_budget(false, false, false, true), FRAME_EVICT_BUDGET_PRESSURE);
+        assert_eq!(frame_evict_byte_budget(true, true, true, true), u64::MAX);
     }
 
     #[test]
@@ -2807,6 +3022,26 @@ mod kept_cap_tests {
         // Global mips::take() fast-paths cleanly when nothing is queued.
         assert!(super::take().is_empty());
     }
+
+    #[test]
+    fn submission_fast_exit_skips_after_frame_budget_cap_and_bypasses_emergencies() {
+        use super::can_skip_submission_trim;
+
+        const MIB: u64 = 1 << 20;
+        // New frame never skips.
+        assert!(!can_skip_submission_trim(10, 9, 10, 512 * MIB, 100 * MIB, false, false));
+        // Within ceiling on current frame skips.
+        assert!(can_skip_submission_trim(10, 10, u64::MAX, 512 * MIB, 512 * MIB, false, false));
+        // Over ceiling with budget NOT yet exhausted does not skip.
+        assert!(!can_skip_submission_trim(10, 10, 9, 512 * MIB, 600 * MIB, false, false));
+        // Over ceiling (or limit == 0) with frame eviction cap already exhausted skips lock.
+        assert!(can_skip_submission_trim(10, 10, 10, 512 * MIB, 600 * MIB, false, false));
+        assert!(can_skip_submission_trim(10, 10, 10, 0, 600 * MIB, false, false));
+        // CRITICAL guardrail: ALWAYS bypass fast-exit under near_system_wall or paging stall!
+        assert!(!can_skip_submission_trim(10, 10, 10, 512 * MIB, 600 * MIB, true, false));
+        assert!(!can_skip_submission_trim(10, 10, 10, 512 * MIB, 600 * MIB, false, true));
+        assert!(!can_skip_submission_trim(10, 10, 10, 0, 600 * MIB, true, true));
+    }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), lock-free.
 pub(crate) fn kept_bytes() -> u64 {
@@ -2831,19 +3066,52 @@ pub(crate) fn kept_stats_take() -> (u64, u64, u64, u64, u64, u64) {
     )
 }
 
+/// Pure fast-exit predicate for [`submission`]: skips acquiring `MIPS` when this
+/// frame was already trimmed and either `kept_bytes <= limit` or the frame's
+/// 24/32 MiB eviction cap was reached, ALWAYS bypassing on `near_system_wall`
+/// or `in_paging_stall`.
+#[inline]
+fn can_skip_submission_trim(
+    frame: u64,
+    looked_frame: u64,
+    budget_done_frame: u64,
+    limit: u64,
+    kept_bytes: u64,
+    near_system_wall: bool,
+    in_paging_stall: bool,
+) -> bool {
+    if looked_frame != frame {
+        return false;
+    }
+    if limit > 0 && kept_bytes <= limit {
+        return true;
+    }
+    budget_done_frame == frame && !near_system_wall && !in_paging_stall
+}
+
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`). Fast-paths lock-free when nothing is kept or the
-/// current frame was already trimmed within its ceiling.
+/// (`Host::mips_send`). Fast-paths lock-free when nothing is kept, when the
+/// current frame is within its ceiling, or when this frame's 24/32 MiB eviction
+/// cap was already reached (bypassing whenever `near_system_wall` or
+/// `cardmem::in_paging_stall()` is active).
 pub(crate) fn submission() {
     if KEPT_COUNT.load(Relaxed) == 0 {
         return;
     }
     let frame = crate::frame::current();
+    let looked = STORE_LOOKED_FRAME.load(Acquire);
     let limit = STORE_LIMIT.load(Relaxed);
-    if STORE_LOOKED_FRAME.load(Acquire) == frame
-        && limit > 0
-        && KEPT_BYTES_ATOMIC.load(Relaxed) <= limit
-    {
+    let kept_bytes = KEPT_BYTES_ATOMIC.load(Relaxed);
+    let budget_done = STORE_BUDGET_DONE_FRAME.load(Acquire);
+    let (near_system_wall, in_paging_stall) = if budget_done == frame && (limit == 0 || kept_bytes > limit) {
+        let stall = crate::cardmem::in_paging_stall();
+        let near_wall = crate::cardmem::figures()
+            .is_some_and(|f| f.used.saturating_add(PAGING_STALL_SYSTEM_FLOOR) >= f.system);
+        (near_wall, stall)
+    } else {
+        (false, false)
+    };
+    if can_skip_submission_trim(frame, looked, budget_done, limit, kept_bytes, near_system_wall, in_paging_stall) {
         return;
     }
     let dropped = with_mips(|m| {
@@ -2851,13 +3119,7 @@ pub(crate) fn submission() {
         m.store.trim(&mut dropped, SUBMIT_MAX_EVICTS);
         dropped
     });
-    if !dropped.is_empty() {
-        let bytes = dropped
-            .iter()
-            .filter_map(|h| h.bytes())
-            .fold(0usize, |acc, b| acc.saturating_add(usize::try_from(b).unwrap_or(usize::MAX)));
-        crate::host::retire_release(bytes, dropped);
-    }
+    retire_dropped_hosted(dropped);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -3076,7 +3338,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }
         (handle, overflow, dropped)
     });
-    drop((overflow, dropped));
+    drop(overflow);
+    retire_dropped_hosted(dropped);
     if handle != HANDLE {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }

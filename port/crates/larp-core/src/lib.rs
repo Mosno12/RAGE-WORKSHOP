@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod cpu;
+pub mod fx;
 pub mod i18n;
 pub mod logging;
 pub mod pad;

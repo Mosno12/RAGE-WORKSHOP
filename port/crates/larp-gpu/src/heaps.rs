@@ -59,28 +59,26 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Default heap size and largest placed buffer (larger ones are committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
-/// Split `Kind::Card` heap sizes on `< 10 GiB` tuned cards:
-/// - `CardSmall` (`len <= 1 MiB`: `64 KiB` RT BLAS, `1 MiB` RT positions, small buffers)
-///   uses `16 MiB` heaps so a long-lived `64 KiB` BLAS chunk can never pin a `32 MiB`
-///   geometry heap.
+/// Shared 2-size `Kind::Card` heap layout on `< 10 GiB` tuned non-Wine cards:
+/// - `CardSmall` (`len <= 1 MiB`: `64 KiB` RT BLAS, `1 MiB` RT positions, small
+///   buffers) uses `16 MiB` heaps so a long-lived `64 KiB` BLAS chunk can never
+///   pin a `32 MiB` geometry heap.
 /// - `CardLarge` (`len > 1 MiB`: `4 MiB` geometry chunks + buffers up to `32 MiB`)
 ///   uses `32 MiB` heaps (`8 x 4 MiB` exact fit, `0` extra `CreateCommittedResource`
 ///   fallbacks for `<= 32 MiB` buffers).
-/// - `CardPlaceable` (`Pool::Copies`, `Pool::Bind`): `16 MiB` heaps at
-///   `Priority::Normal`, isolated from `Geometry`/`RayTracing` (`Priority::Critical`).
+/// All `Kind::Card` heaps keep `Priority::Critical` so hot `Pool::Bind` /
+/// `Geometry` / `RayTracing` buffers are never demoted to `Priority::Low` (only
+/// `ownedslab` `Pool::Copies` slabs demote under pressure), while sharing free
+/// pieces across just 2 buckets instead of stranding hundreds of MB in 6+ isolated
+/// sub-pools.
 const SMALL_CARD_SMALL_HEAP: u64 = 16 << 20;
 const SMALL_CARD_LARGE_HEAP: u64 = 32 << 20;
 const SMALL_CARD_MOST: u64 = 32 << 20;
-const SMALL_CARD_PLACEABLE_HEAP: u64 = 16 << 20;
-const SMALL_CARD_PLACEABLE_MOST: u64 = 16 << 20;
 const CARD_SMALL_MAX: u64 = 1 << 20;
 const SMALL_CARD_VRAM: u64 = 10 << 30;
-/// Internal `POOLS` bucket index for `< 10 GiB` small `CardRequired` pieces (`<= 1 MiB`).
+/// Internal `POOLS` bucket index for `< 10 GiB` small `Kind::Card` pieces (`<= 1 MiB`).
 const CARD_SMALL_BUCKET: usize = 4;
-/// Internal `POOLS` bucket indices for `< 10 GiB` `CardPlaceable` (`Pool::Copies` / `Pool::Bind`).
-const CARD_PLACEABLE_SMALL_BUCKET: usize = 5;
-const CARD_PLACEABLE_LARGE_BUCKET: usize = 6;
-const POOL_BUCKETS: usize = 7;
+const POOL_BUCKETS: usize = 5;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -110,16 +108,10 @@ fn adapter_vram() -> u64 {
     0
 }
 
-#[inline]
-fn is_placeable_pool(pool: crate::hostmem::Pool) -> bool {
-    matches!(pool, crate::hostmem::Pool::Copies | crate::hostmem::Pool::Bind)
-}
-
 /// Returns `(pool_bucket, heap_bytes, most_piece_bytes)` for an allocation of
-/// `len` bytes of `kind` and `pool`.
+/// `len` bytes of `kind`.
 fn bucket_and_sizes_for_pool(
     kind: Kind,
-    pool: crate::hostmem::Pool,
     len: u64,
     tuned: bool,
     wine: bool,
@@ -133,18 +125,11 @@ fn bucket_and_sizes_for_pool(
             return (Kind::Card as usize, heap, most);
         }
         if !wine && physical_vram > 0 && physical_vram < SMALL_CARD_VRAM {
-            if is_placeable_pool(pool) {
-                let bucket = if len <= CARD_SMALL_MAX {
-                    CARD_PLACEABLE_SMALL_BUCKET
-                } else {
-                    CARD_PLACEABLE_LARGE_BUCKET
-                };
-                return (bucket, SMALL_CARD_PLACEABLE_HEAP, SMALL_CARD_PLACEABLE_MOST);
-            }
-            if len <= CARD_SMALL_MAX {
-                return (CARD_SMALL_BUCKET, SMALL_CARD_SMALL_HEAP, SMALL_CARD_MOST);
-            }
-            return (Kind::Card as usize, SMALL_CARD_LARGE_HEAP, SMALL_CARD_MOST);
+            return if len <= CARD_SMALL_MAX {
+                (CARD_SMALL_BUCKET, SMALL_CARD_SMALL_HEAP, SMALL_CARD_SMALL_HEAP)
+            } else {
+                (Kind::Card as usize, SMALL_CARD_LARGE_HEAP, SMALL_CARD_MOST)
+            };
         }
     }
     (kind as usize, HEAP, MOST)
@@ -158,21 +143,12 @@ fn bucket_and_sizes_for(
     physical_vram: u64,
     env_mb: Option<u64>,
 ) -> (usize, u64, u64) {
-    bucket_and_sizes_for_pool(
-        kind,
-        crate::hostmem::Pool::Geometry,
-        len,
-        tuned,
-        false,
-        physical_vram,
-        env_mb,
-    )
+    bucket_and_sizes_for_pool(kind, len, tuned, false, physical_vram, env_mb)
 }
 
-fn bucket_and_sizes(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> (usize, u64, u64) {
+fn bucket_and_sizes(kind: Kind, len: u64) -> (usize, u64, u64) {
     bucket_and_sizes_for_pool(
         kind,
-        pool,
         len,
         crate::cardmem::opt_vram_tune(),
         crate::host::on_wine(),
@@ -183,15 +159,16 @@ fn bucket_and_sizes(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> (usize,
 
 #[inline]
 fn is_card_bucket(bucket: usize) -> bool {
-    bucket == Kind::Card as usize
-        || bucket == CARD_SMALL_BUCKET
-        || bucket == CARD_PLACEABLE_SMALL_BUCKET
-        || bucket == CARD_PLACEABLE_LARGE_BUCKET
+    bucket == Kind::Card as usize || bucket == CARD_SMALL_BUCKET
 }
 
 #[inline]
-fn is_card_placeable_bucket(bucket: usize) -> bool {
-    bucket == CARD_PLACEABLE_SMALL_BUCKET || bucket == CARD_PLACEABLE_LARGE_BUCKET
+fn card_heap_priority(kind: Kind) -> crate::residency::Priority {
+    if kind == Kind::Card {
+        crate::residency::Priority::Critical
+    } else {
+        crate::residency::Priority::Low
+    }
 }
 
 /// Where a buffer's memory is and how it is reached.
@@ -227,8 +204,6 @@ struct Heap<H = ID3D12Heap> {
     /// High-water mark of offsets ever handed out from this heap; bytes at
     /// `offset >= virgin_from` are untouched since `CreateHeap` (OS-zeroed).
     virgin_from: u64,
-    /// Current WDDM residency priority applied to this heap.
-    priority: crate::residency::Priority,
 }
 
 impl<H> Heap<H> {
@@ -366,13 +341,7 @@ fn take(device: &ID3D12Device, kind: Kind, bucket: usize, heap_bytes: u64, len: 
     };
     crate::made::at("heap of placed buffers", heap_bytes);
     crate::hostmem::heap_of_pieces(kind.place(), heap_bytes);
-    let priority = if kind != Kind::Card {
-        crate::residency::Priority::Low
-    } else if is_card_placeable_bucket(bucket) {
-        crate::residency::Priority::Normal
-    } else {
-        crate::residency::Priority::Critical
-    };
+    let priority = card_heap_priority(kind);
     crate::residency::set_heap(device, &heap, priority);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
@@ -385,7 +354,6 @@ fn take(device: &ID3D12Device, kind: Kind, bucket: usize, heap_bytes: u64, len: 
         free,
         free_bytes: heap_bytes - len,
         virgin_from: len,
-        priority,
     };
     let mut pools = pools();
     let pool = &mut pools[bucket];
@@ -450,12 +418,12 @@ fn put_back(bucket: usize, heap: usize, at: u64, len: u64) {
     }
 }
 
-/// Releases all empty/spare `Kind::Card` heaps immediately and demotes
-/// `CardPlaceable` (`Pool::Copies` / `Pool::Bind`) heaps from `Normal` to
-/// `Priority::Low` when `over_target` (or `critical`), restoring them to
-/// `Priority::Normal` once `!over_target && !critical`. Gated on `< 10 GiB`
-/// tuned non-Wine cards; returns the bytes of empty heaps released.
-pub(crate) fn trim_for_pressure(device: &ID3D12Device, over_target: bool, critical: bool) -> u64 {
+/// Releases all empty/spare `Kind::Card` heaps immediately under VRAM pressure.
+/// Active `Kind::Card` heaps remain at `Priority::Critical` so `Pool::Bind`,
+/// `Geometry`, and `RayTracing` are never demoted to `Priority::Low` (PCIe L0).
+/// Gated on `< 10 GiB` tuned non-Wine cards; returns the bytes of empty heaps
+/// released.
+pub(crate) fn trim_for_pressure(_device: &ID3D12Device, _over_target: bool, _critical: bool) -> u64 {
     let vram = adapter_vram();
     if !crate::cardmem::opt_vram_tune()
         || crate::host::on_wine()
@@ -464,34 +432,16 @@ pub(crate) fn trim_for_pressure(device: &ID3D12Device, over_target: bool, critic
     {
         return 0;
     }
-    let target_priority = if over_target || critical {
-        crate::residency::Priority::Low
-    } else {
-        crate::residency::Priority::Normal
-    };
     let mut released: Vec<Heap<ID3D12Heap>> = Vec::new();
-    let mut retag: Vec<ID3D12Heap> = Vec::new();
     {
         let mut pools = pools();
-        for bucket in [
-            Kind::Card as usize,
-            CARD_SMALL_BUCKET,
-            CARD_PLACEABLE_SMALL_BUCKET,
-            CARD_PLACEABLE_LARGE_BUCKET,
-        ] {
+        for bucket in [Kind::Card as usize, CARD_SMALL_BUCKET] {
             let pool = &mut pools[bucket];
-            let placeable = is_card_placeable_bucket(bucket);
             for slot in &mut pool.heaps {
-                if slot.as_ref().is_some_and(Heap::empty) {
-                    if let Some(h) = slot.take() {
-                        released.push(h);
-                    }
-                } else if placeable
-                    && let Some(h) = slot.as_mut()
-                    && h.priority != target_priority
+                if slot.as_ref().is_some_and(Heap::empty)
+                    && let Some(h) = slot.take()
                 {
-                    retag.push(h.heap.clone());
-                    h.priority = target_priority;
+                    released.push(h);
                 }
             }
         }
@@ -502,9 +452,6 @@ pub(crate) fn trim_for_pressure(device: &ID3D12Device, over_target: bool, critic
         crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
-    }
-    if !retag.is_empty() {
-        crate::residency::set_heaps_priority(device, &retag, target_priority);
     }
     freed
 }
@@ -601,7 +548,7 @@ pub(crate) fn buffer_marked(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<(ID3D12Resource, bool)> {
     let len = size.max(1).next_multiple_of(STEP);
-    let (bucket, heap_bytes, most_bytes) = bucket_and_sizes(kind, pool, len);
+    let (bucket, heap_bytes, most_bytes) = bucket_and_sizes(kind, len);
     if len > most_bytes {
         return None;
     }
@@ -710,7 +657,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) {
         return None;
     }
-    let (bucket, heap_bytes, most_bytes) = bucket_and_sizes(kind, pool, len);
+    let (bucket, heap_bytes, most_bytes) = bucket_and_sizes(kind, len);
     if len > most_bytes {
         return None;
     }
@@ -737,27 +684,25 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        CARD_PLACEABLE_LARGE_BUCKET, CARD_PLACEABLE_SMALL_BUCKET, CARD_SMALL_BUCKET, HEAP, Heap, Kind, MOST,
-        Pool, SMALL_CARD_LARGE_HEAP, SMALL_CARD_MOST, SMALL_CARD_PLACEABLE_HEAP, SMALL_CARD_PLACEABLE_MOST,
-        SMALL_CARD_SMALL_HEAP, bucket_and_sizes_for, bucket_and_sizes_for_pool, is_card_bucket,
-        is_card_placeable_bucket, should_drop_spare,
+        CARD_SMALL_BUCKET, HEAP, Heap, Kind, MOST, Pool, SMALL_CARD_LARGE_HEAP, SMALL_CARD_MOST,
+        SMALL_CARD_SMALL_HEAP, bucket_and_sizes_for, bucket_and_sizes_for_pool, card_heap_priority,
+        is_card_bucket, should_drop_spare,
     };
-    use crate::hostmem::Pool as MemPool;
 
     #[test]
     fn card_heap_sizes_split_small_and_large_on_8gb_and_preserve_pc_and_large_cards() {
         const KIB: u64 = 1 << 10;
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        // 8 GB-class tuned card splits CardSmall (<= 1 MiB -> 16 MiB heaps) from
-        // CardLarge (> 1 MiB -> 32 MiB heaps, up to 32 MiB pieces).
+        // 8 GB-class tuned non-Wine card uses shared 2-size layout:
+        // CardSmall (<= 1 MiB -> 16 MiB heaps) and CardLarge (> 1 MiB -> 32 MiB heaps, up to 32 MiB pieces).
         assert_eq!(
             bucket_and_sizes_for(Kind::Card, 64 * KIB, true, 7895 * MIB, None),
-            (CARD_SMALL_BUCKET, SMALL_CARD_SMALL_HEAP, SMALL_CARD_MOST)
+            (CARD_SMALL_BUCKET, SMALL_CARD_SMALL_HEAP, SMALL_CARD_SMALL_HEAP)
         );
         assert_eq!(
             bucket_and_sizes_for(Kind::Card, 1 * MIB, true, 7895 * MIB, None),
-            (CARD_SMALL_BUCKET, 16 * MIB, 32 * MIB)
+            (CARD_SMALL_BUCKET, 16 * MIB, 16 * MIB)
         );
         assert_eq!(
             bucket_and_sizes_for(Kind::Card, 4 * MIB, true, 7895 * MIB, None),
@@ -771,66 +716,35 @@ mod tests {
         assert!(is_card_bucket(CARD_SMALL_BUCKET));
         assert!(!is_card_bucket(Kind::Upload as usize));
 
+        // All Kind::Card heaps stay Priority::Critical (Pool::Bind is never demoted to Low).
+        assert_eq!(card_heap_priority(Kind::Card), crate::residency::Priority::Critical);
+        assert_eq!(card_heap_priority(Kind::Upload), crate::residency::Priority::Low);
+        assert_eq!(card_heap_priority(Kind::ReadBack), crate::residency::Priority::Low);
+        assert_eq!(card_heap_priority(Kind::Shared), crate::residency::Priority::Low);
+
         // PC RAM heaps stay 128 / 32 MiB in their own buckets even on 8 GB cards.
         assert_eq!(bucket_and_sizes_for(Kind::Upload, 64 * KIB, true, 7895 * MIB, None), (Kind::Upload as usize, HEAP, MOST));
         assert_eq!(bucket_and_sizes_for(Kind::ReadBack, 64 * KIB, true, 7895 * MIB, None), (Kind::ReadBack as usize, HEAP, MOST));
         assert_eq!(bucket_and_sizes_for(Kind::Shared, 4 * MIB, true, 7895 * MIB, None), (Kind::Shared as usize, HEAP, MOST));
 
-        // >= 10 GiB or untuned or unknown VRAM stays unified 128 / 32 MiB.
-        assert_eq!(bucket_and_sizes_for(Kind::Card, 64 * KIB, true, 12 * GIB, None), (Kind::Card as usize, HEAP, MOST));
-        assert_eq!(bucket_and_sizes_for(Kind::Card, 64 * KIB, false, 7895 * MIB, None), (Kind::Card as usize, HEAP, MOST));
-        assert_eq!(bucket_and_sizes_for(Kind::Card, 64 * KIB, true, 0, None), (Kind::Card as usize, HEAP, MOST));
+        // Wine, >= 10 GiB, untuned, or unknown VRAM stays unified 128 / 32 MiB.
+        for (tuned, wine, vram) in [
+            (true, true, 7895 * MIB),
+            (true, false, 12 * GIB),
+            (false, false, 7895 * MIB),
+            (true, false, 0),
+        ] {
+            assert_eq!(
+                bucket_and_sizes_for_pool(Kind::Card, 64 * KIB, tuned, wine, vram, None),
+                (Kind::Card as usize, HEAP, MOST)
+            );
+        }
 
         // Explicit `LARP_CARD_BUFHEAP_MB` override uses unified Card bucket clamped to 16..=128 MiB.
         assert_eq!(bucket_and_sizes_for(Kind::Card, 64 * KIB, true, 7895 * MIB, Some(64)), (Kind::Card as usize, 64 * MIB, 32 * MIB));
         assert_eq!(bucket_and_sizes_for(Kind::Card, 4 * MIB, true, 7895 * MIB, Some(128)), (Kind::Card as usize, 128 * MIB, 32 * MIB));
         assert_eq!(bucket_and_sizes_for(Kind::Card, 64 * KIB, true, 7895 * MIB, Some(8)), (Kind::Card as usize, 16 * MIB, 16 * MIB));
         assert_eq!(bucket_and_sizes_for(Kind::Card, 4 * MIB, true, 7895 * MIB, Some(256)), (Kind::Card as usize, 128 * MIB, 32 * MIB));
-    }
-
-    #[test]
-    fn card_placeable_buckets_isolate_copies_and_bind_from_geometry_and_rt() {
-        const KIB: u64 = 1 << 10;
-        const MIB: u64 = 1 << 20;
-        const GIB: u64 = 1 << 30;
-        let vram_8g = 7895 * MIB;
-
-        // Placeable pools (`Copies` / `Bind`) use 16 MiB blocks in their own
-        // isolated buckets, never sharing a heap with `Geometry` / `RayTracing`.
-        for pool in [MemPool::Copies, MemPool::Bind] {
-            let small = bucket_and_sizes_for_pool(Kind::Card, pool, 64 * KIB, true, false, vram_8g, None);
-            assert_eq!(small, (CARD_PLACEABLE_SMALL_BUCKET, SMALL_CARD_PLACEABLE_HEAP, SMALL_CARD_PLACEABLE_MOST));
-            assert!(is_card_bucket(small.0));
-            assert!(is_card_placeable_bucket(small.0));
-
-            let large = bucket_and_sizes_for_pool(Kind::Card, pool, 4 * MIB, true, false, vram_8g, None);
-            assert_eq!(large, (CARD_PLACEABLE_LARGE_BUCKET, SMALL_CARD_PLACEABLE_HEAP, SMALL_CARD_PLACEABLE_MOST));
-            assert!(is_card_bucket(large.0));
-            assert!(is_card_placeable_bucket(large.0));
-        }
-
-        // Required pools (`Geometry` / `RayTracing`) stay in Critical buckets.
-        for pool in [MemPool::Geometry, MemPool::RayTracing] {
-            let small = bucket_and_sizes_for_pool(Kind::Card, pool, 64 * KIB, true, false, vram_8g, None);
-            assert_eq!(small, (CARD_SMALL_BUCKET, SMALL_CARD_SMALL_HEAP, SMALL_CARD_MOST));
-            assert!(!is_card_placeable_bucket(small.0));
-
-            let large = bucket_and_sizes_for_pool(Kind::Card, pool, 4 * MIB, true, false, vram_8g, None);
-            assert_eq!(large, (Kind::Card as usize, SMALL_CARD_LARGE_HEAP, SMALL_CARD_MOST));
-            assert!(!is_card_placeable_bucket(large.0));
-        }
-
-        // Wine, >= 10 GiB, or untuned cards keep unified 128 MiB Card bucket.
-        for (tuned, wine, vram) in [
-            (true, true, vram_8g),
-            (true, false, 12 * GIB),
-            (false, false, vram_8g),
-        ] {
-            assert_eq!(
-                bucket_and_sizes_for_pool(Kind::Card, MemPool::Copies, 64 * KIB, tuned, wine, vram, None),
-                (Kind::Card as usize, HEAP, MOST)
-            );
-        }
     }
 
     #[test]
@@ -856,7 +770,6 @@ mod tests {
             free: BTreeMap::new(),
             free_bytes: 0,
             virgin_from: size,
-            priority: crate::residency::Priority::Normal,
         };
 
         // Not tight and not over target: single empty heap is retained as spare.

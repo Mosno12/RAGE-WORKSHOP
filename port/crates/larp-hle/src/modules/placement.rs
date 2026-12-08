@@ -555,6 +555,11 @@ fn bind(thread: *mut c_void, side: Side) {
         }
         return;
     }
+    // SAFETY: `thread` just succeeded `SetThreadAffinityMask` (requires
+    // `THREAD_SET_INFORMATION`), so opting it into Win11 `HighQoS` is valid.
+    unsafe {
+        let _ = larp_core::cpu::set_thread_high_qos_handle(thread);
+    }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
 
@@ -566,12 +571,118 @@ fn current_thread() -> *mut c_void {
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
     bind(current_thread(), Side::Title);
+    larp_core::cpu::set_thread_high_qos();
 }
 
 /// Win32 thread priority levels for `Side::Layer` (`larp-submit`/relay).
 const THREAD_PRIORITY_NORMAL: i32 = 0;
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
+
+fn parse_mmcss(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn mmcss_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_mmcss(std::env::var("LARP_MMCSS").ok().as_deref()))
+}
+
+/// Strictly limits MMCSS `"Games"` registration to `Side::Layer` submit/relay
+/// threads (`larp-submit`, `larp-relay`). Never register `Side::Title` or
+/// `larp-wide-*` workers, which would exceed Windows' 80% `SystemResponsiveness`
+/// MMCSS CPU budget and trigger periodic 10 ms priority demotions.
+fn should_register_mmcss(thread_name: Option<&str>) -> bool {
+    matches!(thread_name, Some("larp-submit" | "larp-relay"))
+}
+
+struct AvrtFns {
+    set_characteristics: unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void,
+    set_priority: Option<unsafe extern "system" fn(*mut c_void, i32) -> i32>,
+}
+
+fn avrt_fns() -> Option<&'static AvrtFns> {
+    static FNS: OnceLock<Option<AvrtFns>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleW, GetProcAddress, LoadLibraryW,
+        };
+        const AVRT_DLL: [u16; 9] = [
+            b'a' as u16, b'v' as u16, b'r' as u16, b't' as u16, b'.' as u16, b'd' as u16,
+            b'l' as u16, b'l' as u16, 0,
+        ];
+        // SAFETY: NUL-terminated UTF-16 module name; `avrt.dll` stays loaded for
+        // the process lifetime once resolved.
+        let module = unsafe {
+            let h = GetModuleHandleW(AVRT_DLL.as_ptr());
+            if !h.is_null() { h } else { LoadLibraryW(AVRT_DLL.as_ptr()) }
+        };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: valid `avrt.dll` module handle and NUL-terminated ASCII names.
+        let set_char =
+            unsafe { GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast()) }?;
+        let set_prio =
+            unsafe { GetProcAddress(module, c"AvSetMmThreadPriority".as_ptr().cast()) };
+        // SAFETY: signatures match Windows SDK `avrt.h` (`HANDLE(LPCWSTR, LPDWORD)`
+        // and `BOOL(HANDLE, AVRT_PRIORITY)`).
+        unsafe {
+            Some(AvrtFns {
+                set_characteristics: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void,
+                >(set_char),
+                set_priority: set_prio.map(|p| {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(*mut c_void, i32) -> i32,
+                    >(p)
+                }),
+            })
+        }
+    })
+    .as_ref()
+}
+
+fn register_layer_mmcss(thread_name: &str) {
+    if !mmcss_enabled() {
+        return;
+    }
+    let Some(avrt) = avrt_fns() else {
+        return;
+    };
+    const GAMES: [u16; 6] = [
+        b'G' as u16, b'a' as u16, b'm' as u16, b'e' as u16, b's' as u16, 0,
+    ];
+    const AVRT_PRIORITY_HIGH: i32 = 1;
+    let mut task_index: u32 = 0;
+    // SAFETY: NUL-terminated UTF-16 task name and valid out pointer; `larp-submit`
+    // and `larp-relay` live for the duration of the process.
+    let handle = unsafe { (avrt.set_characteristics)(GAMES.as_ptr(), &mut task_index) };
+    if handle.is_null() {
+        tracing::debug!(
+            thread = thread_name,
+            error = %std::io::Error::last_os_error(),
+            "thread placement: MMCSS Games registration refused"
+        );
+        return;
+    }
+    let boosted = avrt
+        .set_priority
+        .is_some_and(|set_prio| unsafe { set_prio(handle, AVRT_PRIORITY_HIGH) != 0 });
+    tracing::info!(
+        thread = thread_name,
+        task_index,
+        high_priority = boosted,
+        "thread placement: MMCSS Games registered (LARP_MMCSS=0 to disable)"
+    );
+}
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`). By default elevates to `ABOVE_NORMAL` when
@@ -580,12 +691,17 @@ const THREAD_PRIORITY_HIGHEST: i32 = 2;
 fn frame_thread() {
     let thread = current_thread();
     bind(thread, Side::Layer);
+    larp_core::cpu::set_thread_high_qos();
     if let Some((title_mask, layer_mask)) = bound_masks() {
         let prio = resolved_frame_priority(title_mask, layer_mask, frame_priority_override());
         if prio != THREAD_PRIORITY_NORMAL {
             let set_prio = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
             set_prio(thread, prio);
         }
+    }
+    let current = std::thread::current();
+    if should_register_mmcss(current.name()) {
+        register_layer_mmcss(current.name().unwrap_or(""));
     }
 }
 
@@ -800,7 +916,13 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         if let Some(target_mask) = affinity_for_title_priority(priority, title_mask, ecores) {
             let set_aff = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
             let _ = set_aff(thread, target_mask);
-            if priority < THREAD_PRIORITY_NORMAL {
+            if priority >= THREAD_PRIORITY_NORMAL {
+                // SAFETY: `thread` just succeeded `SetThreadPriority` (requires
+                // `THREAD_SET_INFORMATION`), so restoring `HighQoS` is valid.
+                unsafe {
+                    let _ = larp_core::cpu::set_thread_high_qos_handle(thread);
+                }
+            } else {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
@@ -1021,5 +1143,22 @@ mod tests {
             resolved_frame_priority(title_on, layer_on, None),
             THREAD_PRIORITY_NORMAL
         );
+    }
+
+    #[test]
+    fn mmcss_only_targets_submit_and_relay_layer_threads() {
+        use super::{parse_mmcss, should_register_mmcss};
+        assert!(parse_mmcss(None));
+        assert!(parse_mmcss(Some("1")));
+        assert!(!parse_mmcss(Some("0")));
+        assert!(!parse_mmcss(Some("off")));
+
+        assert!(should_register_mmcss(Some("larp-submit")));
+        assert!(should_register_mmcss(Some("larp-relay")));
+        assert!(!should_register_mmcss(Some("larp-wide-0")));
+        assert!(!should_register_mmcss(Some("larp-wide-3")));
+        assert!(!should_register_mmcss(Some("larp-textures")));
+        assert!(!should_register_mmcss(Some("larp-late-wait")));
+        assert!(!should_register_mmcss(None));
     }
 }

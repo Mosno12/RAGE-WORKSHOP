@@ -20,7 +20,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -78,13 +78,21 @@ struct Heap {
     sizes: [u32; 2],
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
+static HEAP: RwLock<Heap> = RwLock::new(Heap {
     blocks: BTreeMap::new(),
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
     created: false,
     sizes: [0; 2],
 });
+
+fn heap_read() -> RwLockReadGuard<'static, Heap> {
+    HEAP.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn heap_write() -> RwLockWriteGuard<'static, Heap> {
+    HEAP.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Device addresses start above 0, which means "none" to titles.
 const APU_BASE: u32 = 0x0001_0000;
@@ -154,7 +162,7 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     let fit = Layout::from_size_align(size.max(1), align.max(16))
         .ok()
         .and_then(|layout| {
@@ -185,7 +193,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
         return;
     };
@@ -320,7 +328,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     if heap.created {
         return ALREADY_ALLOCATED;
     }
@@ -337,7 +345,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
@@ -348,7 +356,7 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     (apu < start.saturating_add(block.size.max(1) as u32))
@@ -362,7 +370,7 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
     heap_range_fits(heap.blocks[&host].size, offset, len)
@@ -426,7 +434,7 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     if state.is_null() {
         return E_INVALIDARG;
     }
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     if !heap.created {
         return NOT_ALLOCATED;
     }
@@ -1231,14 +1239,11 @@ fn voice_log(xma: &Xma) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
-/// threads starved the decoder: a voice's output ring ran dry under a
-/// submission's load and the audio lagged and stuttered (#1970). At the
-/// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0. If the
-/// thread does not start, the log says so and there is nothing to wake.
+/// `LARP_XMA_PRIORITY=<-2..2>` (not given: `THREAD_PRIORITY_HIGHEST`, `+2`).
+/// XMA output rings are tiny 256-byte (`2.7 ms`) blocks, so running at `+2`
+/// avoids priority inversion on hybrid E-cores against Opus/DSP workers while
+/// still letting users override via `LARP_XMA_PRIORITY`. If the thread does
+/// not start, the log says so and there is nothing to wake.
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
@@ -1247,7 +1252,7 @@ fn wake_decoder() {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
+            .map_or(2, |p| p.clamp(-2, 2));
         tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
@@ -1668,7 +1673,7 @@ mod tests {
         assert_eq!(ApuAlloc(&mut c, &mut apu_c, 0x800, 0x800, 1), S_OK);
         // The freed range is free again, whichever part `c` took.
         assert!(
-            lock(&HEAP)
+            heap_read()
                 .free
                 .iter()
                 .any(|(&s, &e)| s <= apu_a + 0x800 && apu_a + 0x1000 <= e)

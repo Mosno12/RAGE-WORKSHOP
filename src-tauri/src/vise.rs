@@ -12,6 +12,79 @@ use crate::models::{LauncherConfig, TaskProgressEvent, ViseStatus};
 
 const VISE_REPO: &str = "letilav0/VISE";
 const VISE_MARKER_FILE: &str = ".rage-workshop-vise.json";
+/// Bundled VISE components that conflict with RAGE Workshop / larp's native
+/// Mouse & Keyboard engine (`larp_hle::modules::gameinput::mouse`), F5-F10 hotkeys,
+/// or add unnecessary background demo scripts/plugins:
+/// - `plugins/vise-mnk.asi`: injects a virtual XInput gamepad on top of native MnK,
+///   causing doubled/corrupted keybinds.
+/// - `plugins/hello.asi`: demo hello-world plugin with no gameplay utility.
+/// - `scripts/vise_trainer.luau`: hijacks F5-F10 (F7 1st-person, F8 camera, F9 overlay,
+///   F10 settings menu) while `vise-menu.asi` already provides the full trainer UI on F4/Insert.
+/// - `scripts/reminder.luau`: demo periodic reminder script running in the background.
+const VISE_CONFLICT_FILES: &[&str] = &[
+    "plugins/vise-mnk.asi",
+    "plugins/hello.asi",
+    "scripts/vise_trainer.luau",
+    "scripts/reminder.luau",
+];
+
+/// Disables conflicting or demo bundled VISE components inside `runner_dir`
+/// by renaming them to `.disabled` (non-destructive and reversible), and
+/// disables `enable_luau_watch` in `vise.ini` so VISE does not poll the disk
+/// every frame during gameplay.
+pub fn sanitize_vise_conflicts(runner_dir: &Path) -> Vec<String> {
+    let mut disabled = Vec::new();
+    for rel in VISE_CONFLICT_FILES {
+        let active = runner_dir.join(rel);
+        if !active.is_file() {
+            continue;
+        }
+        let target_rel = format!("{rel}.disabled");
+        let target = runner_dir.join(&target_rel);
+        if target.is_file() {
+            let _ = fs::remove_file(&target);
+        }
+        if fs::rename(&active, &target).is_ok() {
+            disabled.push(target_rel);
+        } else if *rel == "plugins/vise-mnk.asi" {
+            // Fallback if DLL handle is busy: disable via vise-mnk.ini
+            let ini = runner_dir.join("plugins").join("vise-mnk.ini");
+            let _ = fs::write(&ini, "[vise-mnk]\nenabled = 0\n");
+            disabled.push("plugins/vise-mnk.ini (enabled=0)".into());
+        }
+    }
+
+    let vise_ini = runner_dir.join("vise.ini");
+    if let Ok(content) = fs::read_to_string(&vise_ini) {
+        let mut changed = false;
+        let mut out_lines = Vec::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("enable_luau_watch")
+                    && v.trim().eq_ignore_ascii_case("true")
+                {
+                    out_lines.push("enable_luau_watch = false".to_string());
+                    changed = true;
+                    continue;
+                }
+            }
+            out_lines.push(line.to_string());
+        }
+        if changed {
+            let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+            let mut next = out_lines.join(newline);
+            if content.ends_with('\n') {
+                next.push_str(newline);
+            }
+            if fs::write(&vise_ini, next).is_ok() {
+                disabled.push("vise.ini (enable_luau_watch=false)".into());
+            }
+        }
+    }
+
+    disabled
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ViseInstallMarker {
@@ -401,6 +474,14 @@ pub fn extract_vise_bundle(
         installed_files.push(rel.to_string_lossy().replace('\\', "/"));
     }
 
+    let disabled_conflicts = sanitize_vise_conflicts(runner_dir);
+    for entry in &mut installed_files {
+        let disabled_name = format!("{entry}.disabled");
+        if disabled_conflicts.iter().any(|d| d == &disabled_name) {
+            *entry = disabled_name;
+        }
+    }
+
     let marker = ViseInstallMarker {
         version: version.to_string(),
         files: installed_files.clone(),
@@ -421,9 +502,13 @@ pub fn uninstall_vise(cfg: &LauncherConfig) -> Result<(), String> {
         if let Ok(marker) = serde_json::from_str::<ViseInstallMarker>(&txt) {
             for rel in &marker.files {
                 if let Some(clean) = sanitize_rel(rel) {
-                    let target = runner_dir.join(clean);
+                    let target = runner_dir.join(&clean);
                     if target.is_file() {
-                        let _ = fs::remove_file(target);
+                        let _ = fs::remove_file(&target);
+                    }
+                    let disabled_variant = runner_dir.join(format!("{rel}.disabled"));
+                    if disabled_variant.is_file() {
+                        let _ = fs::remove_file(&disabled_variant);
                     }
                 }
             }
@@ -431,7 +516,15 @@ pub fn uninstall_vise(cfg: &LauncherConfig) -> Result<(), String> {
         let _ = fs::remove_file(&marker_path);
     }
 
-    for core_file in ["xinput1_4.dll", "vise_core.dll"] {
+    for core_file in [
+        "xinput1_4.dll",
+        "vise_core.dll",
+        "plugins/vise-mnk.asi.disabled",
+        "plugins/vise-mnk.ini",
+        "plugins/hello.asi.disabled",
+        "scripts/vise_trainer.luau.disabled",
+        "scripts/reminder.luau.disabled",
+    ] {
         let p = runner_dir.join(core_file);
         if p.is_file() {
             let _ = fs::remove_file(p);
@@ -463,7 +556,11 @@ mod tests {
         let runner_dir = tmp.path().join("runner");
         fs::create_dir_all(&runner_dir).unwrap();
         fs::write(runner_dir.join("xinput1_4.dll"), b"ORIG_XINPUT").unwrap();
-        fs::write(runner_dir.join("vise.ini"), b"tick_hz = 120").unwrap();
+        fs::write(
+            runner_dir.join("vise.ini"),
+            b"[vise]\ntick_hz = 120\nenable_luau_watch = true\n",
+        )
+        .unwrap();
 
         let zip_path = tmp.path().join("VISE-Runner-Bundle-0.3.1-windows-x64.zip");
         {
@@ -478,20 +575,47 @@ mod tests {
             zw.write_all(b"tick_hz = 60").unwrap();
             zw.start_file("VISE/plugins/vise-menu.asi", opts).unwrap();
             zw.write_all(b"MENU").unwrap();
+            zw.start_file("VISE/plugins/vise-mnk.asi", opts).unwrap();
+            zw.write_all(b"MNK").unwrap();
+            zw.start_file("VISE/plugins/hello.asi", opts).unwrap();
+            zw.write_all(b"HELLO").unwrap();
+            zw.start_file("VISE/scripts/vise_trainer.luau", opts).unwrap();
+            zw.write_all(b"-- trainer").unwrap();
+            zw.start_file("VISE/scripts/reminder.luau", opts).unwrap();
+            zw.write_all(b"-- reminder").unwrap();
             zw.finish().unwrap();
         }
 
         let files = extract_vise_bundle(&zip_path, &runner_dir, "v0.3.1").unwrap();
         assert!(files.iter().any(|f| f == "vise_core.dll"));
+        assert!(files.iter().any(|f| f == "plugins/vise-mnk.asi.disabled"));
+        assert!(files.iter().any(|f| f == "plugins/hello.asi.disabled"));
+        assert!(files.iter().any(|f| f == "scripts/vise_trainer.luau.disabled"));
+        assert!(files.iter().any(|f| f == "scripts/reminder.luau.disabled"));
         assert_eq!(fs::read(runner_dir.join("xinput1_4.dll")).unwrap(), b"VISE_PROXY");
         assert_eq!(fs::read(runner_dir.join("xinput1_4.dll.bak")).unwrap(), b"ORIG_XINPUT");
-        assert_eq!(fs::read_to_string(runner_dir.join("vise.ini")).unwrap(), "tick_hz = 120");
+        assert_eq!(
+            fs::read_to_string(runner_dir.join("vise.ini")).unwrap(),
+            "[vise]\ntick_hz = 120\nenable_luau_watch = false\n"
+        );
         assert!(runner_dir.join("plugins/vise-menu.asi").is_file());
+        assert!(!runner_dir.join("plugins/vise-mnk.asi").exists());
+        assert!(runner_dir.join("plugins/vise-mnk.asi.disabled").is_file());
+        assert!(!runner_dir.join("plugins/hello.asi").exists());
+        assert!(runner_dir.join("plugins/hello.asi.disabled").is_file());
+        assert!(!runner_dir.join("scripts/vise_trainer.luau").exists());
+        assert!(runner_dir.join("scripts/vise_trainer.luau.disabled").is_file());
+        assert!(!runner_dir.join("scripts/reminder.luau").exists());
+        assert!(runner_dir.join("scripts/reminder.luau.disabled").is_file());
 
         let mut cfg = crate::config::default_config();
         cfg.ports[0].exe_path = runner_dir.join("rage-workshop-port.exe").to_string_lossy().to_string();
         uninstall_vise(&cfg).unwrap();
         assert!(!runner_dir.join("vise_core.dll").exists());
+        assert!(!runner_dir.join("plugins/vise-mnk.asi.disabled").exists());
+        assert!(!runner_dir.join("plugins/hello.asi.disabled").exists());
+        assert!(!runner_dir.join("scripts/vise_trainer.luau.disabled").exists());
+        assert!(!runner_dir.join("scripts/reminder.luau.disabled").exists());
         assert_eq!(fs::read(runner_dir.join("xinput1_4.dll")).unwrap(), b"ORIG_XINPUT");
     }
 }

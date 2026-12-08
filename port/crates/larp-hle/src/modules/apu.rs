@@ -11,6 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -166,16 +167,78 @@ struct State {
     dequeued: u32,
 }
 
-/// One command's result slot, populated asynchronously and published with `Release`.
+/// One command's result slot, populated asynchronously by a single worker and
+/// published to `XApuDequeueResult` via `done` (`Release`/`Acquire`).
+///
+/// Safety invariant:
+/// - Before `done` becomes `true`, only the sole `Job` producer accesses
+///   `result`.
+/// - The producer writes `result`, stores `done = true` with `Release`, and
+///   never touches `result` again.
+/// - `XApuDequeueResult` checks `is_done()` (`Acquire`) and pops the slot
+///   under `Connection::state` (`Mutex<State>`), ensuring a single consumer
+///   reads `result` after the `Release` store.
 struct Slot {
     done: AtomicBool,
-    result: Mutex<ApuResult>,
+    result: UnsafeCell<ApuResult>,
 }
 
+// SAFETY: `ApuResult` is `Copy + Send` and `done` (`Release`/`Acquire`)
+// strictly serializes the single producer write before the single consumer
+// read.
+unsafe impl Sync for Slot {}
+// SAFETY: `ApuResult` is `Send`.
+unsafe impl Send for Slot {}
+
 impl Slot {
+    fn new(result: ApuResult) -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            result: UnsafeCell::new(result),
+        }
+    }
+
     #[inline]
     fn is_done(&self) -> bool {
         self.done.load(Ordering::Acquire)
+    }
+
+    /// Reads the initial `ApuResult` before the producer executes the command.
+    ///
+    /// # Safety
+    /// Must only be called by the sole `Job` producer prior to [`Self::publish`].
+    #[inline]
+    unsafe fn take_initial(&self) -> ApuResult {
+        // SAFETY: sole producer has exclusive access to `result` prior to `publish`.
+        unsafe { *self.result.get() }
+    }
+
+    /// Writes the completed `ApuResult` and publishes it with `Release` ordering.
+    ///
+    /// # Safety
+    /// Must be called at most once by the sole `Job` producer; no producer
+    /// access to `result` may occur afterwards.
+    #[inline]
+    unsafe fn publish(&self, result: ApuResult) {
+        // SAFETY: sole producer has exclusive access to `result` prior to the
+        // `Release` store.
+        unsafe {
+            *self.result.get() = result;
+        }
+        self.done.store(true, Ordering::Release);
+    }
+
+    /// Copies out the published `ApuResult` after observing `is_done() == true`.
+    ///
+    /// # Safety
+    /// Caller must have observed `self.is_done() == true` (with `Acquire`) and
+    /// hold exclusive consumer ownership (popped under `Connection::state`).
+    #[inline]
+    unsafe fn read_published(&self) -> ApuResult {
+        debug_assert!(self.done.load(Ordering::Acquire));
+        // SAFETY: `Acquire` load of `done == true` synchronizes-with `publish`'s
+        // `Release` store; producer never writes again.
+        unsafe { *self.result.get() }
     }
 }
 
@@ -291,7 +354,8 @@ fn run(job: Job, pcm: &mut Vec<f32>) {
         command,
         slot,
     } = job;
-    let mut result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `run` is the sole producer for `slot` prior to `publish`.
+    let mut result = unsafe { slot.take_initial() };
     let id = result.id;
     {
         let mut s = shared.streams[stream]
@@ -345,8 +409,9 @@ fn run(job: Job, pcm: &mut Vec<f32>) {
         }
     }
     report(&id, kind, &result);
-    *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
-    slot.done.store(true, Ordering::Release);
+    // SAFETY: sole producer publishes `result` once with `Release` and never
+    // accesses `slot.result` afterwards.
+    unsafe { slot.publish(result) };
     if signal && shared.event != 0 {
         // SAFETY: connection event stays open while `in_flight > 0`.
         let _ = unsafe { SetEvent(shared.event as HANDLE) };
@@ -513,10 +578,7 @@ pub extern "system" fn XApuEnqueueCommand(
         PROCESS => Command::Process(unsafe { command.cast::<Process>().read_unaligned() }),
         _ => return INVALID_COMMAND,
     };
-    let slot = Arc::new(Slot {
-        done: AtomicBool::new(false),
-        result: Mutex::new(result),
-    });
+    let slot = Arc::new(Slot::new(result));
     let job = Job {
         shared: connection.shared.clone(),
         #[cfg(feature = "diagnostics")]
@@ -943,7 +1005,9 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     let Some(slot) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
-    let result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `is_done()` above observed `true` with `Acquire`, and `slot` was
+    // popped exclusively under `Connection::state`.
+    let result = unsafe { slot.read_published() };
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);

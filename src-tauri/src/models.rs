@@ -59,6 +59,18 @@ pub struct PortProfile {
     pub is_builtin: bool,
 }
 
+fn default_dlss_preset() -> String {
+    "auto".into()
+}
+
+fn default_lod_scale() -> String {
+    "default".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchOptions {
@@ -67,12 +79,12 @@ pub struct LaunchOptions {
     pub resolution: String,
     pub stream_budget_mb: Option<u32>, // None = auto by real GPU VRAM
     pub upscaler: String,              // "off" | "dlss" | "fsr" | "dittosr"
-    pub upscaler_scale: String,        // "native" | "ultra quality" | "quality" | "balanced" | "performance"
+    pub upscaler_scale: String,        // "native" | "ultra quality" | "quality" | "balanced" | "performance" | "ultra performance"
     pub frame_gen: String,             // "off" | "2x" | "3x" | "4x" | "5x" | "6x"
     pub frame_generator: String,       // "dlss" | "fsr" | "mvfg" | "ditto"
     pub fg_backend: String,            // "streamline" | "ngx"
     pub reflex: String,                // "off" | "on" | "boost"
-    pub vrs: String,                   // "off" | "foveated"
+    pub vrs: String,                   // "off" | "foveated" | "1x2" | "2x2"
     pub title_profile: String,         // "off" | "balanced" | "turbo"
     pub texture_detail: String,        // "full" | "1 level down" | "2 levels down"
     pub controls: String,              // "" | "mnk" | "pad"
@@ -83,6 +95,16 @@ pub struct LaunchOptions {
     pub kept_max_mb: u32,
     pub cpu_profile: bool,
     pub auto_pack_after_compile: bool,
+    #[serde(default = "default_dlss_preset")]
+    pub dlss_preset: String,           // "auto" | "M" | "K" | "J"
+    #[serde(default = "default_lod_scale")]
+    pub lod_scale: String,             // "default" | "0.5" | "0.75" | "1" | "1.5" | "2"
+    #[serde(default = "default_true")]
+    pub dsp_reverb: bool,
+    #[serde(default)]
+    pub no_tearing: bool,
+    #[serde(default)]
+    pub fast_replace_shaders: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,6 +375,11 @@ pub struct NvProfileStatus {
     pub available: bool,
     pub is_nvidia: bool,
     pub ok: bool,
+    pub current_mb: Option<u32>,
+    pub recommended_mb: u32,
+    pub vram_mib: u64,
+    /// "ok" | "too_low" | "oversized_for_vram" | "suboptimal_low" | "partial_exe" | "not_applicable"
+    pub status_kind: String,
     pub raw_output: String,
 }
 

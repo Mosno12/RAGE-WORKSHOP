@@ -26,7 +26,7 @@ mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -159,6 +159,20 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// The title's settings manager update's condition was hooked: a change
+/// made while the title runs takes effect at once, and [`asking`] runs
+/// every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The world LOD scale the `object_detail_distance` option asked for, as
+/// f32 bits (`0` = nothing asked): the title's LOD start-up stores 1.0 over
+/// it and a subsystem init 0.0, and its per-frame consumer divides by it, so
+/// [`lod_scale_once`] puts the asked value back.
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (the table's global; `0`
+/// until `apps/larp` `hooks.rs` `lod_scale` installed it).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -241,6 +255,28 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .find(|c| c.text.eq_ignore_ascii_case(t))
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+        }
+        Target::Field { kind: Kind::F32, .. } => {
+            let t = text.trim();
+            let min = s
+                .choices
+                .iter()
+                .map(|c| c.value)
+                .fold(f64::INFINITY, f64::min);
+            let max = s
+                .choices
+                .iter()
+                .map(|c| c.value)
+                .fold(f64::NEG_INFINITY, f64::max);
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| {
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (min..=max).contains(v))
+                })
         }
         Target::Field { .. } => text
             .trim()
@@ -399,7 +435,7 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{set_by_menu, shader_heap_is};
+pub use extra::{set_by_menu, shader_heap_is, shader_heap_recommended_is};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -589,8 +625,8 @@ pub fn load(path: PathBuf) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             match save(&path, &text) {
-                Ok(()) => println!(
-                    "settings       {} written with its defaults",
+                Ok(()) => tracing::info!(
+                    "settings: {} written with its defaults",
                     path.display()
                 ),
                 Err(e) => tracing::warn!(
@@ -665,6 +701,9 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+        if o.def.key == "object_detail_distance" {
+            lod_want(o.written());
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -682,8 +721,8 @@ pub fn load(path: PathBuf) {
                 .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
-    println!(
-        "settings       {}: {}{}",
+    tracing::info!(
+        "settings: {}: {}{}",
         path.display(),
         if set.is_empty() {
             "every option at default (the title's own values)".to_owned()
@@ -711,7 +750,7 @@ pub fn load(path: PathBuf) {
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
-        println!("resolution     the title's output size this run: {given}");
+        tracing::info!("resolution: the title's output size this run: {given}");
     }
     *state() = Some(State {
         path,
@@ -723,6 +762,12 @@ pub fn load(path: PathBuf) {
         applied: false,
     });
     larp_gpu::on_alt_enter(alt_enter_switched);
+    #[cfg(windows)]
+    {
+        larp_gpu::on_presenter_message(Some(
+            crate::modules::gameinput::mouse::handle_window_message,
+        ));
+    }
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
@@ -735,6 +780,7 @@ fn alt_enter_switched(borderless: bool) {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -743,6 +789,110 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+/// Whether the title's update's condition is hooked: a change made while
+/// the title runs takes effect at once, and [`asking`] (with the LOD
+/// scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// Whether `object_detail_distance` (via `LARP_LOD_SCALE` or `settings.ini`)
+/// currently has an explicit non-default override active.
+pub fn lod_scale_override_active() -> bool {
+    if LOD_WANT.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
+    if let Some(s) = state().as_ref()
+        && let Some(o) = s.opts.iter().find(|o| o.def.key == "object_detail_distance")
+    {
+        return o.written().is_some();
+    }
+    SETTINGS
+        .iter()
+        .find(|s| s.key == "object_detail_distance")
+        .and_then(env)
+        .is_some()
+}
+
+/// The value the `object_detail_distance` option asks this run for, `None`
+/// for the title's own: as much of it as the hold needs (`0` = nothing asked).
+/// When an active override is reset back to `None` (e.g. live in F10), writes
+/// `1.0f32` back to the world LOD global once so the world LOD restores
+/// immediately instead of staying stuck at the previous override.
+fn lod_want(want: Option<f64>) {
+    let next = want
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0, |v| (v as f32).to_bits());
+    let prev = LOD_WANT.swap(next, Ordering::Relaxed);
+    if prev != 0 && next == 0 {
+        let at = LOD_SCALE_AT.load(Ordering::Relaxed);
+        if at != 0 {
+            // SAFETY: the global the table names, in the image at `at`
+            // (registered via `lod_scale_at` before the title ran).
+            unsafe { (at as *mut u32).write_volatile(1.0f32.to_bits()) };
+        }
+    }
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's RVA plus the base, before the title ran): a f32,
+    // read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `object_detail_distance`
+/// option asked for is put back whenever the title has replaced it (its LOD
+/// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
+/// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
+///
+/// Called at the entry of the settings manager update's condition, which
+/// the title asks every frame in the world, so the correction lands before
+/// the next frame; from a thread's loop when that condition is not watched
+/// (no hook of it in this build).
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -954,6 +1104,9 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "object_detail_distance" {
+            lod_want(o.written());
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -975,16 +1128,16 @@ pub unsafe fn applying(block: *mut u8) {
                     ));
                 }
                 if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
-                    println!(
-                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
+                    tracing::info!(
+                        "frame rate: the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
                     );
                 }
             }
         }
     }
     if first {
-        println!(
-            "settings       the title's first settings apply: {}",
+        tracing::info!(
+            "settings: the title's first settings apply: {}",
             if ours.is_empty() {
                 "nothing of ours in it".to_owned()
             } else {
@@ -1021,10 +1174,16 @@ pub unsafe fn updating(manager: usize) {
 /// the update commits the change in the same frame. A change of the
 /// restart list needs no update (`larp_game::settings::When::Reset`).
 ///
+/// The frame's ask is also where the world LOD scale is held
+/// ([`lod_scale_once`]): before any return, so a frame that hands nothing
+/// over still corrects the scale the title's LOD start-up or its
+/// subsystem init has replaced.
+///
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1059,6 +1218,9 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        if o.def.key == "object_detail_distance" {
+            lod_want(o.written());
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
@@ -1083,8 +1245,8 @@ pub unsafe fn asking(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
-    println!(
-        "settings       given at once to the title's settings manager ({}): {}{}",
+    tracing::info!(
+        "settings: given at once to the title's settings manager ({}): {}{}",
         thread(),
         given.join(", "),
         if changed & 1 != 0 {
@@ -1114,12 +1276,18 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use larp_game::settings::{BLOCK_SIZE, Page, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
+        LOD_SAID, LOD_SCALE_AT, LOD_WANT, Opt, Pick, State, applying, env, file, get,
+        legacy_ui_size, lod_hold, lod_say, lod_scale_at, lod_scale_once,
+        lod_scale_override_active, menu, parse, put, state,
     };
+
+    static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1149,13 +1317,159 @@ mod tests {
         assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
     }
 
+    /// The hold writes only when the title's value differs from what was
+    /// asked for: a correction says its line once, an equal value and a run
+    /// with nothing asked for are silent, and the log stops at sixteen.
+    #[test]
+    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        // The title's LOD start-up stored 1.0: the asked 2.0 goes back, once.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // Already the asked value: nothing written, nothing said.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
+        // Nothing asked for: the title's own value stays as it is.
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // No global installed yet: nothing.
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
+        let said = std::sync::atomic::AtomicU8::new(0);
+        for i in 0..16 {
+            assert!(lod_say(&said), "line {i}");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+        assert!(!lod_say(&said), "sixteen lines a run");
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// End-to-end check on the real `"object_detail_distance"` setting:
+    /// `applying()` arms `LOD_WANT`, `lod_scale_once()` restores the override
+    /// over title `1.0` / `0.0` writes, resetting back to `None` writes `1.0`
+    /// back immediately, and `LARP_LOD_SCALE` parses finite in-range floats.
+    #[test]
+    fn lod_scale_once_holds_object_detail_distance_and_restores_on_reset() {
+        let _lock = STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct LodReset;
+        impl Drop for LodReset {
+            fn drop(&mut self) {
+                LOD_WANT.store(0, Ordering::Relaxed);
+                LOD_SCALE_AT.store(0, Ordering::Relaxed);
+                LOD_SAID.store(0, Ordering::Relaxed);
+                let _ = state().take();
+            }
+        }
+        let _reset = LodReset;
+
+        let lod = SETTINGS
+            .iter()
+            .find(|s| s.key == "object_detail_distance")
+            .expect("object_detail_distance setting exists");
+        assert_eq!(lod.page, Page::Picture);
+        assert_eq!(lod.env, Some("LARP_LOD_SCALE"));
+
+        let pick_075 = lod
+            .choices
+            .iter()
+            .position(|c| (c.value - 0.75).abs() < 1e-6)
+            .expect("0.75 choice exists");
+
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        lod_scale_at(at);
+        LOD_SAID.store(0, Ordering::Relaxed);
+
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def: lod,
+                wanted: Some(pick_075),
+                running: Some(pick_075),
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        });
+
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+        // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+        unsafe {
+            put(block, lod.target, 1.0);
+            applying(block);
+            assert_eq!(get(block, lod.target), Some(0.75));
+        }
+        assert!(lod_scale_override_active());
+        assert_eq!(LOD_WANT.load(Ordering::Relaxed), 0.75f32.to_bits());
+
+        // Title LOD start-up stores 1.0; `lod_scale_once` restores 0.75.
+        unsafe { (at as *mut u32).write_volatile(1.0f32.to_bits()) };
+        lod_scale_once();
+        assert_eq!(f32::from_bits(unsafe { (at as *const u32).read_volatile() }), 0.75);
+
+        // Subsystem init zeroes the global to 0.0; `lod_scale_once` restores 0.75.
+        unsafe { (at as *mut u32).write_volatile(0.0f32.to_bits()) };
+        lod_scale_once();
+        assert_eq!(f32::from_bits(unsafe { (at as *const u32).read_volatile() }), 0.75);
+
+        // Resetting back to default (`None`) writes 1.0 back immediately and disarms the hold.
+        if let Some(s) = state().as_mut() {
+            s.opts[0].wanted = None;
+            s.opts[0].running = None;
+        }
+        // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+        unsafe { applying(block) };
+        assert!(!lod_scale_override_active());
+        assert_eq!(LOD_WANT.load(Ordering::Relaxed), 0);
+        assert_eq!(f32::from_bits(unsafe { (at as *const u32).read_volatile() }), 1.0);
+
+        // Subsequent hold calls do not overwrite the restored value.
+        lod_scale_once();
+        assert_eq!(f32::from_bits(unsafe { (at as *const u32).read_volatile() }), 1.0);
+
+        // Verify `LARP_LOD_SCALE` F32 env parsing via an isolated variable name.
+        const VAR: &str = "LARP_TEST_1937_LOD_SCALE";
+        let isolated = Setting {
+            env: Some(VAR),
+            ..*lod
+        };
+        let parse_env = |val: &str| {
+            // SAFETY: only this test reads or writes `VAR`.
+            unsafe { std::env::set_var(VAR, val) };
+            let got = env(&isolated);
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(VAR) };
+            got
+        };
+        assert_eq!(parse_env("0.75"), Some(("0.75".to_owned(), 0.75)));
+        assert_eq!(parse_env("1"), Some(("1".to_owned(), 1.0)));
+        assert_eq!(parse_env(" 0.6 "), Some(("0.6".to_owned(), 0.6)));
+        assert_eq!(parse_env("0"), None);
+        assert_eq!(parse_env("0.0"), None);
+        assert_eq!(parse_env("-1"), None);
+        assert_eq!(parse_env("NaN"), None);
+        assert_eq!(parse_env("inf"), None);
+        assert_eq!(parse_env("10"), None);
+        assert_eq!(parse_env("junk"), None);
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first.
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _lock = STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")

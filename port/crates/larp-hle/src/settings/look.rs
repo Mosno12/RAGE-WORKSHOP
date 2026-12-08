@@ -385,11 +385,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Heap) => {
                 if act & RESET == 0 {
                     let now = super::extra::asked().or(super::extra::heap().flatten());
+                    let rec = super::extra::recommended_heap();
                     let to = match now {
                         Some(1024) if !back => 2048,
                         Some(2048) if back => 1024,
                         Some(mb @ (1024 | 2048)) => mb,
-                        _ => if back { 2048 } else { 1024 },
+                        _ => if back { if rec == 1024 { 2048 } else { 1024 } } else { rec },
                     };
                     if Some(to) != now && !super::extra::set_heap(to) {
                         s.menu.note = Some(t("look.heap.refused").to_owned());
@@ -740,7 +741,11 @@ fn view(s: &State) -> View {
         ),
         Some(Item::Heap) => {
             let read = super::extra::heap();
-            let mut notes = vec![t("look.heap.admin").to_owned()];
+            let rec = super::extra::recommended_heap();
+            let mut notes = vec![
+                t("look.heap.admin").to_owned(),
+                format!("\t{}", larp_core::i18n::format("look.heap.recommended", &[&heap_name(Some(rec))])),
+            ];
             if read.is_none() {
                 notes.push(t("look.heap.unknown").to_owned());
             }

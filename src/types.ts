@@ -44,6 +44,11 @@ export interface LaunchOptions {
   keptMaxMb: number;
   cpuProfile: boolean;
   autoPackAfterCompile: boolean;
+  dlssPreset: string;
+  lodScale: string;
+  dspReverb: boolean;
+  noTearing: boolean;
+  fastReplaceShaders: boolean;
 }
 
 export interface LauncherConfig {
@@ -84,6 +89,17 @@ export interface NvProfileStatus {
   available: boolean;
   isNvidia: boolean;
   ok: boolean;
+  currentMb: number | null;
+  recommendedMb: number;
+  vramMib: number;
+  statusKind:
+    | 'ok'
+    | 'too_low'
+    | 'oversized_for_vram'
+    | 'suboptimal_low'
+    | 'partial_exe'
+    | 'not_applicable'
+    | string;
   rawOutput: string;
 }
 

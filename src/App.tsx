@@ -109,17 +109,20 @@ export const App: React.FC = () => {
     }
   }, [notify]);
 
-  const checkGithub = useCallback(async () => {
-    setGhLoading(true);
-    try {
-      const res = await api.checkGithubUpdates();
-      setGithubCheck(res);
-    } catch (err) {
-      notify('error', String(err));
-    } finally {
-      setGhLoading(false);
-    }
-  }, [notify]);
+  const checkGithub = useCallback(
+    async (repoOverride?: string, channelOverride?: string) => {
+      setGhLoading(true);
+      try {
+        const res = await api.checkGithubUpdates(repoOverride, channelOverride);
+        setGithubCheck(res);
+      } catch (err) {
+        notify('error', String(err));
+      } finally {
+        setGhLoading(false);
+      }
+    },
+    [notify]
+  );
 
   useEffect(() => {
     let active = true;
@@ -311,12 +314,12 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleInstallOrUpdatePort = async (portId: string) => {
+  const handleInstallOrUpdatePort = async (portId: string, targetTag?: string | null) => {
     if (!config) return;
     setInstallingPortId(portId);
     setForcingUpdate(true);
     try {
-      const updated = await api.installOrUpdatePort(portId, newTaskId('port'));
+      const updated = await api.installOrUpdatePort(portId, newTaskId('port'), targetTag);
       setConfig(updated);
       await refreshDiskStatus();
       await checkGithub();
@@ -332,6 +335,33 @@ export const App: React.FC = () => {
     } finally {
       setInstallingPortId(null);
       setForcingUpdate(false);
+    }
+  };
+
+  const handleChangePortChannel = async (
+    portId: string,
+    channel: 'main' | 'release-candidate'
+  ) => {
+    if (!config) return;
+    const target = config.ports.find((p) => p.id === portId);
+    if (!target || target.channel === channel) return;
+    try {
+      const updated = await api.upsertPort(
+        { ...target, channel },
+        portId === config.activePortId
+      );
+      setConfig(updated);
+      if (portId === updated.activePortId) {
+        await checkGithub(target.githubRepo, channel);
+      }
+      notify(
+        'info',
+        config.language === 'ru'
+          ? `${target.name}: канал обновлений → ${channel === 'release-candidate' ? 'RC (Release Candidate)' : 'Stable (main)'}`
+          : `${target.name}: update channel → ${channel === 'release-candidate' ? 'RC (Release Candidate)' : 'Stable (main)'}`
+      );
+    } catch (err) {
+      notify('error', String(err));
     }
   };
 
@@ -505,6 +535,7 @@ export const App: React.FC = () => {
                     void checkGithub();
                   }}
                   onInstallOrUpdatePort={handleInstallOrUpdatePort}
+                  onChangePortChannel={handleChangePortChannel}
                   onUninstallPort={handleUninstallPort}
                   onNotify={notify}
                 />
@@ -535,9 +566,12 @@ export const App: React.FC = () => {
                   config={config}
                   githubCheck={githubCheck}
                   ghLoading={ghLoading}
+                  installingPortId={installingPortId}
                   downloadProgress={downloadProgress}
                   onUpdateConfig={persistConfig}
-                  onCheckGithub={checkGithub}
+                  onCheckGithub={() => checkGithub()}
+                  onChangePortChannel={handleChangePortChannel}
+                  onInstallPortTag={handleInstallOrUpdatePort}
                   onInstallAsset={handleInstallGithubAsset}
                 />
               )}

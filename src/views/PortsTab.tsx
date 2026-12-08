@@ -1,5 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import type { LauncherConfig, PortDiskStatus, PortProfile, TaskProgressEvent } from '../types';
+import type {
+  GithubCheckResponse,
+  LauncherConfig,
+  PortDiskStatus,
+  PortProfile,
+  TaskProgressEvent,
+} from '../types';
 import { api, formatBytes } from '../lib/api';
 import { t } from '../i18n/translations';
 import { Icon } from '../components/Icon';
@@ -12,7 +18,8 @@ interface PortsTabProps {
   installingPortId: string | null;
   portTaskProgress: TaskProgressEvent | null;
   onConfigReplaced: (next: LauncherConfig) => void;
-  onInstallOrUpdatePort: (portId: string) => Promise<void>;
+  onInstallOrUpdatePort: (portId: string, targetTag?: string | null) => Promise<void>;
+  onChangePortChannel: (portId: string, channel: 'main' | 'release-candidate') => Promise<void>;
   onUninstallPort: (portId: string) => Promise<void>;
   onNotify: (kind: 'info' | 'success' | 'warning' | 'error', msg: string) => void;
 }
@@ -24,6 +31,7 @@ export const PortsTab: React.FC<PortsTabProps> = ({
   portTaskProgress,
   onConfigReplaced,
   onInstallOrUpdatePort,
+  onChangePortChannel,
   onUninstallPort,
   onNotify,
 }) => {
@@ -33,12 +41,16 @@ export const PortsTab: React.FC<PortsTabProps> = ({
   const [saving, setSaving] = useState(false);
   const [showManualPath, setShowManualPath] = useState(false);
   const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null);
+  const [analogReleases, setAnalogReleases] = useState<GithubCheckResponse | null>(null);
+  const [analogReleasesLoading, setAnalogReleasesLoading] = useState(false);
+  const [selectedAnalogTag, setSelectedAnalogTag] = useState<string>('');
   const [switchProgress, setSwitchProgress] = useState<{ percent: number; label: string } | null>(
     null
   );
 
   const selectedPort =
     config.ports.find((p) => p.id === selectedId) ?? config.ports[0] ?? null;
+  const analogPort = config.ports.find((p) => p.id === 'analog-port') ?? null;
   const diskOf = (id: string) => portsDisk.find((d) => d.portId === id);
   const selectedDisk = selectedPort ? diskOf(selectedPort.id) : undefined;
 
@@ -48,6 +60,28 @@ export const PortsTab: React.FC<PortsTabProps> = ({
       setConfirmUninstallId(null);
     }
   }, [selectedPort]);
+
+  useEffect(() => {
+    if (!analogPort || selectedPort?.id !== 'analog-port') return;
+    let active = true;
+    setAnalogReleasesLoading(true);
+    void api
+      .checkGithubUpdates(analogPort.githubRepo, analogPort.channel)
+      .then((res) => {
+        if (!active) return;
+        setAnalogReleases(res);
+        setSelectedAnalogTag('');
+      })
+      .catch(() => {
+        // non-fatal offline fallback
+      })
+      .finally(() => {
+        if (active) setAnalogReleasesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedPort?.id, analogPort?.githubRepo, analogPort?.channel]);
 
   const handleSwitchPort = async (port: PortProfile) => {
     setSwitchProgress({
@@ -266,10 +300,37 @@ export const PortsTab: React.FC<PortsTabProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-outline-variant/60 text-xs font-mono">
-                    <span className="text-secondary inline-flex items-center gap-1">
-                      <Icon name="lock" size={12} />
-                      {port.githubRepo} (main)
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-secondary inline-flex items-center gap-1">
+                        <Icon name="lock" size={12} />
+                        {port.githubRepo} ({port.channel === 'release-candidate' ? 'RC' : 'main'})
+                      </span>
+                      {port.id === 'analog-port' && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex items-center rounded-md border border-outline-variant bg-surface-container-low p-0.5"
+                        >
+                          {(['main', 'release-candidate'] as const).map((ch) => {
+                            const chActive = (port.channel || 'main') === ch;
+                            return (
+                              <button
+                                key={ch}
+                                type="button"
+                                disabled={installingPortId !== null}
+                                onClick={() => void onChangePortChannel(port.id, ch)}
+                                className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${
+                                  chActive
+                                    ? 'bg-primary text-on-primary'
+                                    : 'text-on-surface-variant hover:text-on-surface'
+                                }`}
+                              >
+                                {ch === 'main' ? t(lang, 'ghChannelStable') : t(lang, 'ghChannelRc')}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
                     <span className="text-on-surface-variant tabular-nums">
                       {disk && disk.totalSizeBytes > 0
                         ? formatBytes(disk.totalSizeBytes)
@@ -321,6 +382,60 @@ export const PortsTab: React.FC<PortsTabProps> = ({
                 )}
               </div>
 
+              {/* Channel & Release Picker for LarpCity (`analog-port`) */}
+              {selectedPort.id === 'analog-port' && (
+                <div className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant flex flex-col gap-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-on-surface">{t(lang, 'ghChannel')}</span>
+                    <div className="inline-flex items-center rounded-md border border-outline-variant bg-surface-container-lowest p-0.5">
+                      {(['main', 'release-candidate'] as const).map((ch) => {
+                        const chActive = (selectedPort.channel || 'main') === ch;
+                        return (
+                          <button
+                            key={ch}
+                            type="button"
+                            disabled={installingPortId !== null || analogReleasesLoading}
+                            onClick={() => void onChangePortChannel(selectedPort.id, ch)}
+                            className={`px-2.5 py-0.5 rounded font-mono text-[11px] font-semibold transition-colors ${
+                              chActive
+                                ? 'bg-primary text-on-primary'
+                                : 'text-on-surface-variant hover:text-on-surface'
+                            }`}
+                          >
+                            {ch === 'main' ? t(lang, 'ghChannelStable') : t(lang, 'ghChannelRc')}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <label className="flex flex-col gap-1 text-on-surface-variant font-semibold">
+                    <span>{t(lang, 'ghSelectVersion')}</span>
+                    <select
+                      value={selectedAnalogTag}
+                      disabled={analogReleasesLoading || installingPortId !== null}
+                      onChange={(e) => setSelectedAnalogTag(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-mono text-xs text-on-surface focus:outline-none focus:border-primary disabled:opacity-60"
+                    >
+                      <option value="">
+                        {analogReleasesLoading
+                          ? '...'
+                          : analogReleases?.latestRelease
+                            ? `${lang === 'ru' ? 'Авто по каналу' : 'Auto (channel)'} — ${analogReleases.latestRelease.tagName}`
+                            : lang === 'ru'
+                              ? 'Авто по каналу (последний релиз)'
+                              : 'Auto (latest for channel)'}
+                      </option>
+                      {(analogReleases?.releases ?? []).map((rel) => (
+                        <option key={rel.tagName} value={rel.tagName}>
+                          {rel.tagName}
+                          {rel.prerelease ? ' (pre-release)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
+
               {/* Primary Install / Update / Switch Actions */}
               <div className="flex flex-col gap-2">
                 <Tooltip
@@ -328,8 +443,8 @@ export const PortsTab: React.FC<PortsTabProps> = ({
                   text={
                     selectedDisk?.installed && selectedDisk.managed
                       ? lang === 'ru'
-                        ? 'Проверить последний релиз на GitHub и установить обновление по -UPDATE.zip поверх установленного порта (сохраняя настройки и game-dir.txt)'
-                        : 'Check GitHub and overlay the latest -UPDATE.zip on top of this installed port (preserving settings & game-dir.txt)'
+                        ? 'Проверить релиз на GitHub и установить обновление по -UPDATE.zip поверх установленного порта (сохраняя настройки и game-dir.txt)'
+                        : 'Check GitHub and overlay -UPDATE.zip on top of this installed port (preserving settings & game-dir.txt)'
                       : lang === 'ru'
                         ? 'Скачать полную сборку (-FULL.zip) с GitHub со всеми DLL/DLSS/FSR, автоматически настроить game-dir.txt и подключить к лаунчеру'
                         : 'Download the complete -FULL.zip build from GitHub with all DLLs/DLSS/FSR and auto-configure game-dir.txt'
@@ -338,7 +453,14 @@ export const PortsTab: React.FC<PortsTabProps> = ({
                   <button
                     type="button"
                     disabled={installingPortId !== null}
-                    onClick={() => void onInstallOrUpdatePort(selectedPort.id)}
+                    onClick={() =>
+                      void onInstallOrUpdatePort(
+                        selectedPort.id,
+                        selectedPort.id === 'analog-port' && selectedAnalogTag
+                          ? selectedAnalogTag
+                          : null
+                      )
+                    }
                     className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-primary text-on-primary text-sm font-semibold hover:bg-primary-container disabled:opacity-50"
                   >
                     <Icon
@@ -352,11 +474,11 @@ export const PortsTab: React.FC<PortsTabProps> = ({
                           : 'Downloading & installing...'
                         : selectedDisk?.installed && selectedDisk.managed
                           ? lang === 'ru'
-                            ? `Обновить ${selectedPort.name} (-UPDATE)`
-                            : `Update ${selectedPort.name} (-UPDATE)`
+                            ? `Обновить ${selectedPort.name}${selectedPort.id === 'analog-port' && selectedAnalogTag ? ` → ${selectedAnalogTag}` : ''} (-UPDATE)`
+                            : `Update ${selectedPort.name}${selectedPort.id === 'analog-port' && selectedAnalogTag ? ` → ${selectedAnalogTag}` : ''} (-UPDATE)`
                           : lang === 'ru'
-                            ? `Установить ${selectedPort.name} (-FULL)`
-                            : `Install ${selectedPort.name} (-FULL)`}
+                            ? `Установить ${selectedPort.name}${selectedPort.id === 'analog-port' && selectedAnalogTag ? ` ${selectedAnalogTag}` : ''} (-FULL)`
+                            : `Install ${selectedPort.name}${selectedPort.id === 'analog-port' && selectedAnalogTag ? ` ${selectedAnalogTag}` : ''} (-FULL)`}
                     </span>
                   </button>
                 </Tooltip>

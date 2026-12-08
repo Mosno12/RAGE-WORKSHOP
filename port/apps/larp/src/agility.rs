@@ -16,12 +16,12 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
-/// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
+/// 1.621.0), or what [`choose`] puts in its place before Direct3D 12 is
 /// loaded. (An atomic: the same bytes as a `u32`, in memory that can be
 /// written.)
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
+pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(621);
 
 /// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
 /// has that load wait for its first use, so this, first thing in `main`,
@@ -33,8 +33,8 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   are then made by element (that runtime has no `ID3D12Device15`).
 /// - no `D3D12\D3D12Core.dll` beside the program: Windows' own, in place
 ///   of a loader that makes no device.
-/// - a `D3D12Core.dll` there of another version than 620: that version
-///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
+/// - a `D3D12Core.dll` there of another version than 621: that version
+///   (asking for 621 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
     let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
@@ -44,7 +44,7 @@ pub fn choose() {
         (true, _) => (os_runtime(), "LARP_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
+        (false, Some(Some(621))) => return,
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
     D3D12SDKVersion.store(version, Ordering::Relaxed);
@@ -52,7 +52,7 @@ pub fn choose() {
 }
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
-/// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.
+/// `1.<sdk>.<patch>.0`, e.g. 1.621.0.0): from its `VS_FIXEDFILEINFO`.
 fn agility_version(dll: &[u8]) -> Option<u32> {
     let signature = 0xFEEF_04BD_u32.to_le_bytes();
     let at = dll.windows(4).position(|w| w == signature)?;
@@ -142,6 +142,7 @@ mod tests {
 
     #[test]
     fn agility_runtimes_are_read_by_their_file_version() {
+        assert_eq!(agility_version(&fixed(1, 621)), Some(621));
         assert_eq!(agility_version(&fixed(1, 620)), Some(620));
         assert_eq!(agility_version(&fixed(1, 614)), Some(614));
     }
@@ -186,7 +187,7 @@ mod tests {
         put(va.wrapping_add(0x2c), va.wrapping_add(0x32).to_le_bytes().to_vec());
         put(va.wrapping_add(0x30), (0u16).to_le_bytes().to_vec()); // ordinal 0
         put(va.wrapping_add(0x32), b"D3D12SDKVersion\0".to_vec());
-        put(va.wrapping_add(0x42), (620u32).to_le_bytes().to_vec());
+        put(va.wrapping_add(0x42), (621u32).to_le_bytes().to_vec());
         // Only write what fits inside the section: a section whose end
         // wraps u32 holds no export data, and the parser must reject it.
         for (rva, bytes) in writes {
@@ -206,7 +207,7 @@ mod tests {
 
     #[test]
     fn a_well_formed_synthetic_pe32_exports_its_version() {
-        assert_eq!(exported_sdk_version(&synthetic_pe(0x1000, 0x60)), Some(620));
+        assert_eq!(exported_sdk_version(&synthetic_pe(0x1000, 0x60)), Some(621));
     }
 
     #[test]

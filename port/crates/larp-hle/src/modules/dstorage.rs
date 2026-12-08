@@ -23,7 +23,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, DerefMut};
 use std::os::windows::fs::FileExt;
@@ -131,6 +131,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
     if path.is_null() {
         return E_INVALIDARG;
     }
@@ -141,7 +142,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_RANDOM_ACCESS,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -616,8 +617,66 @@ struct BlockedWinner {
     bypasses: usize,
 }
 
+/// O(1) dense lane table indexed directly by lane ID, replacing
+/// `HashMap<u64, Lane>` to avoid per-enqueue SipHash overhead.
+#[derive(Default)]
+struct LaneTable(Vec<Option<Lane>>);
+
+impl LaneTable {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[inline]
+    fn get(&self, id: &u64) -> Option<&Lane> {
+        usize::try_from(*id).ok().and_then(|i| self.0.get(i)?.as_ref())
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: &u64) -> Option<&mut Lane> {
+        usize::try_from(*id).ok().and_then(|i| self.0.get_mut(i)?.as_mut())
+    }
+
+    fn insert(&mut self, id: u64, lane: Lane) {
+        let idx = usize::try_from(id).expect("lane id fits usize");
+        if idx >= self.0.len() {
+            self.0.resize_with(idx + 1, || None);
+        }
+        self.0[idx] = Some(lane);
+    }
+
+    fn remove(&mut self, id: &u64) -> Option<Lane> {
+        let idx = usize::try_from(*id).ok()?;
+        let removed = self.0.get_mut(idx)?.take();
+        while self.0.last().is_some_and(Option::is_none) {
+            self.0.pop();
+        }
+        removed
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, &Lane)> {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|l| (i as u64, l)))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Lane> {
+        self.0.iter().filter_map(Option::as_ref)
+    }
+}
+
+impl std::ops::Index<&u64> for LaneTable {
+    type Output = Lane;
+
+    #[inline]
+    fn index(&self, id: &u64) -> &Self::Output {
+        self.get(id).expect("lane id present")
+    }
+}
+
 struct Lanes {
-    lanes: HashMap<u64, Lane>,
+    lanes: LaneTable,
     destinations: destinations::Destinations,
     next_id: u64,
     /// Submission order over all queues.
@@ -729,7 +788,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         .get_or_init(|| {
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
-                    lanes: HashMap::new(),
+                    lanes: LaneTable::new(),
                     destinations: Default::default(),
                     next_id: 0,
                     next_seq: 0,
@@ -873,7 +932,7 @@ impl Lanes {
         let (_, winner_id, winner_seq, winner_staging) = self
             .lanes
             .iter()
-            .filter_map(|(&id, l)| {
+            .filter_map(|(id, l)| {
                 let (seq, req, _, _) = l.reads.front()?;
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
@@ -903,7 +962,7 @@ impl Lanes {
             let Some(bypass_id) = self
                 .lanes
                 .iter()
-                .filter_map(|(&id, l)| {
+                .filter_map(|(id, l)| {
                     let (seq, req, _, _) = l.reads.front()?;
                     fits(staging_bytes(req)).then_some((key(l, *seq), id))
                 })
@@ -1385,24 +1444,43 @@ fn execute(request: &Request, into: Option<&Destination>, worker_id: usize) -> R
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
-        let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = ScratchBuf::take(size);
-            let n = unpacked_source(request, bc, worker_id)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+    if let Some(wanted) = &wanted {
+        // Warm hits targeting `Destination::Buffer` (unwatched layer mip buffer)
+        // read straight into the destination slice with zero scratch copy and
+        // zero repeat CRC32 after the entry's first validated read in this session.
+        if !store::check() && matches!(into, Some(Destination::Buffer(_))) {
+            let mut hit = false;
+            stats::timed(Phase::Store, || {
+                into_destination(request, into, size, |out| {
+                    if let Some(n) = wanted.get_into(out) {
+                        hit = true;
+                        Ok(n)
+                    } else {
+                        Ok(0)
+                    }
+                })
+            })?;
+            if hit {
+                return Ok(Served::Stored);
+            }
+        } else if let Some(stored) = stats::timed(Phase::Store, || wanted.get()) {
+            let bytes = stored.bytes();
+            if store::check() {
+                let mut decoded = ScratchBuf::take(size);
+                let n = unpacked_source(request, bc, worker_id)
+                    .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+                    .ok();
+                wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+            }
+            let n = bytes.len().min(size);
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                })
+            })?;
+            return Ok(Served::Stored);
         }
-        let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
-        })?;
-        return Ok(Served::Stored);
     }
     let source = unpacked_source(request, bc, worker_id)?;
     let mut kept = None;
@@ -1754,7 +1832,7 @@ mod queue_tests {
 
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
-            lanes: HashMap::new(),
+            lanes: LaneTable::new(),
             destinations: Default::default(),
             next_id: 0,
             next_seq: 0,
@@ -2048,6 +2126,16 @@ mod queue_tests {
         lanes.finish(&resumed, Ok(()));
     }
 
+    /// One at a time for the tests that hand out a mip buffer. They ask
+    /// `larp_gpu::mips` what lies at their buffer's address after it is
+    /// freed, and that table is the process's: run together, one test's new
+    /// buffer can be given the address another's has just left, which then
+    /// reads as a buffer where the test expects the title's own memory.
+    fn mip_buffers() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
         let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
             kind: larp_gpu::mips::Kind::Whole,
@@ -2072,6 +2160,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
+        let _one = mip_buffers();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let req = Request {
@@ -2103,6 +2192,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let _one = mip_buffers();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
@@ -2158,6 +2248,7 @@ mod queue_tests {
 
     #[test]
     fn enqueue_on_closed_queue_releases_mip_destination() {
+        let _one = mip_buffers();
         let q = queue_for_test();
         close(q);
 

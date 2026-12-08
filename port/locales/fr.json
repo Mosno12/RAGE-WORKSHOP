@@ -9,7 +9,8 @@
         "fr-LU"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : {0} nv-profile --mb {1}",
+        "advisor.nv_heap_oversized": "[advisor] Le tas de shaders NVIDIA est à {0} Mio sur un GPU de {1} Mio ; {2} Mio est recommandé pour les cartes 8–10 Go.",
         "advisor.nv_heap_warn": "[advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut (risque de plantage Device Lost 0x887A0005).",
         "advisor.ram_below_rated": "[advisor] La RAM fonctionne à {0} MT/s (nominale {1} MT/s — XMP/EXPO semble désactivé dans le BIOS).",
         "controls.about.keyboard_driving": "Activée, W/S contrôlent l'accélérateur et le frein des voitures, bateaux et motos. Redémarrage du jeu requis.",
@@ -48,11 +49,12 @@
         "look.foot.reset_default": "Valeur par défaut",
         "look.foot.select": "Sélectionner",
         "look.foot.switch_tab": "Changer d’onglet",
-        "look.heap.about": "La mémoire du pilote pour les shaders compilés. À 512 Mio par défaut, le jeu peut s’arrêter (périphérique perdu) ; 1024 ou 2048 Mio l’évitent.",
+        "look.heap.about": "La mémoire du pilote pour les shaders compilés. À 512 Mio par défaut, le jeu peut s’arrêter (périphérique perdu) ; utilisez 1024 Mio sur les GPU 8–10 Go ou 2048 Mio sur 12 Go+.",
         "look.heap.admin": "La modifier demande les droits d’administrateur à Windows ; pris en compte au prochain démarrage.",
         "look.heap.asked": "Demandé : {0}. Redémarrez le jeu pour l’utiliser.",
         "look.heap.driver_default": "défaut du pilote",
         "look.heap.label": "Tas de shaders NVIDIA",
+        "look.heap.recommended": "Recommandé pour votre GPU : {0}.",
         "look.heap.refused": "Non modifié : droits d’administrateur refusés.",
         "look.heap.unknown": "Non lu : aucun pilote NVIDIA n’a répondu.",
         "look.intensity.medium": "Moyenne",

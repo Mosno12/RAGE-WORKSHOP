@@ -6,7 +6,8 @@
         "en-GB"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: {0} nv-profile --mb {1}",
+        "advisor.nv_heap_oversized": "[advisor] NVIDIA shader heap is {0} MiB on a {1} MiB GPU; {2} MiB is recommended for 8–10 GB cards to save VRAM.",
         "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
         "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",
         "controls.about.keyboard_driving": "When enabled, W/S control throttle and brake in cars, boats and bikes. Requires a game restart.",
@@ -45,11 +46,12 @@
         "look.foot.reset_default": "Reset to default",
         "look.foot.select": "Select",
         "look.foot.switch_tab": "Switch tab",
-        "look.heap.about": "The driver’s memory for compiled shaders. At its default of 512 MiB the game can stop with a lost device; 1024 or 2048 MiB avoids it.",
+        "look.heap.about": "The driver’s memory for compiled shaders. At its default of 512 MiB the game can stop with a lost device; use 1024 MiB on 8–10 GB GPUs or 2048 MiB on 12 GB+ GPUs.",
         "look.heap.admin": "Changing it asks Windows for Administrator rights and takes effect at the next start.",
         "look.heap.asked": "Asked: {0}. Restart the game to use it.",
         "look.heap.driver_default": "driver default",
         "look.heap.label": "NVIDIA shader heap",
+        "look.heap.recommended": "Recommended for your GPU: {0}.",
         "look.heap.refused": "Not changed: Administrator rights were not given.",
         "look.heap.unknown": "Not read: no NVIDIA driver answered.",
         "look.intensity.medium": "Medium",

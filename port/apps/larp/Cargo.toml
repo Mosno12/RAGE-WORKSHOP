@@ -29,6 +29,7 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Dxgi"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [features]

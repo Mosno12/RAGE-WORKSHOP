@@ -162,6 +162,15 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Whether its vertices carry bone indices or weights: a skinned mesh
+    /// (characters' faces, skin, hair, clothes).
+    pub(crate) fn skinned(&self) -> bool {
+        self.names.iter().any(|n| {
+            let n = n.to_bytes();
+            n.eq_ignore_ascii_case(b"BLENDINDICES") || n.eq_ignore_ascii_case(b"BLENDWEIGHT")
+        })
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -348,7 +357,9 @@ impl GraphicsState {
                     e.AlignedByteOffset
                 };
                 let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                next[slot] = offset + bytes;
+                // Saturating: a catalog record can name an offset near
+                // u32::MAX, which wrapped (or panicked in debug) here.
+                next[slot] = offset.saturating_add(bytes);
                 Input {
                     slot: slot as u32,
                     offset,
@@ -583,6 +594,13 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Precomputed at creation: `true` if any stage matches `vrs::FORCE_1X1_HASHES`
+    /// (hair strands, PBR hair, dither, decoration bakes), container hair/dither/skinned
+    /// hints, or skinned vertex input (`BLENDINDICES`/`BLENDWEIGHT`).
+    pub(crate) vrs_force_1x1: bool,
+    /// Precomputed at creation: `true` for known heavy deferred/tiled-lighting shaders
+    /// that remain eligible for VRS even on depthless passes.
+    pub(crate) vrs_coarse_safe: bool,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -897,6 +915,8 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                vrs_force_1x1: false,
+                vrs_coarse_safe: false,
             });
         }
         let Some(g) = g else {
@@ -921,6 +941,19 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let mut vrs_force_1x1 = g.skinned()
+            || bound.iter().any(|s| crate::vrs::is_force_1x1_shader_hash(&s.shader.hash));
+        if !vrs_force_1x1 && crate::vrs::is_active() {
+            for s in &bound {
+                let (force_1x1, hint_skinned) = crate::vrs::scan_container_hints(&s.shader.container);
+                if force_1x1 || hint_skinned {
+                    vrs_force_1x1 = true;
+                    break;
+                }
+            }
+        }
+        let vrs_coarse_safe = !vrs_force_1x1
+            && bound.iter().any(|s| crate::vrs::is_coarse_safe_shader_hash(&s.shader.hash));
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
@@ -954,6 +987,8 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                vrs_force_1x1,
+                vrs_coarse_safe,
             });
         }
 
@@ -1080,6 +1115,8 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            vrs_force_1x1,
+            vrs_coarse_safe,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

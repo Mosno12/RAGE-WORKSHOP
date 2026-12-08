@@ -70,7 +70,10 @@ extern "C" HRESULT larp_d3d12ma_create(
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         // Streamed textures are non-MSAA; 64 KiB heap alignment packs better than 4 MiB MSAA alignment.
-        pool.Flags = made.deny_msaa ? D3D12MA::POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED : D3D12MA::POOL_FLAG_NONE;
+        // Pools smaller than 4 MiB (e.g. 2 MiB on 8 GB GPUs) must also forbid MSAA placement so
+        // D3D12MA never requests a 4 MiB MSAA heap alignment for a 2 MiB block.
+        const bool force_no_msaa = made.deny_msaa || made.blocks[i] < (4ULL << 20);
+        pool.Flags = force_no_msaa ? D3D12MA::POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED : D3D12MA::POOL_FLAG_NONE;
         pool.BlockSize = made.blocks[i];
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
@@ -140,7 +143,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
     if (info->SizeInBytes > heaps->blocks[pool_idx] ||
-        (heaps->deny_msaa && (desc->SampleDesc.Count > 1 || info->Alignment > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))) {
+        ((heaps->deny_msaa || heaps->blocks[pool_idx] < (4ULL << 20)) &&
+         (desc->SampleDesc.Count > 1 || info->Alignment > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);

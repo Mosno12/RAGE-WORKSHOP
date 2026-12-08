@@ -230,6 +230,18 @@ thread_local! {
 const PARALLEL_COPY_MIN: usize = 512 << 10;
 const PARALLEL_COPY_CHUNK: usize = 256 << 10;
 
+/// Whether a dirty-span gap `[gap_start, gap_end)` inside `copy_stale_parts` may
+/// be coalesced into the preceding span: only when the gap is `<= KERNEL_PAGE`
+/// (4 KiB), no overlapping in-flight GPU shader writes exist (`!flights_write`),
+/// and the intervening page is strictly non-GPU-owned (`!gpu_owned_page`).
+#[inline]
+fn can_coalesce_dirty_gap(gap_start: usize, gap_end: usize, flights_write: bool, gpu_owned_page: bool) -> bool {
+    gap_end > gap_start
+        && gap_end - gap_start <= KERNEL_PAGE
+        && !flights_write
+        && !gpu_owned_page
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -322,6 +334,9 @@ pub(crate) struct Shadow {
     slab: Option<crate::ownedslab::Placed>,
     /// Whether this copy was counted in `SMALL[0]` at creation.
     small: bool,
+    /// Highest graphics submission fence value at which this shadow's buffer
+    /// contents became ready (for scoped async compute `sends_at`).
+    ready_gfx_fence: AtomicU64,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -935,6 +950,10 @@ impl Flights {
     }
 }
 
+thread_local! {
+    static MERGE_PIECE_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The merge of what the card wrote in a stretch of a copy. `now` is what
 /// the card's memory holds there, read once; `was` is the copy's reference
 /// for the stretch (its snapshot, or the CPU's side of a copy in the card's
@@ -956,13 +975,20 @@ impl Flights {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
-    for (a, n) in changed_runs(now, was) {
-        let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
-        if title != card {
-            title.copy_from_slice(card);
-            runs.push((at + a, n));
+    MERGE_PIECE_RUNS.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        changed_runs_into(now, was, &mut scratch);
+        for &(a, n) in scratch.iter() {
+            let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
+            if title != card {
+                title.copy_from_slice(card);
+                runs.push((at + a, n));
+            }
         }
-    }
+        if scratch.capacity() > 4096 {
+            *scratch = Vec::new();
+        }
+    });
 }
 
 /// Stores the runs of a merge ([`merge_piece`]) into title memory: `runs`
@@ -1110,10 +1136,11 @@ const NOT_WATCHED: u8 = 2;
 
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
 // Only the first or last unequal chunk needs a byte-wise search.
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
 const DIFF_CHUNK: usize = 32;
 
-/// Where `a` and `b` first differ within their common length.
-fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
+fn first_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -1124,8 +1151,8 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
 }
 
-/// Where `a` and `b` last differ within their common length.
-fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
+fn last_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -1138,6 +1165,146 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         .zip(&b_chunks[chunk])
         .rposition(|(x, y)| x != y)
         .map(|i| chunk * DIFF_CHUNK + i)
+}
+
+/// 64-byte unrolled AVX2 forward mismatch scan (inline when compiled with `+avx2`).
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"))]
+#[cfg_attr(target_feature = "avx2", inline)]
+unsafe fn first_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let len = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len <= a.len(), b.len()`; unaligned loads allow any alignment.
+        let (m0, m1) = unsafe {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let b0 = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+            let a1 = _mm256_loadu_si256(ap.add(i + 32) as *const __m256i);
+            let b1 = _mm256_loadu_si256(bp.add(i + 32) as *const __m256i);
+            let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(a0, b0)) as u32;
+            let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(a1, b1)) as u32;
+            (m0, m1)
+        };
+        if (m0 & m1) != u32::MAX {
+            if m0 != u32::MAX {
+                return Some(i + (!m0).trailing_zeros() as usize);
+            }
+            return Some(i + 32 + (!m1).trailing_zeros() as usize);
+        }
+        i += 64;
+    }
+    if i + 32 <= len {
+        // SAFETY: `i + 32 <= len <= a.len(), b.len()`.
+        let m = unsafe {
+            let av = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let bv = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(av, bv)) as u32
+        };
+        if m != u32::MAX {
+            return Some(i + (!m).trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    while i < len {
+        if a[i] != b[i] {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 64-byte unrolled AVX2 reverse mismatch scan (inline when compiled with `+avx2`).
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"))]
+#[cfg_attr(target_feature = "avx2", inline)]
+unsafe fn last_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let len = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut end = len;
+    while end >= 64 {
+        let base = end - 64;
+        // SAFETY: `base + 64 == end <= len <= a.len(), b.len()`.
+        let (m0, m1) = unsafe {
+            let a0 = _mm256_loadu_si256(ap.add(base) as *const __m256i);
+            let b0 = _mm256_loadu_si256(bp.add(base) as *const __m256i);
+            let a1 = _mm256_loadu_si256(ap.add(base + 32) as *const __m256i);
+            let b1 = _mm256_loadu_si256(bp.add(base + 32) as *const __m256i);
+            let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(a0, b0)) as u32;
+            let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(a1, b1)) as u32;
+            (m0, m1)
+        };
+        if (m0 & m1) != u32::MAX {
+            if m1 != u32::MAX {
+                return Some(base + 32 + (31 - (!m1).leading_zeros() as usize));
+            }
+            return Some(base + (31 - (!m0).leading_zeros() as usize));
+        }
+        end = base;
+    }
+    if end >= 32 {
+        let base = end - 32;
+        // SAFETY: `base + 32 == end <= len <= a.len(), b.len()`.
+        let m = unsafe {
+            let av = _mm256_loadu_si256(ap.add(base) as *const __m256i);
+            let bv = _mm256_loadu_si256(bp.add(base) as *const __m256i);
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(av, bv)) as u32
+        };
+        if m != u32::MAX {
+            return Some(base + (31 - (!m).leading_zeros() as usize));
+        }
+        end = base;
+    }
+    while end > 0 {
+        end -= 1;
+        if a[end] != b[end] {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Where `a` and `b` first differ within their common length.
+#[inline]
+fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: compiled with static AVX2 support.
+        unsafe { first_difference_avx2(a, b) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if a.len().min(b.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 feature check succeeded above.
+            return unsafe { first_difference_avx2(a, b) };
+        }
+        first_difference_scalar(a, b)
+    }
+}
+
+/// Where `a` and `b` last differ within their common length.
+#[inline]
+fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: compiled with static AVX2 support.
+        unsafe { last_difference_avx2(a, b) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if a.len().min(b.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 feature check succeeded above.
+            return unsafe { last_difference_avx2(a, b) };
+        }
+        last_difference_scalar(a, b)
+    }
 }
 
 /// The unit shader writes are looked for and put back in.
@@ -1735,12 +1902,12 @@ pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
-/// The runs of bytes where `now` differs from `was` (of one length), as
-/// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
-fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+/// Populates `runs` (cleared first) with the runs of bytes where `now` differs
+/// from `was` (of one length), as (offset, bytes) in order: every differing
+/// byte is in a run and no equal byte is.
+fn changed_runs_scalar_into(now: &[u8], was: &[u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Equal bytes, eight at a time while they last.
@@ -1759,18 +1926,18 @@ fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         }
         runs.push((first, i - first));
     }
-    runs
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+#[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"))]
+#[cfg_attr(target_feature = "avx2", inline)]
+unsafe fn changed_runs_avx2_into(now: &[u8], was: &[u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
 
+    runs.clear();
     let n = now.len().min(was.len());
     let now_ptr = now.as_ptr();
     let was_ptr = was.as_ptr();
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Skip equal bytes 32 at a time using AVX2 unaligned loads.
@@ -1819,18 +1986,41 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         }
         runs.push((first, i - first));
     }
-    runs
 }
 
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
+#[inline]
+fn changed_runs_into(now: &[u8], was: &[u8], runs: &mut Vec<(usize, usize)>) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        if now.len().min(was.len()) >= 32 {
+            // SAFETY: compiled with static AVX2 support.
+            unsafe { changed_runs_avx2_into(now, was, runs) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
         if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime AVX2 feature check succeeded above.
-            return unsafe { changed_runs_avx2(now, was) };
+            unsafe { changed_runs_avx2_into(now, was, runs) };
+            return;
         }
     }
-    changed_runs_scalar(now, was)
+    changed_runs_scalar_into(now, was, runs);
+}
+
+#[cfg(test)]
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    changed_runs_scalar_into(now, was, &mut runs);
+    runs
+}
+
+#[cfg(test)]
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    changed_runs_into(now, was, &mut runs);
+    runs
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -2405,7 +2595,22 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             small: false,
+            ready_gfx_fence: AtomicU64::new(0),
         }
+    }
+
+    /// Records the graphics fence value at which this shadow's buffer contents
+    /// became ready (monotonic max, `Release`), used by scoped async compute `sends_at`.
+    #[allow(dead_code)]
+    pub fn mark_ready_gfx_fence(&self, fence: u64) {
+        self.ready_gfx_fence.fetch_max(fence, Ordering::Release);
+    }
+
+    /// Highest graphics fence value recorded via [`Shadow::mark_ready_gfx_fence`]
+    /// (`0` if never marked).
+    #[allow(dead_code)]
+    pub fn ready_gfx_fence(&self) -> u64 {
+        self.ready_gfx_fence.load(Ordering::Acquire)
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):
@@ -3144,6 +3349,7 @@ impl Shadow {
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
+        let mut scratch_runs: Vec<(usize, usize)> = Vec::new();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3193,13 +3399,13 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
-                    if runs.len() > *runs_left {
+                    changed_runs_into(title, held, &mut scratch_runs);
+                    if scratch_runs.len() > *runs_left {
                         MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
                         return true;
                     }
-                    *runs_left -= runs.len();
-                    for (r, m) in runs {
+                    *runs_left -= scratch_runs.len();
+                    for &(r, m) in &scratch_runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
                         self.card_changed(at + r, at + r + m);
                         MERGED[1].fetch_add(1, Ordering::Relaxed);
@@ -3214,7 +3420,8 @@ impl Shadow {
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
                     let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
+                    changed_runs_into(title, held, &mut scratch_runs);
+                    for &(r, m) in &scratch_runs {
                         // SAFETY: inside the copy's mapping. The card may be
                         // writing the copy beside these bytes; they are
                         // written here and nothing around them.
@@ -3305,9 +3512,9 @@ impl Shadow {
                 GAPS[0].fetch_add(1, Ordering::Relaxed);
                 GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
             }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+            return gaps.into_iter().map(|(a, e)| self.update_free(a, e, true)).sum();
         }
-        self.update_free(from, to)
+        self.update_free(from, to, false)
     }
 
     /// [`Shadow::update`] of `gaps` (in order, apart; where no shader
@@ -3395,7 +3602,7 @@ impl Shadow {
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
-            bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
+            bytes += group.iter().map(|&(a, b)| self.update_free(a, b, true)).sum::<usize>();
         }
         bytes
     }
@@ -3455,8 +3662,9 @@ impl Shadow {
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
-    /// shader writes.
-    fn update_free(&self, from: usize, to: usize) -> usize {
+    /// shader writes. `flights_write` is `true` if the enclosing shadow update
+    /// saw any overlapping in-flight GPU shader writes (`!busy.is_empty()`).
+    fn update_free(&self, from: usize, to: usize, flights_write: bool) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             // Lock-free fast path when `ask_once`/`ask_ahead` covers `[first, last)`
             // and conservative `WRITTEN_EPOCHS` bounds show zero dirty pages.
@@ -3497,7 +3705,7 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale_parts(from, to, now, &scratch.parts, &mut scratch.spans);
+                let copied = self.copy_stale_parts(from, to, now, &scratch.parts, &mut scratch.spans, flights_write);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -3547,6 +3755,7 @@ impl Shadow {
         now: u64,
         written: &[(usize, u64, u64, u16)],
         spans: &mut Vec<(usize, usize)>,
+        flights_write: bool,
     ) -> usize {
         spans.clear();
         let base = self.start as usize / PAGE;
@@ -3555,14 +3764,37 @@ impl Shadow {
         let mut writes = written.iter().peekable();
         let last = (to - 1) / PAGE;
         let mut had_partial = false;
+        let echo_overlaps = |lo: usize, hi: usize| -> bool {
+            if !self.echo.any.load(Ordering::Acquire) {
+                return false;
+            }
+            let first_4k = lo / KERNEL_PAGE;
+            let last_4k = hi.div_ceil(KERNEL_PAGE);
+            (first_4k..last_4k).any(|p| self.echo.may_echo(p))
+        };
         let mut push_span = |a: usize, b: usize| {
             let (a, b) = (a.max(from).max(start), b.min(to).min(end));
             if a >= b {
                 return;
             }
-            match spans.last_mut() {
-                Some(prev) if a <= prev.1 => prev.1 = prev.1.max(b),
-                _ => spans.push((a, b)),
+            let merge = match spans.last() {
+                Some(&(_, prev_end)) if a <= prev_end => true,
+                Some(&(_, prev_end)) if a - prev_end <= KERNEL_PAGE => {
+                    let gpu_owned_page = self.owned
+                        || self.taken
+                        || self.pieces
+                        || self.fed
+                        || echo_overlaps(prev_end, a)
+                        || crate::regions::touches_owned(prev_end, a - prev_end);
+                    can_coalesce_dirty_gap(prev_end, a, flights_write, gpu_owned_page)
+                }
+                _ => false,
+            };
+            if merge {
+                let prev = spans.last_mut().unwrap();
+                prev.1 = prev.1.max(b);
+            } else {
+                spans.push((a, b));
             }
         };
 
@@ -5790,6 +6022,98 @@ mod tests {
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
+
+        // Verify `changed_runs_into` reuses a single Vec without reallocating on shrinking/repeated calls.
+        let mut reused = Vec::with_capacity(64);
+        let cap_ptr = reused.as_ptr();
+        let cap_len = reused.capacity();
+        let buf_a = vec![0x33u8; 256];
+        let mut buf_b = buf_a.clone();
+        buf_b[5] ^= 1;
+        buf_b[70] ^= 1;
+        changed_runs_into(&buf_a, &buf_b, &mut reused);
+        assert_eq!(reused, vec![(5, 1), (70, 1)]);
+        changed_runs_into(&buf_a, &buf_a, &mut reused);
+        assert!(reused.is_empty());
+        assert_eq!(reused.as_ptr(), cap_ptr);
+        assert_eq!(reused.capacity(), cap_len);
+    }
+
+    #[test]
+    fn first_and_last_difference_match_scalar_across_edge_cases_and_fuzz() {
+        for len in [0usize, 1, 7, 15, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 257] {
+            let a = vec![0x5Au8; len];
+            let b = vec![0x5Au8; len];
+            assert_eq!(first_difference(&a, &b), first_difference_scalar(&a, &b));
+            assert_eq!(last_difference(&a, &b), last_difference_scalar(&a, &b));
+
+            let c = vec![0xA5u8; len];
+            assert_eq!(first_difference(&a, &c), first_difference_scalar(&a, &c));
+            assert_eq!(last_difference(&a, &c), last_difference_scalar(&a, &c));
+        }
+
+        // Single-byte diff at every offset 0..136 across unaligned starts 0..32.
+        let base = vec![0x22u8; 168];
+        for start in 0..32 {
+            let a = &base[start..start + 136];
+            for pos in 0..136 {
+                let mut b = a.to_vec();
+                b[pos] ^= 0x80;
+                assert_eq!(first_difference(a, &b), Some(pos));
+                assert_eq!(last_difference(a, &b), Some(pos));
+                assert_eq!(first_difference(a, &b), first_difference_scalar(a, &b));
+                assert_eq!(last_difference(a, &b), last_difference_scalar(a, &b));
+            }
+        }
+
+        // Unequal slice lengths stop at min(a.len(), b.len()).
+        let short = vec![1u8; 70];
+        let mut long = vec![1u8; 140];
+        long[100] = 9;
+        assert_eq!(first_difference(&short, &long), None);
+        assert_eq!(last_difference(&short, &long), None);
+        long[69] = 7;
+        assert_eq!(first_difference(&short, &long), Some(69));
+        assert_eq!(last_difference(&short, &long), Some(69));
+
+        // Deterministic fuzz across 4 KiB buffers.
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..64 {
+            let len = 4096 - (case % 65);
+            let mut a = vec![0u8; len];
+            for byte in &mut a {
+                *byte = (next() & 0xFF) as u8;
+            }
+            let mut b = a.clone();
+            if case % 5 != 0 {
+                let count = 1 + (next() as usize % 8);
+                for _ in 0..count {
+                    let pos = (next() as usize) % len;
+                    b[pos] ^= 0xFF;
+                }
+            }
+            assert_eq!(first_difference(&a, &b), first_difference_scalar(&a, &b));
+            assert_eq!(last_difference(&a, &b), last_difference_scalar(&a, &b));
+        }
+    }
+
+    #[test]
+    fn can_coalesce_dirty_gap_respects_size_and_gpu_ownership_guards() {
+        assert!(can_coalesce_dirty_gap(0x1000, 0x2000, false, false));
+        assert!(can_coalesce_dirty_gap(0x1000, 0x1001, false, false));
+        assert!(!can_coalesce_dirty_gap(0x1000, 0x1000, false, false));
+        assert!(!can_coalesce_dirty_gap(0x2000, 0x1000, false, false));
+        assert!(!can_coalesce_dirty_gap(0x1000, 0x2001, false, false));
+        assert!(!can_coalesce_dirty_gap(0x1000, 0x3000, false, false));
+        assert!(!can_coalesce_dirty_gap(0x1000, 0x2000, true, false));
+        assert!(!can_coalesce_dirty_gap(0x1000, 0x2000, false, true));
+        assert!(!can_coalesce_dirty_gap(0x1000, 0x2000, true, true));
     }
 }
 

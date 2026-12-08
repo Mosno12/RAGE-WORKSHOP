@@ -180,6 +180,41 @@ pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+enum DstHeaps<'a> {
+    /// Whole destination range `[dst, dst + len)` lies outside all shader-visible heaps.
+    None,
+    /// Whole destination range `[dst, dst + len)` lies inside one shader-visible heap.
+    Single(&'a Heap, u32),
+    /// Destination range crosses a heap boundary; fall back to per-slot `mirror`.
+    Mixed,
+}
+
+/// Resolves the shader-visible heap covering `[dst, dst + len)` once for bulk
+/// copies (`copy_simple`), avoiding per-slot [`shader_slot`] scans.
+fn shader_range<'a>(dst: u64, len: u64) -> DstHeaps<'a> {
+    let Some(end) = dst.checked_add(len) else {
+        return DstHeaps::Mixed;
+    };
+    // SAFETY: null, or a list published for the run.
+    let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+        return DstHeaps::None;
+    };
+    for &(start, heap_end, at) in heaps {
+        if dst >= start && end <= heap_end {
+            // SAFETY: a heap is in the list until it is dropped.
+            let heap = unsafe { &*(at as *const Heap) };
+            return match heap.index(dst) {
+                Some(base) => DstHeaps::Single(heap, base),
+                None => DstHeaps::Mixed,
+            };
+        }
+        if dst < heap_end && end > start {
+            return DstHeaps::Mixed;
+        }
+    }
+    DstHeaps::None
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
@@ -503,62 +538,14 @@ impl View {
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
-#[derive(Default)]
-struct FxHasher(u64);
-
-impl std::hash::Hasher for FxHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-            self.write_u64(w);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
-            self.write_u64(u64::from(w));
-            bytes = &bytes[4..];
-        }
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.write_u64(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.write_u64(u64::from(i));
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
-    }
-}
-
-type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+use larp_core::fx::{FxHashMap, FxHasher};
 
 #[inline]
 fn fx_hash_view(view: &View) -> u64 {
-    use std::hash::Hash;
-    let mut h = FxHasher::default();
+    use std::hash::{Hash, Hasher};
+    let mut h = FxHasher::new();
     view.hash(&mut h);
-    std::hash::Hasher::finish(&h)
+    h.finish()
 }
 
 /// Lock-free paged mirror of `VIEWS.list` (`LARP_OPT_LOCKFREE_VIEWS`).
@@ -870,9 +857,9 @@ thread_local! {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::HashMap<View, u32, FxBuildHasher>,
+    index: FxHashMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::HashMap<usize, Vec<u32>, FxBuildHasher>,
+    by_resource: FxHashMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
     /// ([`Views::entry`]). A placed view that no longer fits in a record
@@ -886,8 +873,8 @@ struct Views {
 static VIEWS: std::sync::LazyLock<std::sync::Mutex<Views>> = std::sync::LazyLock::new(|| {
     std::sync::Mutex::new(Views {
         list: Vec::new(),
-        index: std::collections::HashMap::with_hasher(FxBuildHasher::default()),
-        by_resource: std::collections::HashMap::with_hasher(FxBuildHasher::default()),
+        index: FxHashMap::default(),
+        by_resource: FxHashMap::default(),
         free: Vec::new(),
         ownerless: std::collections::VecDeque::new(),
         shapes: 0,
@@ -1182,6 +1169,55 @@ fn ownerless_cap() -> usize {
     })
 }
 
+/// How full the views' table is, for [`fill_line`]: placed views' shapes
+/// numbered, table entries of views without a resource kept, and placed
+/// views since the last line that found the shapes full (each took
+/// [`VIEWS`]' lock to become such an entry). Written under that lock, on
+/// the paths that number a new shape or make a new entry only.
+static FILL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Whether the shapes have been full, and the entries without a resource at
+/// their cap, yet: each is told once.
+static FILL_TOLD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// Tells once that `FILL_TOLD[which]` has happened.
+fn tell_once(which: usize, text: impl FnOnce() -> String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !FILL_TOLD[which].load(Relaxed) && !FILL_TOLD[which].swap(true, Relaxed) {
+        tracing::warn!("{}", text());
+    }
+}
+
+/// Whether a line kept to one every `every` ms is due at `now`: the first
+/// caller at or past `next` moves it on.
+fn due(next: &std::sync::atomic::AtomicU64, now: u64, every: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = next.load(Relaxed);
+    now >= at && next.compare_exchange(at, now + every, Relaxed, Relaxed).is_ok()
+}
+
+/// The text of [`fill_line`].
+fn fill_text(shapes: u64, ownerless: u64, cap: usize, full: u64) -> String {
+    let cap = if cap == 0 { "no cap".to_owned() } else { format!("cap {cap}") };
+    format!(
+        "views' table: placed views' shapes {shapes} of {SHAPES} ({:.1}%); entries without a resource {ownerless} \
+         ({cap}); placed views that found the shapes full since the last line: {full}",
+        shapes as f64 * 100.0 / SHAPES as f64,
+    )
+}
+
+/// One line every five minutes (all builds) on how full the views' table
+/// is: a long session slows as the shapes of placed views fill and new
+/// placed views then become entries under [`VIEWS`]' lock.
+pub(crate) fn fill_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !due(&NEXT, crate::host::now_ms(), 300_000) {
+        return;
+    }
+    let text = fill_text(FILL[0].load(Relaxed), FILL[1].load(Relaxed), ownerless_cap(), FILL[2].swap(0, Relaxed));
+    tracing::info!("{text}");
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -1192,12 +1228,15 @@ impl Views {
             Err(place) => place,
         };
         if self.shapes >= SHAPES {
+            FILL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tell_once(0, || format!("views' table: placed views' shapes are full ({SHAPES}); new ones become entries"));
             return None;
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
+        FILL[0].store(self.shapes as u64, std::sync::atomic::Ordering::Relaxed);
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
@@ -1215,9 +1254,11 @@ impl Views {
         if fresh && view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..)) {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
+                tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
                 let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
                 self.free_ownerless(i, generation);
             }
+            FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         words
     }
@@ -1648,6 +1689,88 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Bitmask over the 64 [`STRIPE`] entries touched by `count` slots of `step`
+/// bytes starting at `start`.
+#[inline]
+fn stripe_mask_for_range(start: u64, count: u64, step: u64) -> u64 {
+    const _: () = assert!(STRIPES == 64);
+    if count == 0 || step == 0 {
+        return 0;
+    }
+    match step {
+        32 => {
+            if count >= 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1).rotate_left(((start >> 5) & 63) as u32)
+            }
+        }
+        16 => {
+            let first = start >> 5;
+            let last = (start + (count - 1) * 16) >> 5;
+            let span = last - first + 1;
+            if span >= 64 {
+                u64::MAX
+            } else {
+                ((1u64 << span) - 1).rotate_left((first & 63) as u32)
+            }
+        }
+        _ => {
+            let mut mask = 0u64;
+            for k in 0..count.min(64) {
+                mask |= 1u64 << ((((start + k * step) >> 5) as usize) % STRIPES);
+            }
+            mask
+        }
+    }
+}
+
+/// Guard marking every stripe in `0` as having a bulk descriptor copy under
+/// way, released with `STRIPE_DONE - 1` on drop.
+struct WritingMask(u64);
+
+impl WritingMask {
+    #[inline]
+    fn acquire(mask: u64) -> Self {
+        use std::sync::atomic::{Ordering, fence};
+        let mut bits = mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            STRIPE[idx].0.fetch_add(1, Ordering::Relaxed);
+            bits &= bits - 1;
+        }
+        if mask != 0 {
+            fence(Ordering::Release);
+        }
+        Self(mask)
+    }
+}
+
+impl Drop for WritingMask {
+    #[inline]
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        let mut bits = self.0;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            STRIPE[idx].0.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+            bits &= bits - 1;
+        }
+    }
+}
+
+/// Overlap-safe bulk copy of `count` slots of `step` bytes from `src` to `dst`,
+/// bracketed once across all touched [`STRIPE`] entries.
+#[inline]
+fn copy_bytes_striped(dst: u64, src: u64, count: u64, step: u64) {
+    if count == 0 || step == 0 || dst == src {
+        return;
+    }
+    let _writing = WritingMask::acquire(stripe_mask_for_range(dst, count, step));
+    // SAFETY: both ranges are descriptor slots the title owns; `ptr::copy` is overlap-safe.
+    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, (count * step) as usize) };
+}
+
 /// Spin iterations in [`read_record`] before sleeping 1 ms.
 ///
 /// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
@@ -1860,6 +1983,27 @@ fn view_at_locked(i: u32, generation: u32) -> Option<View> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let &(view, current) = views.list.get(i as usize)?;
     (current == generation).then_some(view)
+}
+
+/// Lock-free liveness verification for a `(i, generation)` key already matched
+/// in `HostHeap::made`: inline kinds (`CONSTANT`, `PLACED`, `MIP`) never expire
+/// once materialized, while table entries (`kind == 0`) verify `VIEW_PAGES`
+/// generation without decoding the full 18-word `View` payload.
+#[inline]
+pub(super) fn record_key_is_live(i: u32, generation: u32) -> bool {
+    if generation >> KIND_SHIFT != 0 {
+        return true;
+    }
+    if generation == 0 {
+        return false;
+    }
+    if crate::perf_flags::opt_lockfree_views()
+        && let Some(s) = view_slot_live_state(i)
+    {
+        let live_gen = ((s >> 1) & u64::from(GENERATIONS)) as u32;
+        return live_gen == generation;
+    }
+    false
 }
 
 /// Diagnostics: what the record at a handle names ([`named`]).
@@ -2141,29 +2285,175 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+/// Bulk descriptor copy into a live [`host::HostHeap`]: pre-checks 32B/16B
+/// record equality before overwriting so unchanged slots whose host slot
+/// already matches `[tag, i, generation]` (or clean null) skip both memory
+/// writes and `mirror_by`, performs one overlap-safe bulk `ptr::copy` over the
+/// trimmed mutated span, and mirrors only mutated or unmade slots.
+fn copy_simple_to_host(count: u32, dst: u64, src: u64, step: u64, host: &host::HostHeap, base: u32) {
+    let fast = crate::perf_flags::opt_fast_make_from();
+    if count == 1 {
+        if step == 32 {
+            // SAFETY: `src` and `dst` are 32-byte view descriptor slots owned by the title.
+            let src_raw = unsafe { (src as *const [u64; 4]).read_unaligned() };
+            let dst_raw = unsafe { (dst as *const [u64; 4]).read_unaligned() };
+            if src_raw == dst_raw {
+                let tag = dst_raw[0] as u32;
+                let vi = (dst_raw[0] >> 32) as u32;
+                let generation = dst_raw[1] as u32;
+                if fast && host.unchanged_write_matches(base, dst, tag, vi, generation) {
+                    return;
+                }
+                host.mirror_by(base, dst, host::By::Write);
+                return;
+            }
+            {
+                let _writing = writing(dst);
+                // SAFETY: `dst` is a 32-byte view descriptor slot owned by the title.
+                unsafe { (dst as *mut [u64; 4]).write_unaligned(src_raw) };
+            }
+            host.mirror_by(base, dst, host::By::Write);
+            return;
+        }
+        if step == 16 {
+            // SAFETY: `src` and `dst` are 16-byte sampler descriptor slots owned by the title.
+            let src_raw = unsafe { (src as *const [u64; 2]).read_unaligned() };
+            let dst_raw = unsafe { (dst as *const [u64; 2]).read_unaligned() };
+            if src_raw == dst_raw {
+                let tag = dst_raw[0] as u32;
+                let vi = (dst_raw[0] >> 32) as u32;
+                let generation = dst_raw[1] as u32;
+                if fast && host.unchanged_write_matches(base, dst, tag, vi, generation) {
+                    return;
+                }
+                host.mirror_by(base, dst, host::By::Write);
+                return;
+            }
+            {
+                let _writing = writing(dst);
+                // SAFETY: `dst` is a 16-byte sampler descriptor slot owned by the title.
+                unsafe { (dst as *mut [u64; 2]).write_unaligned(src_raw) };
+            }
+            host.mirror_by(base, dst, host::By::Write);
+            return;
+        }
+    }
+
+    if step != 32 && step != 16 {
+        copy_bytes_striped(dst, src, u64::from(count), step);
+        for off in 0..count {
+            host.mirror_by(base + off, dst + u64::from(off) * step, host::By::Write);
+        }
+        return;
+    }
+
+    const INLINE_WORDS: usize = 16; // covers up to 1,024 slots on stack with zero allocation
+    let n_words = (count as usize).div_ceil(64);
+    let mut stack_bits = [0u64; INLINE_WORDS];
+    let mut heap_bits = Vec::new();
+    let mirror_bits: &mut [u64] = if n_words <= INLINE_WORDS {
+        &mut stack_bits[..n_words]
+    } else {
+        heap_bits.resize(n_words, 0);
+        &mut heap_bits
+    };
+
+    let mut first_changed: Option<u32> = None;
+    let mut last_changed: u32 = 0;
+    for off in 0..count {
+        let byte_off = u64::from(off) * step;
+        let dst_at = dst + byte_off;
+        let src_at = src + byte_off;
+        let (same, tag, vi, generation) = if step == 32 {
+            // SAFETY: `src_at` and `dst_at` are 32-byte view descriptor slots owned by the title.
+            let s = unsafe { (src_at as *const [u64; 4]).read_unaligned() };
+            let d = unsafe { (dst_at as *const [u64; 4]).read_unaligned() };
+            (s == d, d[0] as u32, (d[0] >> 32) as u32, d[1] as u32)
+        } else {
+            // SAFETY: `src_at` and `dst_at` are 16-byte sampler descriptor slots owned by the title.
+            let s = unsafe { (src_at as *const [u64; 2]).read_unaligned() };
+            let d = unsafe { (dst_at as *const [u64; 2]).read_unaligned() };
+            (s == d, d[0] as u32, (d[0] >> 32) as u32, d[1] as u32)
+        };
+        if !same {
+            if first_changed.is_none() {
+                first_changed = Some(off);
+            }
+            last_changed = off;
+            mirror_bits[(off as usize) >> 6] |= 1u64 << (off & 63);
+        } else if !(fast && host.unchanged_write_matches(base + off, dst_at, tag, vi, generation)) {
+            mirror_bits[(off as usize) >> 6] |= 1u64 << (off & 63);
+        }
+    }
+
+    if let Some(first) = first_changed {
+        let span = u64::from(last_changed - first + 1);
+        let byte_start = u64::from(first) * step;
+        copy_bytes_striped(dst + byte_start, src + byte_start, span, step);
+    }
+
+    for (wi, &word) in mirror_bits.iter().enumerate() {
+        let mut bits = word;
+        let slot_base = (wi as u32) << 6;
+        while bits != 0 {
+            let tz = bits.trailing_zeros();
+            let off = slot_base + tz;
+            host.mirror_by(base + off, dst + u64::from(off) * step, host::By::Write);
+            bits &= bits - 1;
+        }
+    }
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
+    if count == 0 || step == 0 || dst == 0 || src == 0 {
+        return;
+    }
     let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
-        // Slot by slot, each write counted in its stripe ([`writing`]); from
-        // the last slot back where the destination overlaps the source past
-        // its start, as a copy of the whole range would.
-        let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+    let dst_heaps = if matches!(kind, VIEWS_KIND | SAMPLERS) {
+        shader_range(dst, len)
+    } else {
+        DstHeaps::None
+    };
+    match dst_heaps {
+        DstHeaps::Single(heap, base) => {
+            if let Some(host_opt) = heap.host.get() {
+                if let Some(host) = host_opt {
+                    copy_simple_to_host(count, dst, src, step, host, base);
+                } else {
+                    copy_bytes_striped(dst, src, u64::from(count), step);
+                }
+            } else {
+                copy_bytes_striped(dst, src, u64::from(count), step);
+                let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+                match heap.host.get() {
+                    None => pending.extend(base..base + count),
+                    Some(host_opt) => {
+                        drop(pending);
+                        if let Some(host) = host_opt {
+                            for off in 0..count {
+                                host.mirror_by(base + off, dst + u64::from(off) * step, host::By::Write);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        DstHeaps::None => {
+            copy_bytes_striped(dst, src, u64::from(count), step);
         }
-        // The only writes into the title's persistent tables.
-        if kind == VIEWS_KIND {
-            crate::tablefill::written(dst, len);
+        DstHeaps::Mixed => {
+            copy_bytes_striped(dst, src, u64::from(count), step);
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step, host::By::Write);
+            }
         }
+    }
+    // The only writes into the title's persistent tables.
+    if kind == VIEWS_KIND {
+        crate::tablefill::written(dst, len);
     }
 }
 
@@ -2321,7 +2611,27 @@ pub(super) static OWNERLESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+
+    #[test]
+    fn fill_line_is_due_once_per_interval() {
+        let next = std::sync::atomic::AtomicU64::new(0);
+        assert!(due(&next, 10, 300_000));
+        assert!(!due(&next, 10, 300_000));
+        assert!(!due(&next, 300_009, 300_000));
+        assert!(due(&next, 300_010, 300_000));
+        assert!(!due(&next, 300_011, 300_000));
+    }
+
+    #[test]
+    fn fill_text_names_counts_and_cap() {
+        let full = fill_text(SHAPES as u64, 1 << 20, 1 << 20, 42);
+        assert!(full.contains(&format!("shapes {SHAPES} of {SHAPES} (100.0%)")), "{full}");
+        assert!(full.contains("entries without a resource 1048576 (cap 1048576)"), "{full}");
+        assert!(full.ends_with("since the last line: 42"), "{full}");
+        let empty = fill_text(0, 0, 0, 0);
+        assert!(empty.contains("(0.0%)") && empty.contains("(no cap)"), "{empty}");
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
@@ -2515,5 +2825,85 @@ mod tests {
         let w1_again = words_for(v1);
         assert_ne!(w1_again, w1);
         assert_eq!(view_at(w1_again[0], w1_again[1]), Some(v1));
+    }
+
+    #[test]
+    fn stripe_mask_for_range_matches_per_slot_stripes() {
+        use super::{STRIPES, stripe_mask_for_range};
+        for step in [16u64, 32, 128] {
+            for start_off in [0u64, 16, 32, 96, 31 * 32, 63 * 32] {
+                let start = 0x10_0000 + start_off;
+                for count in [0u64, 1, 2, 3, 15, 16, 32, 63, 64, 65, 130] {
+                    let mut expected = 0u64;
+                    for k in 0..count {
+                        expected |= 1u64 << ((((start + k * step) >> 5) as usize) % STRIPES);
+                    }
+                    assert_eq!(
+                        stripe_mask_for_range(start, count, step),
+                        expected,
+                        "step={step} start={start:#x} count={count}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_simple_handles_forward_backward_and_self_overlap() {
+        use super::{VIEWS_KIND, copy_simple};
+
+        #[repr(align(32))]
+        struct Buf([[u64; 4]; 16]);
+
+        let make_init = || {
+            let mut b = Buf([[0; 4]; 16]);
+            for (i, slot) in b.0.iter_mut().enumerate() {
+                let v = i as u64 + 1;
+                *slot = [v, v * 10, v * 100, v * 1000];
+            }
+            b
+        };
+
+        // Backward overlap (dst > src): copy 8 slots from [2..10) to [4..12).
+        let mut b = make_init();
+        let mut expected = make_init();
+        expected.0.copy_within(2..10, 4);
+        let base = b.0.as_mut_ptr() as u64;
+        copy_simple(std::ptr::null(), 8, base + 4 * 32, base + 2 * 32, VIEWS_KIND);
+        assert_eq!(b.0, expected.0);
+
+        // Forward overlap (dst < src): copy 8 slots from [4..12) to [2..10).
+        let mut b = make_init();
+        let mut expected = make_init();
+        expected.0.copy_within(4..12, 2);
+        let base = b.0.as_mut_ptr() as u64;
+        copy_simple(std::ptr::null(), 8, base + 2 * 32, base + 4 * 32, VIEWS_KIND);
+        assert_eq!(b.0, expected.0);
+
+        // Self copy (dst == src): untouched.
+        let mut b = make_init();
+        let expected = make_init();
+        let base = b.0.as_mut_ptr() as u64;
+        copy_simple(std::ptr::null(), 8, base + 3 * 32, base + 3 * 32, VIEWS_KIND);
+        assert_eq!(b.0, expected.0);
+    }
+
+    #[test]
+    fn record_key_is_live_tracks_table_entries_and_inline_kinds() {
+        use super::{CONSTANT, KIND_SHIFT, PLACED, View, forget, record_key_is_live, words_for};
+
+        assert!(record_key_is_live(0, CONSTANT << KIND_SHIFT));
+        assert!(record_key_is_live(0, PLACED << KIND_SHIFT));
+        assert!(!record_key_is_live(0, 0));
+
+        let resource: usize = 0x0000_6B6B_1234_0040;
+        let view = View::Shader(resource, Some([28, 4, 0, 0, 1, 2, 3, 4, 5, 6]));
+        let w = words_for(view);
+        if crate::perf_flags::opt_lockfree_views() {
+            assert!(record_key_is_live(w[0], w[1]));
+            assert!(!record_key_is_live(w[0], w[1] + 1));
+        }
+        forget(resource);
+        assert!(!record_key_is_live(w[0], w[1]));
     }
 }

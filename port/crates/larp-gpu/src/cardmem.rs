@@ -260,8 +260,24 @@ fn stall_clear_limit(budget: u64) -> u64 {
 }
 
 #[inline]
-fn should_clear_paging_stall(now_us: u64, until_us: u64, f: Figures, recent_wait_us: u64) -> bool {
-    if now_us < until_us || f.used > stall_clear_limit(f.budget) {
+fn should_clear_paging_stall(
+    now_us: u64,
+    until_us: u64,
+    f: Figures,
+    normal_budget: u64,
+    recent_wait_us: u64,
+) -> bool {
+    // Compare against the un-trimmed `normal_budget` (not `f.budget`, which
+    // already had `STALL_TRIM_EXTRA = 384 MiB` subtracted — subtracting another
+    // `STALL_CLEAR_HEADROOM = 256 MiB` pushed the clear floor to 6,071 MiB on an
+    // 8 GB RTX 5060 and deadlocked `PAGING_STALL_ACTIVE` forever).
+    if now_us < until_us || f.used > stall_clear_limit(normal_budget) {
+        return false;
+    }
+    if normal_budget < SMALL_CARD_BUDGET
+        && f.system > SYSTEM_CRITICAL_HEADROOM
+        && f.used >= f.system - SYSTEM_CRITICAL_HEADROOM
+    {
         return false;
     }
     if recent_wait_us == u64::MAX {
@@ -271,14 +287,19 @@ fn should_clear_paging_stall(now_us: u64, until_us: u64, f: Figures, recent_wait
     }
 }
 
-fn try_clear_paging_stall_if_unchanged(observed_epoch: u64, now_us: u64, f: Figures) -> bool {
+fn try_clear_paging_stall_if_unchanged(
+    observed_epoch: u64,
+    now_us: u64,
+    f: Figures,
+    normal_budget: u64,
+) -> bool {
     let _guard = STALL_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if STALL_EPOCH.load(Acquire) != observed_epoch || !PAGING_STALL_ACTIVE.load(Acquire) {
         return false;
     }
     let until_us = STALL_TRIM_UNTIL_US.load(Acquire);
     let recent_wait_us = RECENT_CARD_WAIT_US.load(Acquire);
-    if !should_clear_paging_stall(now_us, until_us, f, recent_wait_us) {
+    if !should_clear_paging_stall(now_us, until_us, f, normal_budget, recent_wait_us) {
         return false;
     }
     PAGING_STALL_ACTIVE.store(false, Release);
@@ -566,24 +587,25 @@ fn look() -> (Option<Figures>, u64) {
     let stall_epoch = STALL_EPOCH.load(Acquire);
     let mut stall = PAGING_STALL_ACTIVE.load(Acquire);
     let raw = host.video_memory();
+    let normal_budget_opt = raw.map(|[system, _, ..]| effective_budget_for(system, asked, phys, tuned, env_phys, false));
     l.figures = raw.map(|[system, used, ..]| Figures {
         budget: effective_budget_for(system, asked, phys, tuned, env_phys, stall),
         system,
         used,
     });
     if stall
-        && let Some(f) = l.figures
-        && try_clear_paging_stall_if_unchanged(stall_epoch, crate::host::now_us(), f)
+        && let (Some(f), Some(normal_budget)) = (l.figures, normal_budget_opt)
+        && try_clear_paging_stall_if_unchanged(stall_epoch, crate::host::now_us(), f, normal_budget)
     {
         stall = false;
         l.figures = raw.map(|[system, used, ..]| Figures {
-            budget: effective_budget_for(system, asked, phys, tuned, env_phys, false),
+            budget: normal_budget,
             system,
             used,
         });
         tracing::info!(
             used_mb = f.used >> 20,
-            budget_mb = f.budget >> 20,
+            budget_mb = normal_budget >> 20,
             "card memory: GPU paging stall cleared; restoring normal VRAM budget"
         );
     }
@@ -623,6 +645,22 @@ fn look() -> (Option<Figures>, u64) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// The un-trimmed target VRAM threshold for `f.system` (ignoring any active
+/// `STALL_TRIM_EXTRA` subtraction) so paging-stall streak detection compares
+/// `f.used` against the real target rather than the already-trimmed stall target.
+pub(crate) fn normal_target_for(f: Figures) -> u64 {
+    let tuned = opt_vram_tune();
+    let normal_budget = effective_budget_for(
+        f.system,
+        ASKED.load(Relaxed),
+        adapter_vram(),
+        tuned,
+        env_phys_reserve(),
+        false,
+    );
+    target_for(normal_budget, tuned, env_card_margin())
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -784,10 +822,36 @@ pub(crate) const KEPT_DROPPED_CAP_BYTES: usize = 10;
 const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Monotonic cumulative counters for Spike Flight Recorder deltas (never swapped to zero).
+static KEPT_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static KEPT_DROPPED_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
+    if what == KEPT_DROPPED {
+        KEPT_DROPPED_TOTAL.fetch_add(n, Relaxed);
+    } else if what == KEPT_DROPPED_BYTES {
+        KEPT_DROPPED_BYTES_TOTAL.fetch_add(n, Relaxed);
+    }
+}
+
+/// Monotonic totals of kept mip textures dropped for budget pressure `(count, bytes)`.
+#[inline]
+pub(crate) fn kept_dropped_totals() -> (u64, u64) {
+    (
+        KEPT_DROPPED_TOTAL.load(Relaxed),
+        KEPT_DROPPED_BYTES_TOTAL.load(Relaxed),
+    )
+}
+
+/// Lock-free snapshot `(used_mb, target_mb, system_mb, in_paging_stall)` from `FAST_LOOK`
+/// for opt-in Spike Flight Recorder logging (0 locks, 0 DXGI syscalls).
+#[inline]
+pub(crate) fn fast_snapshot_mb() -> Option<(u64, u64, u64, bool)> {
+    let (_, _, stall, figs, _) = read_fast_look()?;
+    let f = figs?;
+    Some((f.used >> 20, f.target() >> 20, f.system >> 20, stall))
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -942,15 +1006,24 @@ mod tests {
         STALL_TRIM_UNTIL_US.store(0, Relaxed);
         assert!(!stall_trim_active_at(t0));
 
-        // Hysteresis holds past 5 s and even past 10 s while used > budget - 256 MiB or wait >= 10 ms.
-        let stall_fig_high = Figures { budget: eff_stall, system: 6955 * mib, used: eff_stall - STALL_CLEAR_HEADROOM + 1 };
-        let stall_fig_ok = Figures { budget: eff_stall, system: 6955 * mib, used: eff_stall - STALL_CLEAR_HEADROOM };
-        assert!(!should_clear_paging_stall(t0 + 5_000_000, until, stall_fig_ok, 0));
-        assert!(!should_clear_paging_stall(until - 1, until, stall_fig_ok, 0));
-        assert!(!should_clear_paging_stall(until, until, stall_fig_high, 0));
-        assert!(!should_clear_paging_stall(until + 5_000_000, until, stall_fig_high, 0));
-        assert!(!should_clear_paging_stall(until, until, stall_fig_ok, STALL_CLEAR_WAIT_US));
-        assert!(should_clear_paging_stall(until, until, stall_fig_ok, STALL_CLEAR_WAIT_US - 1));
+        // Hysteresis holds past 5 s and even past 10 s while used > normal_budget - 256 MiB or wait >= 10 ms.
+        let stall_fig_high = Figures { budget: eff_stall, system: 6955 * mib, used: eff - STALL_CLEAR_HEADROOM + 1 };
+        let stall_fig_ok = Figures { budget: eff_stall, system: 6955 * mib, used: eff - STALL_CLEAR_HEADROOM };
+        assert!(!should_clear_paging_stall(t0 + 5_000_000, until, stall_fig_ok, eff, 0));
+        assert!(!should_clear_paging_stall(until - 1, until, stall_fig_ok, eff, 0));
+        assert!(!should_clear_paging_stall(until, until, stall_fig_high, eff, 0));
+        assert!(!should_clear_paging_stall(until + 5_000_000, until, stall_fig_high, eff, 0));
+        assert!(!should_clear_paging_stall(until, until, stall_fig_ok, eff, STALL_CLEAR_WAIT_US));
+        assert!(should_clear_paging_stall(until, until, stall_fig_ok, eff, STALL_CLEAR_WAIT_US - 1));
+
+        // Regression test: on 8 GB RTX 5060 (normal_budget = 6,711 MiB, eff_stall = 6,327 MiB,
+        // system = 6,843 MiB), used = 6,230 MiB is > 6,071 MiB (old deadlocked eff_stall - 256)
+        // yet well below normal_budget - 256 = 6,455 MiB and > 256 MiB below system -> clears cleanly!
+        let rtx5060_mid = Figures { budget: eff_stall, system: 6843 * mib, used: 6230 * mib };
+        assert!(should_clear_paging_stall(until, until, rtx5060_mid, eff, 1_500));
+        // But if raw DXGI system headroom is < 256 MiB (used = 6,600 of 6,843), keep holding!
+        let rtx5060_near_sys = Figures { budget: eff_stall, system: 6843 * mib, used: 6600 * mib };
+        assert!(!should_clear_paging_stall(until, until, rtx5060_near_sys, eff, 0));
     }
 
     #[test]
@@ -1009,7 +1082,7 @@ mod tests {
             STALL_TRIM_UNTIL_US.store(until + 5_000_000, Relaxed);
             RECENT_CARD_WAIT_US.store(u64::MAX, Relaxed);
         }
-        assert!(!try_clear_paging_stall_if_unchanged(observed_epoch, until, ok_fig));
+        assert!(!try_clear_paging_stall_if_unchanged(observed_epoch, until, ok_fig, ok_fig.budget));
         assert!(PAGING_STALL_ACTIVE.load(Relaxed));
 
         // 2. Low-budget (<= 256 MiB) uses budget / 2 instead of saturating to 0.
@@ -1017,14 +1090,14 @@ mod tests {
             assert_eq!(stall_clear_limit(low_budget), low_budget / 2);
             let fig_above = Figures { budget: low_budget, system: low_budget, used: low_budget / 2 + 1 };
             let fig_at = Figures { budget: low_budget, system: low_budget, used: low_budget / 2 };
-            assert!(!should_clear_paging_stall(until, until, fig_above, 0));
-            assert!(should_clear_paging_stall(until, until, fig_at, 0));
+            assert!(!should_clear_paging_stall(until, until, fig_above, low_budget, 0));
+            assert!(should_clear_paging_stall(until, until, fig_at, low_budget, 0));
         }
 
         // 3. Missing Present (RECENT_CARD_WAIT_US == u64::MAX) holds past 10 s and clears at 20 s.
-        assert!(!should_clear_paging_stall(until, until, ok_fig, u64::MAX));
-        assert!(!should_clear_paging_stall(until + STALL_TRIM_US - 1, until, ok_fig, u64::MAX));
-        assert!(should_clear_paging_stall(until + STALL_TRIM_US, until, ok_fig, u64::MAX));
+        assert!(!should_clear_paging_stall(until, until, ok_fig, ok_fig.budget, u64::MAX));
+        assert!(!should_clear_paging_stall(until + STALL_TRIM_US - 1, until, ok_fig, ok_fig.budget, u64::MAX));
+        assert!(should_clear_paging_stall(until + STALL_TRIM_US, until, ok_fig, ok_fig.budget, u64::MAX));
 
         // 4. Unchanged epoch clears cleanly once >= 10 s, headroom restored, and wait < 10 ms.
         {
@@ -1033,7 +1106,7 @@ mod tests {
             RECENT_CARD_WAIT_US.store(STALL_CLEAR_WAIT_US - 1, Relaxed);
         }
         let fresh_epoch = STALL_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-        assert!(try_clear_paging_stall_if_unchanged(fresh_epoch, until, ok_fig));
+        assert!(try_clear_paging_stall_if_unchanged(fresh_epoch, until, ok_fig, ok_fig.budget));
         assert!(!PAGING_STALL_ACTIVE.load(Relaxed));
         assert_eq!(STALL_TRIM_UNTIL_US.load(Relaxed), 0);
         RECENT_CARD_WAIT_US.store(0, Relaxed);

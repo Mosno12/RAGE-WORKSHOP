@@ -40,8 +40,13 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::sync::Arc;
+
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -60,19 +65,98 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+/// A tracing writer that swallows write errors (in particular Windows
+/// `BrokenPipe` / `os error 232` if a parent launcher or console closes its
+/// pipe while the title is still running) so logging can never panic the game.
+enum SafeWriter {
+    Stderr,
+    File(Arc<File>),
+}
+
+impl Write for SafeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Stderr => {
+                let _ = io::stderr().write_all(buf);
+            }
+            Self::File(file) => {
+                let _ = (&**file).write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stderr => {
+                let _ = io::stderr().flush();
+            }
+            Self::File(file) => {
+                let _ = (&**file).flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum SafeMakeWriter {
+    Stderr,
+    File(Arc<File>),
+}
+
+impl<'a> MakeWriter<'a> for SafeMakeWriter {
+    type Writer = SafeWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        match self {
+            Self::Stderr => SafeWriter::Stderr,
+            Self::File(file) => SafeWriter::File(Arc::clone(file)),
+        }
+    }
+}
+
+fn open_log_file() -> Option<Arc<File>> {
+    let raw = std::env::var_os("LARP_LOG_FILE")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(raw);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE so launchers
+        // and editors can tail the log while the game is writing to it.
+        opts.share_mode(0x7);
+    }
+    opts.open(&path).ok().map(Arc::new)
+}
+
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let (writer, use_ansi) = match open_log_file() {
+        Some(file) => (SafeMakeWriter::File(file), false),
+        None => (SafeMakeWriter::Stderr, true),
+    };
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_ansi(use_ansi)
+                .with_writer(writer),
         )
         .try_init();
 }

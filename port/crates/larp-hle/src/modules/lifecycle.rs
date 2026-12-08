@@ -242,6 +242,10 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
+    #[cfg(windows)]
+    {
+        larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+    }
     if hwnd.is_null() {
         return;
     }
@@ -458,6 +462,18 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    #[cfg(pgo_instrument)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: `pgo_instrument` is only enabled together with
+        // `-Cprofile-generate`, which links `profiler_builtins` providing
+        // `__llvm_profile_write_file`. Flushing explicitly here is required
+        // because `TerminateProcess` below bypasses CRT `atexit` handlers.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: flushed LLVM profile counters before TerminateProcess");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

@@ -164,6 +164,104 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
+/// Inline UTF-16 code-unit capacity for [`SmallWide`]: fits virtually all
+/// mounted `G:\` / `T:\` paths on the stack with zero heap allocations.
+const SMALL_WIDE_CAP: usize = 520;
+
+/// Stack-first NUL-terminated UTF-16 host path buffer. Spills to `Vec<u16>`
+/// only for long or verbatim (`\\?\`) paths.
+struct SmallWide {
+    inline: [u16; SMALL_WIDE_CAP],
+    len: usize,
+    heap: Option<Vec<u16>>,
+}
+
+impl SmallWide {
+    #[inline]
+    fn from_inline(inline: [u16; SMALL_WIDE_CAP], len: usize) -> Self {
+        Self { inline, len, heap: None }
+    }
+
+    fn from_heap(vec: Vec<u16>) -> Self {
+        Self {
+            inline: [0; SMALL_WIDE_CAP],
+            len: 0,
+            heap: Some(vec),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u16] {
+        match &self.heap {
+            Some(v) => v.as_slice(),
+            None => &self.inline[..self.len],
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u16 {
+        self.as_slice().as_ptr()
+    }
+
+    #[cfg(test)]
+    fn is_heap(&self) -> bool {
+        self.heap.is_some()
+    }
+
+    fn set_volume_root(&mut self, letter: u16, colon: u16, sep: u16) {
+        self.heap = None;
+        self.inline[0] = letter;
+        self.inline[1] = colon;
+        self.inline[2] = sep;
+        self.inline[3] = 0;
+        self.len = 4;
+    }
+}
+
+impl std::ops::Deref for SmallWide {
+    type Target = [u16];
+
+    #[inline]
+    fn deref(&self) -> &[u16] {
+        self.as_slice()
+    }
+}
+
+/// Rewrites `path` against the given host `root` into a stack-first
+/// NUL-terminated UTF-16 host path ([`SmallWide`]).
+fn rewrite_with_root_small(root: &[u16], is_verbatim: bool, tail: &[u16]) -> SmallWide {
+    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
+        let mut out = verbatim(root, tail);
+        out.push(0);
+        return SmallWide::from_heap(out);
+    }
+    let insert_sep = needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c));
+    let total = root.len() + usize::from(insert_sep) + tail.len();
+    if total + 1 <= SMALL_WIDE_CAP {
+        let mut inline = [0u16; SMALL_WIDE_CAP];
+        let mut pos = root.len();
+        inline[..pos].copy_from_slice(root);
+        // `X:` and `X:name` are relative to the root.
+        if insert_sep {
+            inline[pos] = b'\\'.into();
+            pos += 1;
+        }
+        inline[pos..pos + tail.len()].copy_from_slice(tail);
+        pos += tail.len();
+        inline[pos] = 0;
+        return SmallWide::from_inline(inline, pos + 1);
+    }
+    let mut out = Vec::with_capacity(total + 1);
+    out.extend_from_slice(root);
+    if insert_sep {
+        out.push(b'\\'.into());
+    }
+    out.extend_from_slice(tail);
+    out.push(0);
+    SmallWide::from_heap(out)
+}
+
 /// Rewrites `path` against the given host `root`, returning a NUL-terminated
 /// UTF-16 host path.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
@@ -182,6 +280,27 @@ fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> 
     out.extend_from_slice(tail);
     out.push(0);
     out
+}
+
+fn translate_small(path: &[u16]) -> Option<SmallWide> {
+    let (is_verbatim, rest) = match path.strip_prefix(&VERBATIM[..]) {
+        Some(rest) => (true, rest),
+        None => (false, path),
+    };
+    let &[letter, colon, ..] = rest else {
+        return None;
+    };
+    if colon != u16::from(b':') {
+        return None;
+    }
+    let index = u8::try_from(letter).ok().and_then(drive_index)?;
+    if !is_mounted(index) {
+        return None;
+    }
+    let drives = drives_read();
+    let root = drives[index].as_deref()?;
+    let tail = &rest[2..];
+    Some(rewrite_with_root_small(root, is_verbatim, tail))
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
@@ -209,11 +328,11 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
 
 /// A title's wide path: the host path when it is on a virtual drive, else
 /// the title's own pointer.
-struct Wide(*const u16, Option<Vec<u16>>);
+struct Wide(*const u16, Option<SmallWide>);
 
 impl Wide {
     fn ptr(&self) -> *const u16 {
-        self.1.as_ref().map_or(self.0, |p| p.as_ptr())
+        self.1.as_ref().map_or(self.0, SmallWide::as_ptr)
     }
 }
 
@@ -226,8 +345,8 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    let host = translate(path_slice);
-    trace(path_slice, host.as_deref());
+    let host = translate_small(path_slice);
+    trace(path_slice, host.as_ref().map(SmallWide::as_slice));
     Wide(path, host)
 }
 
@@ -242,7 +361,7 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
-fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+fn narrow(path: *const c_char) -> Option<SmallWide> {
     if path.is_null() {
         return None;
     }
@@ -258,6 +377,24 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         }
     }
     let len = i32::try_from(bytes.len()).ok()?;
+    let mut stack_wide = [0u16; SMALL_WIDE_CAP];
+    // SAFETY: `bytes` has length `len`; attempt zero-heap conversion into stack buffer.
+    let n = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr(),
+            len,
+            stack_wide.as_mut_ptr(),
+            stack_wide.len() as i32,
+        )
+    };
+    if n > 0 {
+        let wide = &stack_wide[..n as usize];
+        let host = translate_small(wide);
+        trace(wide, host.as_ref().map(SmallWide::as_slice));
+        return host;
+    }
     // SAFETY: sizing call, then a call with room for `n` units.
     let wide = unsafe {
         let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
@@ -265,8 +402,8 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
         wide
     };
-    let host = translate(&wide);
-    trace(&wide, host.as_deref());
+    let host = translate_small(&wide);
+    trace(&wide, host.as_ref().map(SmallWide::as_slice));
     host
 }
 
@@ -455,12 +592,13 @@ pub extern "system" fn GetDiskFreeSpaceW(
 ) -> i32 {
     let mut p = wide(root);
     if let Some(host) = &mut p.1 {
-        let slice = host.strip_prefix(&VERBATIM[..]).unwrap_or(&host[..]);
+        let slice = host.as_slice();
+        let slice = slice.strip_prefix(&VERBATIM[..]).unwrap_or(slice);
         if let [letter, colon, sep, ..] = *slice
             && colon == u16::from(b':')
             && SEPARATORS.contains(&sep)
         {
-            *host = vec![letter, colon, sep, 0];
+            host.set_volume_root(letter, colon, sep);
         }
     }
     host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
@@ -963,7 +1101,17 @@ mod tests {
         assert!(narrow(unmounted.as_ptr()).is_none());
         let mounted = std::ffi::CString::new(r"Q:\data\pack.rpf").unwrap();
         let narrow_out = narrow(mounted.as_ptr()).expect("narrow Q:");
+        assert!(!narrow_out.is_heap(), "short mounted narrow path must stay inline on stack");
         assert_eq!(from_zutf16(&narrow_out), r"C:\LarpTestRoot\data\pack.rpf");
+
+        let small_out = translate_small(&utf16(r"q:\data\pack.rpf")).expect("small Q:");
+        assert!(!small_out.is_heap(), "short mounted wide path must stay inline on stack");
+        assert_eq!(from_zutf16(&small_out), r"C:\LarpTestRoot\data\pack.rpf");
+
+        let long_tail = format!(r"q:\{}", "a".repeat(LONG));
+        let long_out = translate_small(&utf16(&long_tail)).expect("long Q:");
+        assert!(long_out.is_heap(), "verbatim/long path must spill to heap");
+        assert!(from_zutf16(&long_out).starts_with(r"\\?\C:\LarpTestRoot\"));
     }
 
     #[test]

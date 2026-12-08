@@ -5,7 +5,8 @@
         "pt"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Corrija uma vez em um PowerShell de Administrador: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Corrija uma vez em um PowerShell de Administrador: {0} nv-profile --mb {1}",
+        "advisor.nv_heap_oversized": "[advisor] O heap de shaders da NVIDIA está em {0} MiB em uma GPU de {1} MiB; recomenda-se {2} MiB para placas de 8–10 GB.",
         "advisor.nv_heap_warn": "[advisor] O heap de shaders da NVIDIA está no padrão de 512 MiB (pode causar falhas 0x887A0005 de perda de dispositivo).",
         "advisor.ram_below_rated": "[advisor] A RAM de desktop está operando a {0} MT/s (especificada para {1} MT/s — XMP/EXPO parece estar desativado na BIOS).",
         "controls.about.keyboard_driving": "Quando ativado, W/S controlam o acelerador e o freio em carros, barcos e motos. Requer reiniciar o jogo.",
@@ -44,11 +45,12 @@
         "look.foot.reset_default": "Restaurar padrão",
         "look.foot.select": "Selecionar",
         "look.foot.switch_tab": "Trocar aba",
-        "look.heap.about": "A memória do driver para shaders compilados. No padrão de 512 MiB o jogo pode parar com o dispositivo perdido; 1024 ou 2048 MiB evitam isso.",
+        "look.heap.about": "A memória do driver para shaders compilados. No padrão de 512 MiB o jogo pode parar com o dispositivo perdido; use 1024 MiB em GPUs de 8–10 GB ou 2048 MiB em 12 GB+.",
         "look.heap.admin": "Alterar pede direitos de Administrador ao Windows e vale na próxima inicialização.",
         "look.heap.asked": "Pedido: {0}. Reinicie o jogo para usar.",
         "look.heap.driver_default": "padrão do driver",
         "look.heap.label": "Shader heap da NVIDIA",
+        "look.heap.recommended": "Recomendado para sua GPU: {0}.",
         "look.heap.refused": "Não alterado: os direitos de Administrador não foram concedidos.",
         "look.heap.unknown": "Não lido: nenhum driver NVIDIA respondeu.",
         "look.intensity.medium": "Média",

@@ -1,12 +1,12 @@
-# Builds larp.exe with Fat-LTO, codegen-units=1, -C target-cpu=native, -enable-dfa-jump-thread,
-# and optional PGO (-PgoProfile / -UsePgo), then stages Agility SDK 1.620.2 + FSR + DLSS DLLs
+# Builds rage-workshop-port.exe with Fat-LTO, codegen-units=1, -C target-cpu=native, -enable-dfa-jump-thread,
+# and optional PGO (-PgoProfile / -UsePgo), then stages Agility SDK 1.621.0 + FSR + DLSS DLLs
 # and verifies Agility SDK PE exports (D3D12SDKVersion, D3D12SDKPath).
 #
 # Usage:
 #   .\scripts\build-release-rtx5060.ps1
 #   .\scripts\build-release-rtx5060.ps1 -UsePgo
 #   .\scripts\build-release-rtx5060.ps1 -PgoProfile D:\work\larp\target\pgo-data\merged.profdata
-#   .\scripts\build-release-rtx5060.ps1 -PortableOut D:\work\larp\target\dist\larp-v1.2.4-friend-pack\larp.exe
+#   .\scripts\build-release-rtx5060.ps1 -PortableOut D:\work\larp\target\dist\larp-v1.2.4-friend-pack\rage-workshop-port.exe
 #   .\scripts\build-release-rtx5060.ps1 -PortableOnly
 #   .\scripts\build-release-rtx5060.ps1 -VerifyOnly
 param(
@@ -25,27 +25,27 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-# Guardrail: prevent accidentally overwriting target\release\larp.exe with a portable/non-native binary.
+# Guardrail: prevent accidentally overwriting target\release\rage-workshop-port.exe with a portable/non-native binary.
 if ([string]::IsNullOrWhiteSpace($TargetDir) -and -not $PortableOnly -and $TargetCpu -ne 'native' -and -not $AllowNonNativeInDefaultTarget) {
-    throw "REFUSED: Non-native TargetCpu ('$TargetCpu') cannot target default target\release\larp.exe without -TargetDir, -PortableOut, -PortableOnly, or -AllowNonNativeInDefaultTarget."
+    throw "REFUSED: Non-native TargetCpu ('$TargetCpu') cannot target default target\release\rage-workshop-port.exe without -TargetDir, -PortableOut, -PortableOnly, or -AllowNonNativeInDefaultTarget."
 }
 
 $root = Split-Path -Parent $PSScriptRoot
 $defaultExePath = if ([string]::IsNullOrWhiteSpace($TargetDir)) {
-    Join-Path $root 'target\release\larp.exe'
+    Join-Path $root 'target\release\rage-workshop-port.exe'
 } else {
-    Join-Path $TargetDir 'release\larp.exe'
+    Join-Path $TargetDir 'release\rage-workshop-port.exe'
 }
 $portableTargetDir = if ($PortableOnly -and -not [string]::IsNullOrWhiteSpace($TargetDir)) {
     $TargetDir
 } else {
     Join-Path $root 'target\portable-release'
 }
-$portableExePath = Join-Path $portableTargetDir 'release\larp.exe'
+$portableExePath = Join-Path $portableTargetDir 'release\rage-workshop-port.exe'
 $effPortableOut = if (-not [string]::IsNullOrWhiteSpace($PortableOut)) {
     $PortableOut
 } elseif ($PortableOnly) {
-    Join-Path $root 'target\dist\larp-v1.2.4-friend-pack\larp.exe'
+    Join-Path $root 'target\dist\larp-v1.2.4-friend-pack\rage-workshop-port.exe'
 } else {
     ''
 }
@@ -187,10 +187,10 @@ function Invoke-LarpCargoBuild {
 }
 
 if (-not $VerifyOnly) {
-    $running = @(Get-Process larp* -ErrorAction SilentlyContinue)
+    $running = @(Get-Process -Name 'larp*','rage-workshop-port*' -ErrorAction SilentlyContinue)
     if ($running.Count -gt 0) {
         $pids = ($running | ForEach-Object { $_.Id }) -join ', '
-        throw "ABORT: Running larp process(es) detected (PID: $pids). Close them before building."
+        throw "ABORT: Running port process(es) detected (PID: $pids). Close them before building."
     }
 
     if ($UsePgo -and [string]::IsNullOrWhiteSpace($PgoProfile)) {

@@ -77,6 +77,26 @@ export const ModsTab: React.FC<ModsTabProps> = ({
     [mods, selectedId, filtered]
   );
 
+  // Detect folders containing an enabled `ViceHook.dll` so `.asi` mods beside it
+  // show a clear "via ViceHook" badge (`#2741`: rage-workshop-port leaves them to ViceHook).
+  const viceHookFolders = useMemo(() => {
+    const folders = new Set<string>();
+    for (const m of mods) {
+      if (m.enabled && m.fileName.toLowerCase() === 'vicehook.dll') {
+        folders.add(m.folder.toLowerCase());
+      }
+    }
+    return folders;
+  }, [mods]);
+
+  const isLoadedViaViceHook = useCallback(
+    (mod: ModEntry) =>
+      mod.enabled &&
+      mod.extension.toLowerCase() === 'asi' &&
+      viceHookFolders.has(mod.folder.toLowerCase()),
+    [viceHookFolders]
+  );
+
   const handleInstallVise = async () => {
     setViseBusy(true);
     try {
@@ -222,8 +242,8 @@ export const ModsTab: React.FC<ModsTabProps> = ({
               </div>
               <p className="text-xs text-on-surface-variant mt-1 leading-relaxed">
                 {lang === 'ru'
-                  ? 'Официальный загрузчик скриптов Luau / .asi и встроенное меню-трейнер (открывается в игре на F4 или Insert) от letilav0/VISE. Ставится рядом с портом без изменения файлов игры.'
-                  : 'Official Luau / .asi script extender and built-in trainer menu (press F4 or Insert in-game) from letilav0/VISE. Installs beside the port binary without touching game files.'}
+                  ? 'Официальный загрузчик скриптов Luau / .asi и встроенное меню-трейнер (открывается в игре на F4 или Insert) от letilav0/VISE. Ставится рядом с портом без изменения файлов игры; конфликтующие vise-mnk.asi и демо-скрипт F5–F10 отключаются автоматически, чтобы сохранить нативные бинды порта (F10 → Controls).'
+                  : 'Official Luau / .asi script extender and built-in trainer menu (press F4 or Insert in-game) from letilav0/VISE. Installs beside the port binary without touching game files; conflicting vise-mnk.asi and F5-F10 demo script are auto-disabled so native port controls (F10 -> Controls) stay intact.'}
               </p>
               {viseStatus?.runnerDir && (
                 <div className="font-mono text-[11px] text-on-surface-variant mt-1 truncate">
@@ -467,13 +487,26 @@ export const ModsTab: React.FC<ModsTabProps> = ({
                     }`}
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-semibold text-sm text-on-surface truncate">
                           {mod.displayName}
                         </span>
                         <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant text-on-surface-variant uppercase">
                           .{mod.extension}
                         </span>
+                        {isLoadedViaViceHook(mod) && (
+                          <Tooltip
+                            text={
+                              lang === 'ru'
+                                ? 'Рядом найден активный ViceHook.dll: rage-workshop-port передаёт загрузку этого .asi в ViceHook (#2741 — без двойной загрузки и ошибки Error 126).'
+                                : 'Active ViceHook.dll found in this folder: rage-workshop-port leaves this .asi to ViceHook (#2741 — avoids double-load and Error 126).'
+                            }
+                          >
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-secondary-container text-on-secondary-container border border-secondary/35 font-semibold">
+                              {t(lang, 'modViaViceHook')}
+                            </span>
+                          </Tooltip>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-3 mt-1 font-mono text-xs text-on-surface-variant tabular-nums">
                         <span>{formatBytes(mod.sizeBytes)}</span>
@@ -546,12 +579,26 @@ export const ModsTab: React.FC<ModsTabProps> = ({
           ) : (
             <div className="flex flex-col gap-3">
               <div className="p-3 rounded-lg bg-surface-container-low border border-outline-variant">
-                <div className="font-headline text-base font-semibold text-on-surface break-all">
-                  {selectedMod.displayName}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="font-headline text-base font-semibold text-on-surface break-all">
+                    {selectedMod.displayName}
+                  </div>
+                  {isLoadedViaViceHook(selectedMod) && (
+                    <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container border border-secondary/35 font-semibold">
+                      {t(lang, 'modViaViceHook')}
+                    </span>
+                  )}
                 </div>
                 <div className="font-mono text-xs text-on-surface-variant break-all mt-0.5">
                   {selectedMod.fileName}
                 </div>
+                {isLoadedViaViceHook(selectedMod) && (
+                  <p className="text-[11px] text-on-surface-variant mt-2 leading-snug">
+                    {lang === 'ru'
+                      ? 'В этой папке активен ViceHook.dll — rage-workshop-port передаёт загрузку этого .asi-плагина в ViceHook (#2741), предотвращая двойную загрузку и ошибку Windows Error 126.'
+                      : 'Active ViceHook.dll is present in this folder — rage-workshop-port leaves this .asi plugin to ViceHook (#2741), preventing double-loading and Windows Error 126.'}
+                  </p>
+                )}
               </div>
 
               <dl className="grid grid-cols-2 gap-2.5 text-xs">

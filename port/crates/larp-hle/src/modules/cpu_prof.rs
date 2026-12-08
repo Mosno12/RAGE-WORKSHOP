@@ -12,12 +12,13 @@
 //!   `LARP_CPU_PROFILE=1`, or `LARP_RIP_PROFILE=1` showing total cores consumed
 //!   and the top 16 busiest threads (`tid`, `name`, `prio`, `cpu%`, `user_ms/s`,
 //!   `kern_ms/s`, `ideal_cpu`). Adds 0 ns to title/render/submit hot paths.
-//! - When `LARP_RIP_PROFILE=1` (or `LARP_CPU_PROFILE=1`) is explicitly enabled
-//!   (default OFF, 0 ns overhead when off), samples active `prio >= 0` threads
-//!   every 300 ms via a deadlock-free `SuspendThread` -> `GetThreadContext` ->
-//!   `ResumeThread` window, buckets `Rip` at 64-byte granularity, resolves
-//!   against host DLLs and the manually-mapped Xbox `title` image, and logs the
-//!   top 12 hot buckets every 30s alongside `process_cpu`.
+//! - When `LARP_RIP_PROFILE=1` is explicitly enabled (default OFF, decoupled
+//!   from `LARP_CPU_PROFILE=1` so CPU profiling never injects `SuspendThread`
+//!   hitches every 300 ms), samples active `prio >= 0` threads every 300 ms via
+//!   a deadlock-free `SuspendThread` -> `GetThreadContext` -> `ResumeThread`
+//!   window, buckets `Rip` at 64-byte granularity, resolves against host DLLs
+//!   and the manually-mapped Xbox `title` image, and logs the top 12 hot buckets
+//!   every 30s alongside `process_cpu`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -126,18 +127,28 @@ pub(crate) fn cpu_profile_enabled() -> bool {
     *ON.get_or_init(|| env_true("LARP_CPU_PROFILE"))
 }
 
-/// Whether `LARP_RIP_PROFILE=1` (or `LARP_CPU_PROFILE=1`) instruction-pointer
-/// sampling is active (default `false`; 0 ns in default gameplay).
+fn parse_rip_profile(rip_env: Option<&str>) -> bool {
+    rip_env.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Whether `LARP_RIP_PROFILE=1` instruction-pointer sampling is active
+/// (default `false`; strictly decoupled from `LARP_CPU_PROFILE=1` so CPU
+/// profiling never stalls title threads with `SuspendThread` every 300 ms).
 fn rip_profile_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_true("LARP_RIP_PROFILE") || cpu_profile_enabled())
+    *ON.get_or_init(|| parse_rip_profile(std::env::var("LARP_RIP_PROFILE").ok().as_deref()))
 }
 
 /// Whether the 30s OS per-thread CPU profiler should emit reports
 /// (`LARP_HOSTMEM_LOG=1`, `LARP_CPU_PROFILE=1`, or `LARP_RIP_PROFILE=1`).
 fn profiler_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| rip_profile_enabled() || env_true("LARP_HOSTMEM_LOG"))
+    *ON.get_or_init(|| cpu_profile_enabled() || rip_profile_enabled() || env_true("LARP_HOSTMEM_LOG"))
 }
 
 /// When an E-core mask has at least 4 logical CPUs, keeps only the upper half
@@ -351,6 +362,13 @@ fn pin_driver_threads(
         }
         // SAFETY: valid handle with `THREAD_SET_INFORMATION` and valid E-core mask.
         let prev = unsafe { SetThreadAffinityMask(h, ecore_mask) };
+        if prev != 0 && s.name.starts_with("D3D Background Thread") {
+            // SAFETY: `h` has `THREAD_SET_INFORMATION`; safe fallback if host
+            // refuses `ThreadPowerThrottling` (`EcoQoS`).
+            unsafe {
+                let _ = larp_core::cpu::set_thread_eco_qos_handle(h);
+            }
+        }
         // SAFETY: handle returned by `OpenThread`.
         unsafe { CloseHandle(h) };
         if prev != 0 {
@@ -688,7 +706,7 @@ pub(crate) fn start() {
         let spawned = std::thread::Builder::new()
             .name("larp-cpu-prof".into())
             .spawn(move || {
-                larp_core::cpu::pin_background_thread("cpu-prof");
+                larp_core::cpu::pin_background_thread_eco("cpu-prof");
                 // SAFETY: plain query.
                 let self_tid = unsafe { GetCurrentThreadId() };
                 let started_at = Instant::now();
@@ -764,8 +782,8 @@ pub(crate) fn start() {
                         continue;
                     }
 
-                    // Opt-in `LARP_RIP_PROFILE=1` / `LARP_CPU_PROFILE=1` path:
-                    // sample active `prio >= 0` threads every 300 ms.
+                    // Opt-in `LARP_RIP_PROFILE=1` path: sample active `prio >= 0`
+                    // threads every 300 ms.
                     std::thread::sleep(RIP_SAMPLE_INTERVAL);
                     sample_active_threads_rip(self_tid, &mut rip_prev_cpu, &mut rip_buckets);
 
@@ -947,6 +965,18 @@ mod tests {
         assert!(report.contains("rip_profile: samples=10 buckets=2 wall_s=30.0"), "{report}");
         assert!(report.contains("70.0% (   7) title+0x1240"), "{report}");
         assert!(report.contains("30.0% (   3) nvwgf2umx.dll+0xc0"), "{report}");
+    }
+
+    #[test]
+    fn rip_profile_is_decoupled_from_cpu_profile_and_opt_in_only() {
+        assert!(!parse_rip_profile(None));
+        assert!(!parse_rip_profile(Some("")));
+        assert!(!parse_rip_profile(Some("0")));
+        assert!(!parse_rip_profile(Some("off")));
+        assert!(parse_rip_profile(Some("1")));
+        assert!(parse_rip_profile(Some("on")));
+        assert!(parse_rip_profile(Some("true")));
+        assert!(parse_rip_profile(Some("yes")));
     }
 
     #[test]

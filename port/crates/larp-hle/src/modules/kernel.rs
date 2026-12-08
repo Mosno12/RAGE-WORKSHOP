@@ -351,6 +351,19 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        #[cfg(pgo_instrument)]
+        {
+            unsafe extern "C" {
+                fn __llvm_profile_write_file() -> i32;
+            }
+            // SAFETY: `pgo_instrument` is only enabled together with
+            // `-Cprofile-generate`, which links `profiler_builtins` providing
+            // `__llvm_profile_write_file`. Flushing explicitly on clean
+            // self-termination is required because `TerminateProcess` bypasses
+            // CRT `atexit` handlers. (Never flush in `crash_exit_watchdog_thread`.)
+            let rc = unsafe { __llvm_profile_write_file() };
+            tracing::info!(rc, "pgo: flushed LLVM profile counters before TerminateProcess");
+        }
     }
     host::terminate_process(process, code)
 }

@@ -6,6 +6,7 @@
 //! crashes without needing NVIDIA Profile Inspector manually.
 
 use std::ffi::c_void;
+use std::io::Write;
 
 use anyhow::{Context, Result, bail};
 
@@ -15,6 +16,134 @@ pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 pub const PROFILE: &str = "RAGE Workshop (shader heap)";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
+/// Dedicated VRAM threshold (`11 GiB` = `11_264 MiB`) separating 8–10 GB GPUs
+/// (`1024 MiB` recommended) from 12 GB+ GPUs (`2048 MiB` recommended).
+pub const LARGE_VRAM_THRESHOLD_MIB: u64 = 11_264;
+
+/// Recommended NVIDIA shader heap size in MiB for the given dedicated VRAM:
+/// - `< 11_264 MiB` (8–10 GB cards) or unknown -> `1024 MiB`
+/// - `>= 11_264 MiB` (12 GB+ cards) -> `2048 MiB`
+pub const fn recommended_mb_for_vram(vram_mib: Option<u64>) -> u32 {
+    match vram_mib {
+        Some(v) if v >= LARGE_VRAM_THRESHOLD_MIB => 2048,
+        _ => 1024,
+    }
+}
+
+/// Queries dedicated VRAM (in MiB) of the largest hardware NVIDIA DXGI adapter
+/// (`VendorId == 0x10DE`), or `None` if no NVIDIA adapter is found.
+pub fn detect_nvidia_vram_mib() -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut best: Option<u64> = None;
+    let mut index = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
+        index += 1;
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        if desc.VendorId == 0x10DE {
+            let mib = (desc.DedicatedVideoMemory as u64) >> 20;
+            best = Some(best.map_or(mib, |prev| prev.max(mib)));
+        }
+    }
+    best
+}
+
+/// Returns `(recommended_mb, detected_nvidia_vram_mib)`.
+pub fn recommended_mb() -> (u32, Option<u64>) {
+    let vram = detect_nvidia_vram_mib();
+    (recommended_mb_for_vram(vram), vram)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExeProfileEntry {
+    pub exe: String,
+    pub profile: Option<String>,
+    pub mb: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileReport {
+    pub own_exe: String,
+    pub own_mb: Option<u32>,
+    pub vram_mib: Option<u64>,
+    pub recommended_mb: u32,
+    pub entries: Vec<ExeProfileEntry>,
+}
+
+fn write_stdout_line(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_opt_u32(v: Option<u32>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_owned(),
+    }
+}
+
+fn format_opt_u64(v: Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_owned(),
+    }
+}
+
+pub fn format_report_json(report: &ProfileReport) -> String {
+    let mut out = String::from("{");
+    out.push_str(&format!(
+        "\"ownExe\":{},\"ownMb\":{},\"vramMib\":{},\"recommendedMb\":{},\"entries\":[",
+        json_escape(&report.own_exe),
+        format_opt_u32(report.own_mb),
+        format_opt_u64(report.vram_mib),
+        report.recommended_mb,
+    ));
+    for (i, entry) in report.entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let profile = match &entry.profile {
+            Some(p) => json_escape(p),
+            None => "null".to_owned(),
+        };
+        out.push_str(&format!(
+            "{{\"exe\":{},\"profile\":{},\"mb\":{}}}",
+            json_escape(&entry.exe),
+            profile,
+            format_opt_u32(entry.mb),
+        ));
+    }
+    out.push_str("]}");
+    out
+}
 
 const UNICODE_LEN: usize = 2048;
 type Unicode = [u16; UNICODE_LEN];
@@ -335,19 +464,64 @@ fn describe(value: Option<u32>) -> String {
     }
 }
 
-pub fn status(exes: &[String]) -> Result<()> {
+pub fn inspect(exes: &[String], own: &str) -> Result<ProfileReport> {
     let drs = Drs::open()?;
+    let (recommended_mb, vram_mib) = recommended_mb();
+    let mut entries = Vec::with_capacity(exes.len());
+    let mut own_mb = None;
     for exe in exes {
-        match drs.profile_of(exe)? {
-            Some((handle, name)) => {
-                println!(
-                    "{exe}: profile \"{name}\", shader heap {}",
-                    describe(drs.heap(handle)?)
-                );
+        let (profile, mb) = match drs.profile_of(exe)? {
+            Some((handle, name)) => (Some(name), drs.heap(handle)?.map(|b| b >> 20)),
+            None => (None, None),
+        };
+        if exe.eq_ignore_ascii_case(own) {
+            own_mb = mb;
+        }
+        entries.push(ExeProfileEntry {
+            exe: exe.clone(),
+            profile,
+            mb,
+        });
+    }
+    Ok(ProfileReport {
+        own_exe: own.to_owned(),
+        own_mb,
+        vram_mib,
+        recommended_mb,
+        entries,
+    })
+}
+
+pub fn status(exes: &[String], own: &str) -> Result<()> {
+    let report = inspect(exes, own)?;
+    for entry in &report.entries {
+        match &entry.profile {
+            Some(name) => {
+                write_stdout_line(&format!(
+                    "{}: profile \"{name}\", shader heap {}",
+                    entry.exe,
+                    describe(entry.mb.map(bytes_of))
+                ));
             }
-            None => println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)"),
+            None => write_stdout_line(&format!(
+                "{}: in no profile, shader heap not set (the driver's 512 MiB)",
+                entry.exe
+            )),
         }
     }
+    match report.vram_mib {
+        Some(vram) => write_stdout_line(&format!(
+            "recommended for {vram} MiB NVIDIA VRAM: {} MiB",
+            report.recommended_mb
+        )),
+        None => write_stdout_line(&format!("recommended: {} MiB", report.recommended_mb)),
+    }
+    Ok(())
+}
+
+pub fn status_json(exes: &[String], own: &str) -> Result<()> {
+    let report = inspect(exes, own)?;
+    write_stdout_line(&format_report_json(&report));
     Ok(())
 }
 
@@ -363,9 +537,19 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     Some(bytes.map(|b| b >> 20))
 }
 
+pub fn install_auto(exes: &[String]) -> Result<()> {
+    let (mb, vram) = recommended_mb();
+    if let Some(vram) = vram {
+        write_stdout_line(&format!(
+            "detected {vram} MiB NVIDIA VRAM -> selecting {mb} MiB shader heap"
+        ));
+    }
+    install(mb, exes)
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
-        bail!("--mb {mb}: use 1024 or 2048");
+        bail!("--mb {mb}: use 1024, 2048, or auto");
     }
     let bytes = bytes_of(mb);
     let drs = Drs::open()?;
@@ -376,23 +560,26 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     drs.set_heap(ours, bytes)?;
     for exe in exes {
         match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
+            Some((_, name)) if name == PROFILE => {
+                write_stdout_line(&format!("{exe}: already in \"{PROFILE}\""));
+            }
             Some((handle, name)) => {
                 drs.set_heap(handle, bytes)?;
-                println!(
+                write_stdout_line(&format!(
                     "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
-                );
+                ));
             }
             None => {
                 drs.add_app(ours, exe)?;
-                println!("{exe}: added to \"{PROFILE}\"");
+                write_stdout_line(&format!("{exe}: added to \"{PROFILE}\""));
             }
         }
     }
     drs.save()?;
-    println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
-    );
+    let own = own_name();
+    write_stdout_line(&format!(
+        "shader heap set to {mb} MiB. Start the game again for it to apply; `{own} nv-profile --remove` takes it away."
+    ));
     Ok(())
 }
 
@@ -402,11 +589,11 @@ pub fn remove() -> Result<()> {
         Some(handle) => {
             drs.delete_profile(handle)?;
             drs.save()?;
-            println!(
+            write_stdout_line(&format!(
                 "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
-            );
+            ));
         }
-        None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
+        None => write_stdout_line(&format!("there is no profile \"{PROFILE}\": nothing to remove")),
     }
     Ok(())
 }
@@ -422,5 +609,47 @@ mod tests {
         assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
         assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
+    }
+
+    #[test]
+    fn vram_tier_recommends_1024_under_11gib_and_2048_from_11gib_up() {
+        assert_eq!(recommended_mb_for_vram(None), 1024);
+        assert_eq!(recommended_mb_for_vram(Some(0)), 1024);
+        assert_eq!(recommended_mb_for_vram(Some(7_895)), 1024);
+        assert_eq!(recommended_mb_for_vram(Some(8_192)), 1024);
+        assert_eq!(recommended_mb_for_vram(Some(10_240)), 1024);
+        assert_eq!(recommended_mb_for_vram(Some(11_263)), 1024);
+        assert_eq!(recommended_mb_for_vram(Some(11_264)), 2048);
+        assert_eq!(recommended_mb_for_vram(Some(12_288)), 2048);
+        assert_eq!(recommended_mb_for_vram(Some(24_576)), 2048);
+    }
+
+    #[test]
+    fn report_json_escapes_and_serializes_cleanly() {
+        let report = ProfileReport {
+            own_exe: "rage-workshop-port.exe".to_owned(),
+            own_mb: None,
+            vram_mib: Some(7_895),
+            recommended_mb: 1024,
+            entries: vec![
+                ExeProfileEntry {
+                    exe: "larp.exe".to_owned(),
+                    profile: Some("Larp \"quoted\"\\test".to_owned()),
+                    mb: Some(1024),
+                },
+                ExeProfileEntry {
+                    exe: "rage-workshop-port.exe".to_owned(),
+                    profile: None,
+                    mb: None,
+                },
+            ],
+        };
+        let json = format_report_json(&report);
+        assert!(json.contains("\"ownExe\":\"rage-workshop-port.exe\""), "{json}");
+        assert!(json.contains("\"ownMb\":null"), "{json}");
+        assert!(json.contains("\"vramMib\":7895"), "{json}");
+        assert!(json.contains("\"recommendedMb\":1024"), "{json}");
+        assert!(json.contains("\"profile\":\"Larp \\\"quoted\\\"\\\\test\""), "{json}");
+        assert!(json.contains("\"exe\":\"rage-workshop-port.exe\",\"profile\":null,\"mb\":null"), "{json}");
     }
 }

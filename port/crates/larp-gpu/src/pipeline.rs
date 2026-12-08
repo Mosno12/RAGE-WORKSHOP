@@ -16,9 +16,12 @@
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(feature = "diagnostics")]
+use larp_core::fx::FxHashMap;
+use larp_core::fx::IdentityHashMap;
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -73,7 +76,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: Mutex<Option<IdentityHashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -101,7 +104,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(IdentityHashMap::default)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -578,7 +581,7 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -590,12 +593,18 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// Periodically evicts cold resident `HostPipeline`s whose disk blob exists,
+/// retiring them safely via `crate::host::retire`.
+pub(crate) fn sweep_cold_pipelines(frame: u64) -> usize {
+    make::sweep_cold_pipelines(frame)
 }
 
 /// Host pipelines queued and not made yet.
@@ -611,10 +620,22 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+/// Live resident host PSO counts `(graphics, compute)` for `hostmem` telemetry.
+#[inline]
+pub(crate) fn resident_counts() -> (u64, u64) {
+    make::resident_counts()
+}
+
+/// Monotonic count of host pipelines compiled without a cached blob (for Spike Flight Recorder).
+#[inline]
+pub(crate) fn blobs_made_total() -> u64 {
+    blobs::MADE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]
-static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+static DROPS: Mutex<Option<FxHashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
 fn parse_skip_hashes(value: &str) -> Vec<String> {
@@ -703,7 +724,7 @@ pub(crate) fn note_why_of(this: This, why: String) {
         line
     });
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+    *drops.get_or_insert_with(FxHashMap::default).entry(why).or_default() += 1;
 }
 
 /// The drops counted since the last call, most first (diagnostics).

@@ -83,24 +83,19 @@ pub(crate) fn block_size() -> u64 {
     ACTIVE_BLOCK.load(Relaxed)
 }
 
-/// Selects `[main, target, small_4k]` heap block sizes: `4/8/4 MiB` blocks
-/// on `< 10 GiB` tuned non-Wine cards halve the pinned-block granularity for
-/// `Pool 0` streamed textures (where 99%+ of mips are `<= 4 MiB`) so single
-/// `shown` textures cannot pin `~7 MiB` holes while keeping `rt=8 MiB` and
-/// `4k=4 MiB` to avoid small-heap handle bloat; Wine/Proton (`on_wine()`)
-/// preserves `8/8/4 MiB` and `>= 10 GiB` or untuned cards preserve `64 MiB`.
-fn pool_block_sizes(physical_vram: u64, tuned: bool, wine: bool, env_mb: Option<u64>) -> [u64; 3] {
+/// Selects `[main, target, small_4k]` heap block sizes: `8/8/4 MiB` blocks
+/// on `< 10 GiB` tuned cards (both native Windows and Wine/Proton) keep
+/// `2048x2048` BC7/RGBA mip chains (`2.67-5.33 MiB`) inside pooled blocks
+/// instead of overflowing into per-texture `OWN_HEAP` (`CreateCommittedResource`
+/// / `DestroyHeap` storms), while `>= 10 GiB` or untuned cards preserve `64 MiB`.
+fn pool_block_sizes(physical_vram: u64, tuned: bool, _wine: bool, env_mb: Option<u64>) -> [u64; 3] {
     if let Some(mb) = env_mb {
-        let main = (mb.clamp(4, 256) & !3).max(4) << 20;
-        let aux = (main / 2).clamp(4 << 20, 64 << 20);
+        let main = (mb.clamp(2, 256) & !1).max(2) << 20;
+        let aux = (main / 2).clamp(2 << 20, 64 << 20);
         return [main, aux, aux];
     }
     if tuned && physical_vram > 0 && physical_vram < (10 << 30) {
-        if wine {
-            [8 << 20, 8 << 20, 4 << 20]
-        } else {
-            [4 << 20, 8 << 20, 4 << 20]
-        }
+        [8 << 20, 8 << 20, 4 << 20]
     } else {
         [BLOCK, BLOCK, BLOCK]
     }
@@ -327,7 +322,7 @@ mod tests {
     fn pool_block_sizes_tune_for_8gb_and_respect_overrides() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        assert_eq!(pool_block_sizes(7895 * MIB, true, false, None), [4 * MIB, 8 * MIB, 4 * MIB]);
+        assert_eq!(pool_block_sizes(7895 * MIB, true, false, None), [8 * MIB, 8 * MIB, 4 * MIB]);
         assert_eq!(pool_block_sizes(7895 * MIB, true, true, None), [8 * MIB, 8 * MIB, 4 * MIB]);
         assert_eq!(pool_block_sizes(7895 * MIB, false, false, None), [BLOCK, BLOCK, BLOCK]);
         assert_eq!(pool_block_sizes(12 * GIB, true, false, None), [BLOCK, BLOCK, BLOCK]);
@@ -335,8 +330,9 @@ mod tests {
         assert_eq!(pool_block_sizes(0, true, false, None), [BLOCK, BLOCK, BLOCK]);
         assert_eq!(pool_block_sizes(7895 * MIB, true, false, Some(48)), [48 * MIB, 24 * MIB, 24 * MIB]);
         assert_eq!(pool_block_sizes(7895 * MIB, true, false, Some(8)), [8 * MIB, 4 * MIB, 4 * MIB]);
-        assert_eq!(pool_block_sizes(7895 * MIB, true, false, Some(4)), [4 * MIB, 4 * MIB, 4 * MIB]);
-        assert_eq!(pool_block_sizes(7895 * MIB, true, false, Some(2)), [4 * MIB, 4 * MIB, 4 * MIB]);
+        assert_eq!(pool_block_sizes(7895 * MIB, true, false, Some(4)), [4 * MIB, 2 * MIB, 2 * MIB]);
+        assert_eq!(pool_block_sizes(7895 * MIB, true, false, Some(2)), [2 * MIB, 2 * MIB, 2 * MIB]);
+        assert_eq!(pool_block_sizes(7895 * MIB, true, false, Some(1)), [2 * MIB, 2 * MIB, 2 * MIB]);
         assert_eq!(pool_block_sizes(7895 * MIB, true, false, Some(256)), [256 * MIB, 64 * MIB, 64 * MIB]);
     }
 

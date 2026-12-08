@@ -38,6 +38,48 @@ const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
+/// Standard D3D12 1D compute dispatch limit (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
+const DEFAULT_MAX_1D_DISPATCH: u32 = 65_535;
+
+/// Cached `D3D12_OPTIONS22.Max1DDispatchSize` once probed on the host device.
+static MAX_1D_DISPATCH: OnceLock<u32> = OnceLock::new();
+
+#[inline]
+const fn max_1d_dispatch_from_options(asked_ok: bool, raw: u32) -> u32 {
+    if asked_ok && raw >= DEFAULT_MAX_1D_DISPATCH {
+        raw
+    } else {
+        DEFAULT_MAX_1D_DISPATCH
+    }
+}
+
+/// Queries `D3D12_FEATURE_DATA_D3D12_OPTIONS22` on `device`:
+/// `(result, create_byte_offset_views_supported, max_1d_dispatch_size)`.
+fn query_options22(device: &ID3D12Device) -> (windows::core::Result<()>, bool, u32) {
+    // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`: BOOL ShaderExecutionReorderingActuallyReorders,
+    // BOOL CreateByteOffsetViewsSupported, UINT Max1DDispatchSize, UINT Max1DDispatchMeshSize.
+    let mut options = [0i32; 4];
+    // SAFETY: writes `options` of the given size.
+    let asked =
+        unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
+    let byte_views = asked.is_ok() && options[1] != 0;
+    let max_1d = max_1d_dispatch_from_options(asked.is_ok(), options[2] as u32);
+    (asked, byte_views, max_1d)
+}
+
+/// Maximum 1D compute thread-group count (`D3D12_OPTIONS22.Max1DDispatchSize`),
+/// falling back to `65_535` (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`)
+/// when Agility SDK `< 615` / `D3D12_OPTIONS22` is unsupported or before the host
+/// device is initialized.
+pub fn max_1d_dispatch() -> u32 {
+    if let Some(&max_1d) = MAX_1D_DISPATCH.get() {
+        return max_1d;
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return DEFAULT_MAX_1D_DISPATCH;
+    };
+    *MAX_1D_DISPATCH.get_or_init(|| query_options22(&host.device).2)
+}
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` with its `D3D12_BUFFER_SRV_BYTE_OFFSET`.
 #[repr(C)]
@@ -76,13 +118,8 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
                 );
                 return None;
             }
-            // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`: BOOL ShaderExecutionReorderingActuallyReorders,
-            // BOOL CreateByteOffsetViewsSupported, UINT Max1DDispatchSize, UINT Max1DDispatchMeshSize.
-            let mut options = [0i32; 4];
-            // SAFETY: writes `options` of the given size.
-            let asked =
-                unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
-            let supported = asked.is_ok() && options[1] != 0;
+            let (asked, supported, max_1d_dispatch) = query_options22(device);
+            let _ = MAX_1D_DISPATCH.set(max_1d_dispatch);
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: a live device; `raw` takes a reference of its own.
             let device15 = unsafe { device.query(&DEVICE15, &mut raw) }
@@ -95,6 +132,7 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
                 device15 = device15.is_some(),
                 asked = ?asked.as_ref().err(),
                 supported,
+                max_1d_dispatch,
                 "buffer views by byte offset (ID3D12Device15, D3D12_OPTIONS22): without them a view ending past a \
                  buffer's first 4 GiB is refused by Microsoft's runtime, which removes the device"
             );
@@ -158,5 +196,20 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_MAX_1D_DISPATCH, max_1d_dispatch_from_options};
+
+    #[test]
+    fn max_1d_dispatch_falls_back_when_unsupported_or_below_spec_floor() {
+        assert_eq!(max_1d_dispatch_from_options(false, 0), DEFAULT_MAX_1D_DISPATCH);
+        assert_eq!(max_1d_dispatch_from_options(false, 16_777_215), DEFAULT_MAX_1D_DISPATCH);
+        assert_eq!(max_1d_dispatch_from_options(true, 0), DEFAULT_MAX_1D_DISPATCH);
+        assert_eq!(max_1d_dispatch_from_options(true, 32_768), DEFAULT_MAX_1D_DISPATCH);
+        assert_eq!(max_1d_dispatch_from_options(true, 65_535), 65_535);
+        assert_eq!(max_1d_dispatch_from_options(true, 16_777_215), 16_777_215);
     }
 }

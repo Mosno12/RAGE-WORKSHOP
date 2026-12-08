@@ -359,11 +359,16 @@ pub fn builtin_presets() -> Vec<LaunchPresetInfo> {
         controls: String::new(),
         frame_priority: "highest".into(),
         trickle_compute: true,
-        trickle_pause_3d: false,
+        trickle_pause_3d: true,
         subrender_workers: 5,
         kept_max_mb: 512,
         cpu_profile: false,
         auto_pack_after_compile: true,
+        dlss_preset: "auto".into(),
+        lod_scale: "default".into(),
+        dsp_reverb: true,
+        no_tearing: false,
+        fast_replace_shaders: false,
     };
 
     vec![
@@ -485,20 +490,61 @@ pub fn builtin_presets() -> Vec<LaunchPresetInfo> {
     ]
 }
 
-/// Computes the recommended stream budget (in MB) based on real physical VRAM when user chose `Auto` (`None`).
-pub fn resolve_auto_stream_budget(vram_mib: u64, fg_enabled: bool, resolution: &str) -> u32 {
+/// Computes the recommended stream budget (in MB) based on real physical VRAM
+/// and target console profile when user chose `Auto` (`None`).
+pub fn resolve_auto_stream_budget(
+    vram_mib: u64,
+    console: &ConsoleModel,
+    fg_enabled: bool,
+    resolution: &str,
+) -> u32 {
     if vram_mib == 0 {
         return 0;
     }
-    // < 7.5 GiB or >= 9.5 GiB: let larp manage budget automatically (0 = omitted).
+    // < 7.5 GiB or >= 9.5 GiB: let port manage budget automatically (0 = omitted).
     if vram_mib < 7_600 || vram_mib >= 9_800 {
         return 0;
     }
+    let heavy_output = fg_enabled || resolution == "2560x1440" || resolution == "3840x2160";
     // 8 GB class GPU (e.g. RTX 5060 / 4060 / 3070)
-    if fg_enabled || resolution == "2560x1440" || resolution == "3840x2160" {
-        3520
-    } else {
-        3648
+    match console {
+        ConsoleModel::SeriesX => {
+            if heavy_output {
+                3456
+            } else {
+                3584
+            }
+        }
+        ConsoleModel::SeriesS => {
+            if heavy_output {
+                3520
+            } else {
+                3648
+            }
+        }
+    }
+}
+
+/// Resolves the effective `--stream-budget` passed to the port.
+/// When `Xbox Series X` is selected on an 8 GB GPU with a Series S preset's
+/// default `2816 MiB` budget, lifts it to `3328` (with FG/1440p+) or `3456`
+/// (1080p) so the title's streamer avoids tight refusal loops on P-cores.
+pub fn resolve_effective_stream_budget(opts: &LaunchOptions, vram_mib: u64) -> u32 {
+    let fg_enabled = !opts.frame_gen.is_empty() && opts.frame_gen != "off";
+    let heavy_output =
+        fg_enabled || opts.resolution == "2560x1440" || opts.resolution == "3840x2160";
+    match opts.stream_budget_mb {
+        None => resolve_auto_stream_budget(vram_mib, &opts.console, fg_enabled, &opts.resolution),
+        Some(2816)
+            if opts.console == ConsoleModel::SeriesX && (7_600..9_800).contains(&vram_mib) =>
+        {
+            if heavy_output {
+                3328
+            } else {
+                3456
+            }
+        }
+        Some(mb) => mb,
     }
 }
 
@@ -572,7 +618,7 @@ pub fn default_config() -> LauncherConfig {
         .options;
 
     LauncherConfig {
-        version: 1,
+        version: 4,
         onboarding_completed: false,
         language: Language::Ru,
         theme: ThemeMode::Light,
@@ -608,6 +654,38 @@ pub fn infer_shader_replace_dir(exe_path: &Path) -> String {
         }
     }
     String::new()
+}
+
+/// Resolves sibling `shader-replace-fast` directory next to `base_sr` (or beside/above `exe_path`).
+pub fn resolve_fast_shader_replace_dir(base_sr: &str, exe_path: &Path) -> Option<PathBuf> {
+    if !base_sr.trim().is_empty() {
+        let base = Path::new(base_sr.trim());
+        if let Some(parent) = base.parent() {
+            let sibling = parent.join("shader-replace-fast");
+            if sibling.is_dir() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(dir) = exe_path.parent() {
+        let beside = dir.join("shader-replace-fast");
+        if beside.is_dir() {
+            return Some(beside);
+        }
+        if let Some(parent) = dir.parent() {
+            let up = parent.join("shader-replace-fast");
+            if up.is_dir() {
+                return Some(up);
+            }
+            if let Some(gp) = parent.parent() {
+                let up2 = gp.join("shader-replace-fast");
+                if up2.is_dir() {
+                    return Some(up2);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn normalize_ports(cfg: &mut LauncherConfig) {
@@ -652,19 +730,55 @@ pub fn normalize_ports(cfg: &mut LauncherConfig) {
     analog.kind = "analog".into();
     analog.api = "DX12".into();
     analog.github_repo = "larpcity/larp".into();
-    analog.channel = "main".into();
+    if analog.channel != "main" && analog.channel != "release-candidate" {
+        analog.channel = "main".into();
+    }
     analog.is_builtin = true;
 
     cfg.ports = vec![primary, analog];
     if cfg.active_port_id != "my-port" && cfg.active_port_id != "analog-port" {
         cfg.active_port_id = "my-port".into();
     }
+    // Schema v1/v2 -> v3 migration: enable `trickle_pause_3d` (pauses E-core compute
+    // trickle during active 3D play) and turn off `cpu_profile` (~88k QPC/frame CPU tax;
+    // `[SPIKE]` > 65 ms freeze logging stays active at ~0% cost via `LARP_HOSTMEM_LOG=1`).
+    if cfg.version < 3 {
+        cfg.launch_options.trickle_pause_3d = true;
+        cfg.launch_options.cpu_profile = false;
+    }
+    // Schema v<4 -> v4 migration: normalize invalid legacy upscaler/FG/VRS tokens
+    // and ensure Wave 13 fields carry valid defaults.
+    if cfg.version < 4 {
+        if cfg.launch_options.fg_backend == "native" {
+            cfg.launch_options.fg_backend = "ngx".into();
+        }
+        if cfg.launch_options.upscaler_scale == "ultra-performance" {
+            cfg.launch_options.upscaler_scale = "ultra performance".into();
+        }
+        if cfg.launch_options.upscaler == "xess" {
+            cfg.launch_options.upscaler = "dlss".into();
+        }
+        if cfg.launch_options.vrs == "uniform" {
+            cfg.launch_options.vrs = "1x2".into();
+        }
+        if cfg.launch_options.dlss_preset.trim().is_empty() {
+            cfg.launch_options.dlss_preset = "auto".into();
+        }
+        if cfg.launch_options.lod_scale.trim().is_empty() {
+            cfg.launch_options.lod_scale = "default".into();
+        }
+        cfg.version = 4;
+    }
 }
 
 pub fn load_config_from(path: &Path) -> LauncherConfig {
     if let Ok(text) = fs::read_to_string(path) {
         if let Ok(mut cfg) = serde_json::from_str::<LauncherConfig>(&text) {
+            let prev_ver = cfg.version;
             normalize_ports(&mut cfg);
+            if cfg.version != prev_ver {
+                let _ = save_config_to(path, &cfg);
+            }
             return cfg;
         }
     }
@@ -715,11 +829,47 @@ mod tests {
 
     #[test]
     fn auto_stream_budget_respects_vram_tiers() {
-        assert_eq!(resolve_auto_stream_budget(6144, false, "1920x1080"), 0);
-        assert_eq!(resolve_auto_stream_budget(7895, false, "1920x1080"), 3648);
-        assert_eq!(resolve_auto_stream_budget(7895, true, "1920x1080"), 3520);
-        assert_eq!(resolve_auto_stream_budget(7895, false, "2560x1440"), 3520);
-        assert_eq!(resolve_auto_stream_budget(12288, false, "1920x1080"), 0);
+        assert_eq!(
+            resolve_auto_stream_budget(6144, &ConsoleModel::SeriesS, false, "1920x1080"),
+            0
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, false, "1920x1080"),
+            3648
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, true, "1920x1080"),
+            3520
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, false, "2560x1440"),
+            3520
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(7895, &ConsoleModel::SeriesX, false, "1920x1080"),
+            3584
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(7895, &ConsoleModel::SeriesX, true, "1920x1080"),
+            3456
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(12288, &ConsoleModel::SeriesX, false, "1920x1080"),
+            0
+        );
+
+        let mut opts = builtin_presets()
+            .into_iter()
+            .find(|p| p.id == "DLSS3x")
+            .unwrap()
+            .options;
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 2816);
+        opts.console = ConsoleModel::SeriesX;
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3328);
+        opts.frame_gen = "off".into();
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3456);
+        opts.stream_budget_mb = Some(3072);
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3072);
     }
 
     #[test]
@@ -778,5 +928,118 @@ mod tests {
         cfg.ports[0].exe_path = old_exe.to_string_lossy().to_string();
         normalize_ports(&mut cfg);
         assert_eq!(cfg.ports[0].exe_path, new_exe.to_string_lossy().to_string());
+    }
+
+    #[test]
+    fn migrates_v1_v2_config_and_persists_to_disk_without_overwriting_v4_choice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("launcher-config.json");
+
+        // v1 with trickle_pause_3d=false and cpu_profile=true -> migrated to v4 and persisted.
+        let mut v1 = default_config();
+        v1.version = 1;
+        v1.launch_options.trickle_pause_3d = false;
+        v1.launch_options.cpu_profile = true;
+        save_config_to(&path, &v1).unwrap();
+        let migrated = load_config_from(&path);
+        assert_eq!(migrated.version, 4);
+        assert!(migrated.launch_options.trickle_pause_3d);
+        assert!(!migrated.launch_options.cpu_profile);
+        let raw_on_disk = fs::read_to_string(&path).unwrap();
+        let persisted: LauncherConfig = serde_json::from_str(&raw_on_disk).unwrap();
+        assert_eq!(persisted.version, 4);
+        assert!(persisted.launch_options.trickle_pause_3d);
+        assert!(!persisted.launch_options.cpu_profile);
+
+        // v2 with cpu_profile=true -> migrated to v4 with cpu_profile=false.
+        let mut v2 = default_config();
+        v2.version = 2;
+        v2.launch_options.cpu_profile = true;
+        save_config_to(&path, &v2).unwrap();
+        let migrated_v2 = load_config_from(&path);
+        assert_eq!(migrated_v2.version, 4);
+        assert!(!migrated_v2.launch_options.cpu_profile);
+
+        // Once on v4, explicit user overrides are preserved.
+        let mut v4_custom = migrated_v2;
+        v4_custom.launch_options.trickle_pause_3d = false;
+        v4_custom.launch_options.cpu_profile = true;
+        v4_custom.launch_options.dsp_reverb = false;
+        v4_custom.launch_options.no_tearing = true;
+        v4_custom.launch_options.fast_replace_shaders = true;
+        save_config_to(&path, &v4_custom).unwrap();
+        let reloaded = load_config_from(&path);
+        assert_eq!(reloaded.version, 4);
+        assert!(!reloaded.launch_options.trickle_pause_3d);
+        assert!(reloaded.launch_options.cpu_profile);
+        assert!(!reloaded.launch_options.dsp_reverb);
+        assert!(reloaded.launch_options.no_tearing);
+        assert!(reloaded.launch_options.fast_replace_shaders);
+    }
+
+    #[test]
+    fn migrates_v3_legacy_tokens_to_v4_and_preserves_defaults_and_analog_channel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("launcher-config.json");
+
+        // Simulate a real v3 JSON file on disk that lacks the 5 new Wave 13 fields
+        // and carries all 4 invalid legacy tokens plus an RC channel on analog-port.
+        let mut base = default_config();
+        base.version = 3;
+        base.launch_options.trickle_pause_3d = false;
+        base.launch_options.cpu_profile = true;
+        base.launch_options.fg_backend = "native".into();
+        base.launch_options.upscaler_scale = "ultra-performance".into();
+        base.launch_options.upscaler = "xess".into();
+        base.launch_options.vrs = "uniform".into();
+        base.ports[1].channel = "release-candidate".into();
+
+        let mut val = serde_json::to_value(&base).unwrap();
+        let lo = val.get_mut("launchOptions").unwrap().as_object_mut().unwrap();
+        lo.remove("dlssPreset");
+        lo.remove("lodScale");
+        lo.remove("dspReverb");
+        lo.remove("noTearing");
+        lo.remove("fastReplaceShaders");
+        fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+
+        let loaded = load_config_from(&path);
+        assert_eq!(loaded.version, 4);
+        // Legacy v3 tokens normalized
+        assert_eq!(loaded.launch_options.fg_backend, "ngx");
+        assert_eq!(loaded.launch_options.upscaler_scale, "ultra performance");
+        assert_eq!(loaded.launch_options.upscaler, "dlss");
+        assert_eq!(loaded.launch_options.vrs, "1x2");
+        // Explicit v3 toggles NOT overwritten by v<3 branch
+        assert!(!loaded.launch_options.trickle_pause_3d);
+        assert!(loaded.launch_options.cpu_profile);
+        // Backward-compatible serde defaults for new Wave 13 fields
+        assert_eq!(loaded.launch_options.dlss_preset, "auto");
+        assert_eq!(loaded.launch_options.lod_scale, "default");
+        assert!(loaded.launch_options.dsp_reverb);
+        assert!(!loaded.launch_options.no_tearing);
+        assert!(!loaded.launch_options.fast_replace_shaders);
+        // Analog port RC channel preserved; primary port stays main
+        assert_eq!(loaded.ports[0].channel, "main");
+        assert_eq!(loaded.ports[1].channel, "release-candidate");
+
+        // Confirm migrated v4 schema persisted cleanly to disk
+        let persisted: LauncherConfig =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted.version, 4);
+        assert_eq!(persisted.launch_options.fg_backend, "ngx");
+        assert_eq!(persisted.launch_options.upscaler_scale, "ultra performance");
+
+        // All built-in presets with active title_profile keep lod_scale == "default"
+        // to avoid compounding below 0.35.
+        for preset in builtin_presets() {
+            if preset.options.title_profile != "off" {
+                assert_eq!(
+                    preset.options.lod_scale, "default",
+                    "preset {} must keep lod_scale=default when title_profile!=off",
+                    preset.id
+                );
+            }
+        }
     }
 }

@@ -463,15 +463,18 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, level: LineLevel) {
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
+            let (gfx_pso, comp_pso) = crate::pipeline::resident_counts();
             format!(
                 "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
                  use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
-                 pipelines, descriptor heaps): {}",
+                 pipelines, descriptor heaps): {} (live PSOs: graphics {}, compute {})",
                 mb(own[1]),
                 mb(own[0]),
                 mb(shared[1]),
                 mb(shared[0]),
-                (own[1] as i64 - card as i64) / (1 << 20)
+                (own[1] as i64 - card as i64) / (1 << 20),
+                gfx_pso,
+                comp_pso,
             )
         },
     );

@@ -5,5 +5,7 @@ src-tauri/target/
 port/target/
 port/logs/
 *.log
+__pycache__/
+*.pyc
 .DS_Store
 Thumbs.db

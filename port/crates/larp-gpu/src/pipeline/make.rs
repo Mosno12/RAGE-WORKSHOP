@@ -30,13 +30,25 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+use larp_core::fx::{FxHashMap, FxHashSet};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+const MADE_UNMADE: u8 = 0;
+const MADE_FAILED: u8 = 1;
+const MADE_READY: u8 = 2;
+
+enum MadeState {
+    Unmade,
+    Failed,
+    Ready(Arc<HostPipeline>),
+}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -47,7 +59,14 @@ pub(crate) struct Pending {
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
-    made: OnceLock<Option<HostPipeline>>,
+    /// Fast lock-free mirror of [`Pending::made`] (`MADE_UNMADE`, `MADE_FAILED`, `MADE_READY`).
+    made_ready: AtomicU8,
+    /// Resident D3D12 PSO wrapped in `Arc` so cold entries with disk blobs can
+    /// be safely LRU-evicted and retired via `crate::host::retire` without
+    /// releasing any `ID3D12PipelineState` still in flight on the GPU.
+    made: RwLock<MadeState>,
+    /// Last frame a draw or dispatch used this pipeline (for runtime PSO LRU eviction).
+    last_used_frame: AtomicU64,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -68,10 +87,13 @@ pub(crate) struct Pending {
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
     /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
+    /// pipeline. While `queue_state == MAKING`, non-lasting graphics PSOs may
+    /// keep dropping cleanly up to [`MAX_MAKING_DROP_FRAMES`] (`60` frames)
+    /// from [`Pending::first_drop_frame`] before escalating to `wait_for()`.
     dropped_once: AtomicBool,
+    /// First frame on which a budgeted wait dropped a draw with this pipeline
+    /// (`u64::MAX` until first drop).
+    first_drop_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -100,7 +122,9 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made_ready: AtomicU8::new(MADE_UNMADE),
+            made: RwLock::new(MadeState::Unmade),
+            last_used_frame: AtomicU64::new(0),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -109,6 +133,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_drop_frame: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -122,7 +147,9 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made_ready: AtomicU8::new(MADE_UNMADE),
+            made: RwLock::new(MadeState::Unmade),
+            last_used_frame: AtomicU64::new(0),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -131,8 +158,68 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_drop_frame: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
+    }
+
+    #[inline]
+    fn is_made(&self) -> bool {
+        self.made_ready.load(Ordering::Acquire) != MADE_UNMADE
+    }
+
+    #[inline]
+    fn get_ready(&self, frame: u64) -> Option<Arc<HostPipeline>> {
+        if self.made_ready.load(Ordering::Acquire) != MADE_READY {
+            return None;
+        }
+        let guard = self.made.read().unwrap_or_else(|e| e.into_inner());
+        let MadeState::Ready(hp) = &*guard else {
+            return None;
+        };
+        mark_last_used(&self.last_used_frame, frame);
+        Some(Arc::clone(hp))
+    }
+
+    /// Transitions `MadeState::Unmade` to `Ready(Arc::new(hp))` or `Failed`
+    /// under `QUEUE`, updating `made_ready`, `last_used_frame`, and
+    /// `queue_state = MADE`. Returns `true` if a live `HostPipeline` was
+    /// newly installed (retiring any duplicate outside locks).
+    fn store_made(&self, made: Option<HostPipeline>) -> bool {
+        let mut duplicate: Option<HostPipeline> = None;
+        let stored_ready = {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.made.write().unwrap_or_else(|e| e.into_inner());
+            match (&*guard, made) {
+                (MadeState::Unmade, Some(hp)) => {
+                    *guard = MadeState::Ready(Arc::new(hp));
+                    let initial_used = if self.asked.load(Ordering::Relaxed) != u64::MAX {
+                        crate::frame::current()
+                    } else {
+                        0
+                    };
+                    self.last_used_frame.store(initial_used, Ordering::Release);
+                    self.made_ready.store(MADE_READY, Ordering::Release);
+                    self.queue_state.store(MADE, Ordering::Release);
+                    true
+                }
+                (MadeState::Unmade, None) => {
+                    *guard = MadeState::Failed;
+                    self.made_ready.store(MADE_FAILED, Ordering::Release);
+                    self.queue_state.store(MADE, Ordering::Release);
+                    false
+                }
+                (_, Some(hp)) => {
+                    duplicate = Some(hp);
+                    false
+                }
+                (_, None) => false,
+            }
+        };
+        if let Some(hp) = duplicate {
+            crate::host::retire(hp);
+        }
+        stored_ready
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -148,12 +235,12 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
-        if self.made.get().is_some() {
+        if self.is_made() {
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
+            let _ = self.store_made(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -188,13 +275,24 @@ impl Pending {
         let small_vram_tuned = is_small_vram_tuned();
         let vram_tight = crate::cardmem::is_tight();
         let kept = KEPT_FOR_DRAWS.load(Ordering::Relaxed);
+        let kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed);
         let lru_limit = keep_lru_limit();
         // On < 10 GiB tuned cards, cap unasked prewarmed graphics PSO residency
         // (`keep_drawn`, `keep_quad`, `world`, and `keep_lru`) at `!is_tight() &&
         // kept < keep_lru_limit()` so excess prewarmed PSOs warm their disk blobs
         // only via `release_if_unasked` without occupying driver VRAM until drawn.
+        // Previously-drawn compute PSOs (`drawn_before`) also stay resident during
+        // startup prewarm up to the runtime compute LRU cap (`1,536` on < 10 GiB,
+        // `4,096` on >= 10 GiB) when `!commit_low && !vram_tight`, eliminating
+        // synchronous world-entry `wait_for` stalls while staying bounded by LRU.
         let prewarm_room = prewarm_residency_room(small_vram_tuned, vram_tight, kept, lru_limit);
-        let keep_drawn = !compute && prewarm_room && keep_drawn_pipeline(&self.key);
+        let compute_prewarm_room =
+            compute_prewarm_residency_room(small_vram_tuned, commit_low, vram_tight, kept_compute);
+        let keep_drawn = if compute {
+            compute_prewarm_room && keep_drawn_pipeline(&self.key)
+        } else {
+            prewarm_room && keep_drawn_pipeline(&self.key)
+        };
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
@@ -273,18 +371,19 @@ impl Pending {
             return;
         };
         if made.is_none() || !self.release_if_unasked(keep_resident) {
-            if world && made.is_some() {
-                WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+            let stored_ready = self.store_made(made);
+            if stored_ready {
+                if world {
+                    WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+                }
+                let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+                let prev = kept.fetch_add(1, Ordering::Relaxed);
+                if (keep_drawn || keep_quad || world || keep_lru)
+                    && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
+                {
+                    refresh_drawn_commit_guard();
+                }
             }
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad || world || keep_lru)
-                && made.is_some()
-                && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
-            {
-                refresh_drawn_commit_guard();
-            }
-            let _ = self.made.set(made);
             if should_schedule_in_play_save(
                 HOLD_ENDED.load(Ordering::Acquire),
                 self.asked.load(Ordering::Relaxed) != u64::MAX,
@@ -423,10 +522,10 @@ pub(crate) fn note_dropped(p: &Pending) {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
-    match p.made.get() {
-        Some(Some(_)) => None,
-        None => Some("being made".into()),
-        Some(None) => {
+    match p.made_ready.load(Ordering::Acquire) {
+        MADE_READY => None,
+        MADE_UNMADE => Some("being made".into()),
+        _ => {
             let failed: Vec<String> = p
                 .shaders
                 .iter()
@@ -498,14 +597,14 @@ fn refresh_drawn_commit_guard() {
 }
 
 fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    static DRAWN: OnceLock<FxHashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
+            let drawn: FxHashSet<String> = super::created::drawn().into_iter().collect();
             tracing::info!(
                 count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+                "pipelines: graphics and compute pipelines draws/dispatches asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
             );
             drawn
         })
@@ -573,10 +672,12 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 /// Whether a pipeline should be kept resident even when no draw or dispatch has
-/// asked for it yet. Unasked compute pipelines warm to disk blobs only (unless
-/// `keep_graphics` resident mode is active), freeing `ID3D12PipelineState`
-/// immediately after writing the driver blob so background prewarm / trickle
-/// adds zero `nopool` VRAM; on-demand dispatches (`ready` -> `asked != MAX`)
+/// asked for it yet. Previously-drawn compute pipelines (`keep_drawn`, capped at
+/// `runtime_pso_caps_for().1`) stay resident during startup prewarm so world
+/// entry avoids synchronous blob loads; cold/unasked compute pipelines warm to
+/// disk blobs only (unless `keep_graphics` resident mode is active), freeing
+/// `ID3D12PipelineState` immediately after writing the driver blob so background
+/// trickle adds zero `nopool` VRAM; on-demand dispatches (`ready` -> `asked != MAX`)
 /// bypass `release_if_unasked` and keep their live PSO in `Pending::made`.
 fn keep_resident_policy(
     compute: bool,
@@ -595,8 +696,8 @@ fn keep_resident_policy(
 const DEFAULT_KEEP_LRU: u64 = 12_288;
 /// Lower default graphics PSO residency cap on `< 10 GiB` cards when
 /// `LARP_OPT_VRAM_TUNE` is enabled so driver shader/PSO `nopool` VRAM stays
-/// bounded while covering the active scene's working set.
-const DEFAULT_KEEP_LRU_SMALL_VRAM: u64 = 4_096;
+/// bounded (~180-220 MiB saved vs 4,096) while covering the active scene's working set.
+const DEFAULT_KEEP_LRU_SMALL_VRAM: u64 = 2_048;
 /// Adapter VRAM threshold below which [`DEFAULT_KEEP_LRU_SMALL_VRAM`] applies.
 const KEEP_LRU_SMALL_VRAM_BYTES: u64 = 10 << 30;
 
@@ -665,6 +766,17 @@ fn is_small_vram_tuned() -> bool {
 
 fn prewarm_residency_room(small_vram_tuned: bool, vram_tight: bool, kept_for_draws: u64, limit: u64) -> bool {
     !small_vram_tuned || (!vram_tight && kept_for_draws < limit)
+}
+
+#[inline]
+fn compute_prewarm_residency_room(
+    small_vram_tuned: bool,
+    commit_low: bool,
+    vram_tight: bool,
+    kept_compute: u64,
+) -> bool {
+    let (_, cs_cap) = runtime_pso_caps_for(small_vram_tuned);
+    !commit_low && !vram_tight && kept_compute < cs_cap
 }
 
 fn should_schedule_in_play_save(hold_ended: bool, asked: bool, compiled_without_blob: bool) -> bool {
@@ -791,10 +903,294 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Live resident host PSO counts `(graphics, compute)` for `hostmem` telemetry.
+#[inline]
+pub(crate) fn resident_counts() -> (u64, u64) {
+    (
+        KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        KEPT_COMPUTE.load(Ordering::Relaxed),
+    )
+}
+
+/// Maximum frames a non-lasting graphics pipeline actively compiling
+/// (`queue_state == MAKING`) may drop under budget before `dropped_once`
+/// escalates into `wait_for()`, avoiding 3–4 s mid-game compile freezes.
+const MAX_MAKING_DROP_FRAMES: u64 = 60;
+
+#[inline]
+fn should_escalate_dropped_once(
+    drop_once_enabled: bool,
+    dropped_once: bool,
+    queue_state: u8,
+    first_drop_frame: u64,
+    current_frame: u64,
+) -> bool {
+    if !drop_once_enabled || !dropped_once {
+        return false;
+    }
+    if queue_state == MAKING
+        && first_drop_frame != u64::MAX
+        && current_frame.saturating_sub(first_drop_frame) < MAX_MAKING_DROP_FRAMES
+    {
+        return false;
+    }
+    true
+}
+
+/// Runtime live PSO residency caps `(graphics_cap, compute_cap)` for periodic
+/// LRU eviction (`sweep_cold_pipelines`): marathon-session safety net on
+/// `< 10 GiB` tuned non-Wine cards (`3,584` gfx / `1,536` cs, `7,200`-frame
+/// idle window for drawn/dispatched PSOs and `1,800` frames for never-used
+/// prewarmed PSOs) so short/normal play never drops live draws or re-creates
+/// evicted PSOs, while preserving wide caps (`8,192` gfx / `4,096` cs) on
+/// `>= 10 GiB` GPUs.
+const LRU_GFX_CAP_SMALL_VRAM: u64 = 3_584;
+const LRU_CS_CAP_SMALL_VRAM: u64 = 1_536;
+const LRU_GFX_CAP_LARGE_VRAM: u64 = 8_192;
+const LRU_CS_CAP_LARGE_VRAM: u64 = 4_096;
+const LRU_EVICT_GFX_IDLE_FRAMES: u64 = 7_200;
+const LRU_EVICT_CS_ACTIVE_IDLE_FRAMES: u64 = 7_200;
+/// Prewarmed PSOs that have never been drawn/dispatched (`last_used == 0`)
+/// become eligible after `1,800` frames (~60-90 s) once live counts exceed cap.
+const LRU_EVICT_UNASKED_IDLE_FRAMES: u64 = 1_800;
+const LRU_EVICT_MAX_PER_SWEEP: usize = 256;
+
+#[inline]
+fn min_idle_for_eviction(is_compute: bool, last_used: u64) -> u64 {
+    if last_used == 0 {
+        LRU_EVICT_UNASKED_IDLE_FRAMES
+    } else if is_compute {
+        LRU_EVICT_CS_ACTIVE_IDLE_FRAMES
+    } else {
+        LRU_EVICT_GFX_IDLE_FRAMES
+    }
+}
+
+#[inline]
+fn runtime_pso_caps_for(small_vram_tuned: bool) -> (u64, u64) {
+    if small_vram_tuned {
+        (LRU_GFX_CAP_SMALL_VRAM, LRU_CS_CAP_SMALL_VRAM)
+    } else {
+        (LRU_GFX_CAP_LARGE_VRAM, LRU_CS_CAP_LARGE_VRAM)
+    }
+}
+
+/// Pure candidate selection for [`sweep_cold_pipelines`]: given `(index, is_compute,
+/// is_lasting_gfx, last_used_frame)` and a lazy `has_blob(index)` check (called ONLY
+/// after cheap cap, lasting, and idle-frame filters pass so hot PSOs never touch
+/// blob locks or the filesystem on the present thread), returns indices of the coldest
+/// evictable entries sorted oldest-first and bounded by `(live - cap).min(max_per_sweep)`.
+fn select_cold_evictions(
+    frame: u64,
+    live_gfx: u64,
+    live_cs: u64,
+    gfx_cap: u64,
+    cs_cap: u64,
+    max_per_sweep: usize,
+    candidates: impl IntoIterator<Item = (usize, bool, bool, u64)>,
+    mut has_blob: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
+    let want_gfx = usize::try_from(live_gfx.saturating_sub(gfx_cap)).unwrap_or(usize::MAX).min(max_per_sweep);
+    let want_cs = usize::try_from(live_cs.saturating_sub(cs_cap)).unwrap_or(usize::MAX).min(max_per_sweep);
+    if want_gfx == 0 && want_cs == 0 {
+        return Vec::new();
+    }
+    let mut cold_gfx: Vec<(u64, usize)> = Vec::new();
+    let mut cold_cs: Vec<(u64, usize)> = Vec::new();
+    for (idx, is_compute, is_lasting_gfx, last_used) in candidates {
+        if is_compute {
+            if want_cs > 0
+                && frame.saturating_sub(last_used) >= min_idle_for_eviction(true, last_used)
+                && has_blob(idx)
+            {
+                cold_cs.push((last_used, idx));
+            }
+        } else if want_gfx > 0
+            && !is_lasting_gfx
+            && frame.saturating_sub(last_used) >= min_idle_for_eviction(false, last_used)
+            && has_blob(idx)
+        {
+            cold_gfx.push((last_used, idx));
+        }
+    }
+    cold_gfx.sort_unstable_by_key(|&(last, idx)| (last, idx));
+    cold_cs.sort_unstable_by_key(|&(last, idx)| (last, idx));
+    let mut out = Vec::with_capacity(want_gfx.min(cold_gfx.len()) + want_cs.min(cold_cs.len()));
+    out.extend(cold_gfx.into_iter().take(want_gfx).map(|(_, idx)| idx));
+    out.extend(cold_cs.into_iter().take(want_cs).map(|(_, idx)| idx));
+    out
+}
+
+/// Monotonically advances `last_used_frame` to at least `frame` with `Release`
+/// ordering so concurrent readers across a frame boundary or a thread resuming
+/// after a compile wait can never regress `last_used_frame` backwards.
+#[inline]
+fn mark_last_used(last_used_frame: &AtomicU64, frame: u64) {
+    if last_used_frame.load(Ordering::Relaxed) < frame {
+        last_used_frame.fetch_max(frame, Ordering::Release);
+    }
+}
+
+/// Acquires `slot.write()` and re-checks `last_used_frame` with `Acquire`
+/// ordering against `min_idle_for_eviction(is_compute, last_used)` before
+/// running `take`. Because [`Pending::get_ready`] updates `last_used_frame`
+/// while holding `made.read()`, any draw on the current frame synchronizes
+/// with `slot.write()` and prevents a TOCTOU eviction race.
+fn take_if_still_cold<S, R>(
+    slot: &RwLock<S>,
+    last_used_frame: &AtomicU64,
+    frame: u64,
+    is_compute: bool,
+    take: impl FnOnce(&mut S) -> Option<R>,
+) -> Option<R> {
+    let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+    let last_used = last_used_frame.load(Ordering::Acquire);
+    if frame.saturating_sub(last_used) < min_idle_for_eviction(is_compute, last_used) {
+        return None;
+    }
+    take(&mut *guard)
+}
+
+/// Periodically sweeps cold resident `HostPipeline`s whose compiled blob is
+/// safely cached on disk (`blobs::has_blob`), retiring each evicted
+/// `Arc<HostPipeline>` via `crate::host::retire` so no `ID3D12PipelineState`
+/// is ever released while in flight on the GPU.
+pub(crate) fn sweep_cold_pipelines(frame: u64) -> usize {
+    if !HOLD_ENDED.load(Ordering::Acquire) || keep_graphics_pipelines() {
+        return 0;
+    }
+    let (gfx_cap, cs_cap) = runtime_pso_caps_for(is_small_vram_tuned());
+    let live_gfx = KEPT_FOR_DRAWS.load(Ordering::Relaxed);
+    let live_cs = KEPT_COMPUTE.load(Ordering::Relaxed);
+    if live_gfx <= gfx_cap && live_cs <= cs_cap {
+        return 0;
+    }
+    // Snapshot candidate `Arc<Pending>`s under `SHARED` and drop `SHARED`
+    // before touching `QUEUE` so the two locks are never nested.
+    let pool: Vec<Arc<Pending>> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shared.as_ref() else {
+            return 0;
+        };
+        map.values()
+            .filter(|p| {
+                p.made_ready.load(Ordering::Acquire) == MADE_READY
+                    && p.queue_state.load(Ordering::Relaxed) == MADE
+                    && p.maker.load(Ordering::Acquire) == 0
+            })
+            .cloned()
+            .collect()
+    };
+    if pool.is_empty() {
+        return 0;
+    }
+    let chosen = select_cold_evictions(
+        frame,
+        live_gfx,
+        live_cs,
+        gfx_cap,
+        cs_cap,
+        LRU_EVICT_MAX_PER_SWEEP,
+        pool.iter().enumerate().map(|(i, p)| {
+            let compute = p.computes();
+            let lasting_gfx = !compute && p.lasting();
+            (i, compute, lasting_gfx, p.last_used_frame.load(Ordering::Relaxed))
+        }),
+        |i| super::blobs::has_blob(&pool[i].key),
+    );
+    if chosen.is_empty() {
+        return 0;
+    }
+    let mut to_retire: Vec<Arc<HostPipeline>> = Vec::with_capacity(chosen.len());
+    let mut evicted_gfx = 0u64;
+    let mut evicted_cs = 0u64;
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        for idx in chosen {
+            let p = &pool[idx];
+            if p.queue_state.load(Ordering::Relaxed) != MADE
+                || p.maker.load(Ordering::Acquire) != 0
+                || p.made_ready.load(Ordering::Acquire) != MADE_READY
+            {
+                continue;
+            }
+            let compute = p.computes();
+            let last_used = p.last_used_frame.load(Ordering::Acquire);
+            if frame.saturating_sub(last_used) < min_idle_for_eviction(compute, last_used) {
+                continue;
+            }
+            if let Some(hp) = take_if_still_cold(
+                &p.made,
+                &p.last_used_frame,
+                frame,
+                compute,
+                |state| {
+                    let prev = std::mem::replace(state, MadeState::Unmade);
+                    match prev {
+                        MadeState::Ready(hp) => {
+                            p.warmed.store(true, Ordering::Relaxed);
+                            p.dropped_once.store(false, Ordering::Relaxed);
+                            p.first_drop_frame.store(u64::MAX, Ordering::Relaxed);
+                            p.queue_state.store(NOT_QUEUED, Ordering::Release);
+                            p.made_ready.store(MADE_UNMADE, Ordering::Release);
+                            Some(hp)
+                        }
+                        other => {
+                            *state = other;
+                            None
+                        }
+                    }
+                },
+            ) {
+                if compute {
+                    evicted_cs += 1;
+                } else {
+                    evicted_gfx += 1;
+                }
+                to_retire.push(hp);
+            }
+        }
+    }
+    if evicted_gfx > 0 {
+        let _ = KEPT_FOR_DRAWS.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(evicted_gfx))
+        });
+    }
+    if evicted_cs > 0 {
+        let _ = KEPT_COMPUTE.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(evicted_cs))
+        });
+    }
+    let count = to_retire.len();
+    for hp in to_retire {
+        crate::host::retire(hp);
+    }
+    if count > 0 {
+        static SWEEPS: AtomicU64 = AtomicU64::new(0);
+        let n = SWEEPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(10) {
+            tracing::info!(
+                frame,
+                evicted_gfx,
+                evicted_cs,
+                live_gfx = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                live_cs = KEPT_COMPUTE.load(Ordering::Relaxed),
+                gfx_cap,
+                cs_cap,
+                "pipelines: runtime PSO LRU evicted cold disk-cached pipelines"
+            );
+        }
+    }
+    count
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     let frame = crate::frame::current();
+    if let Some(hp) = p.get_ready(frame) {
+        return Some(hp);
+    }
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
@@ -807,9 +1203,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // and keep drawn graphics pipelines resident (`drawn_before`).
         super::created::note_drawn(&p.key);
     }
-    if p.made.get().is_none() {
+    if !p.is_made() {
         let budget = HOLD_ENDED.load(Ordering::Acquire).then(pipeline_wait_budget).flatten();
-        let dropped_once = pipeline_drop_once() && p.dropped_once.load(Ordering::Relaxed);
+        let dropped_once = should_escalate_dropped_once(
+            pipeline_drop_once(),
+            p.dropped_once.load(Ordering::Relaxed),
+            p.queue_state.load(Ordering::Relaxed),
+            p.first_drop_frame.load(Ordering::Relaxed),
+            frame,
+        );
         match budgeted_wait(p.lasting(), p.base.is_some(), dropped_once, budget, quad_variant_waits()) {
             BudgetedWait::SkipQuadVariant => {
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
@@ -821,7 +1223,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 start(p, REQUESTED);
                 wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() && pipeline_drop_once() {
+                if !p.is_made() && pipeline_drop_once() {
+                    let _ = p.first_drop_frame.compare_exchange(
+                        u64::MAX,
+                        frame,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
                     p.dropped_once.store(true, Ordering::Relaxed);
                 }
             }
@@ -835,14 +1243,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 } else {
                     start(p, REQUESTED);
                     wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    if !p.is_made() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                         wait_lasting(p, frame);
                     }
                 }
             }
         }
     }
-    p.made.get()?.as_ref()
+    p.get_ready(crate::frame::current())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1076,19 +1484,25 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
-        if p.made.get().is_none() {
+        if !p.is_made() {
             start(p, REQUESTED);
         }
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
-        // its maker under the same lock): it runs below normal, this thread
-        // does not, so it is raised for as long as it makes it.
-        boost_maker(p);
+        // A worker (or `larp-compute-trickle`) is already compiling `p` on
+        // E-cores at low priority: urgently un-pin it to P+E cores and raise
+        // priority to `THREAD_PRIORITY_ABOVE_NORMAL` so the blocked title
+        // thread does not sit for 3–4 seconds behind an E-core compile.
+        boost_maker_urgent(p);
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while !p.is_made() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            if !p.is_made() {
+                drop(held);
+                boost_maker_urgent(p);
+                held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            }
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -1144,8 +1558,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
 }
 
-/// A wait for a pipeline long enough to be seen as a hitch.
-const LONG_WAIT: Duration = Duration::from_millis(250);
+/// A wait for a pipeline long enough to be seen as a hitch (`> 100 ms`).
+const LONG_WAIT: Duration = Duration::from_millis(100);
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
 /// once the title has its input (while it is held at its menu every draw
@@ -1339,7 +1753,7 @@ fn claim(p: &Pending) -> bool {
 /// `finished()` stays balanced) without waking a slower E-core worker first.
 fn claim_direct(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.made.get().is_some() {
+    if p.is_made() {
         return false;
     }
     let state = p.queue_state.load(Ordering::Relaxed);
@@ -1447,7 +1861,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
             *banked = (*banked + (left - waited)).min(LASTING_BANK);
         }
     }
-    let kept = p.made.get().is_some();
+    let kept = p.is_made();
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::debug!(
@@ -1480,7 +1894,7 @@ fn until_made(p: &Pending, left: Duration) {
     loop {
         boost_maker(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.get().is_some() {
+        if p.is_made() {
             break;
         }
         let rest = left.saturating_sub(started.elapsed());
@@ -1499,12 +1913,12 @@ fn quad_key(key: &str) -> String {
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<FxHashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared.get_or_insert_with(FxHashMap::default).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1586,7 +2000,7 @@ fn trickle_compute_enabled() -> bool {
 static TRICKLE_COMPUTE: (Mutex<VecDeque<Arc<Pending>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
 
 fn trickle_already_done(p: &Pending) -> bool {
-    p.made.get().is_some() || p.warmed.load(Ordering::Relaxed) || super::blobs::has_blob(&p.key)
+    p.is_made() || p.warmed.load(Ordering::Relaxed) || super::blobs::has_blob(&p.key)
 }
 
 fn enqueue_trickle_compute(p: &Arc<Pending>) {
@@ -1612,11 +2026,28 @@ const TRICKLE_PAUSE_3D_SLEEP: Duration = Duration::from_millis(500);
 const TRICKLE_YIELD_SLEEP: Duration = Duration::from_millis(250);
 const TRICKLE_COOLDOWN_3D: Duration = Duration::from_millis(750);
 const TRICKLE_COOLDOWN_IDLE: Duration = Duration::from_millis(200);
+const TRICKLE_3D_ENTRY_COOLDOWN: Duration = Duration::from_secs(15);
+
+#[inline]
+fn update_3d_entry_cooldown(
+    prev_in_active_3d: &mut bool,
+    cooldown_until: &mut Option<Instant>,
+    in_active_3d: bool,
+    now: Instant,
+) -> bool {
+    if in_active_3d && !*prev_in_active_3d {
+        *cooldown_until = Some(now + TRICKLE_3D_ENTRY_COOLDOWN);
+    }
+    *prev_in_active_3d = in_active_3d;
+    cooldown_until.is_some_and(|until| now < until)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn trickle_yield_delay(
     pause_in_3d: bool,
     in_active_3d: bool,
+    awaiting_phases: bool,
+    in_3d_entry_cooldown: bool,
     waiting: u64,
     in_wait: u64,
     commit_low: bool,
@@ -1624,7 +2055,7 @@ fn trickle_yield_delay(
     vram_critical: bool,
     gpu_busy_high: bool,
 ) -> Option<Duration> {
-    if pause_in_3d && in_active_3d {
+    if awaiting_phases || in_3d_entry_cooldown || (pause_in_3d && in_active_3d) {
         return Some(TRICKLE_PAUSE_3D_SLEEP);
     }
     if waiting > 0
@@ -1647,10 +2078,13 @@ fn trickle_post_compile_delay(pause_in_3d: bool, in_active_3d: bool) -> Duration
     }
 }
 
-/// Spawns one E-core `THREAD_PRIORITY_LOWEST` worker once startup hold ends to
-/// trickle-compile cold compute pipelines into disk blobs while the main queue
-/// is idle, preventing future 1-11 s mid-gameplay compute stalls without
-/// adding startup hold latency or stealing P-cores from gameplay.
+/// Spawns one E-core worker once startup hold ends to trickle-compile cold
+/// compute pipelines into disk blobs while genuinely idle (paused between
+/// `HOLD_ENDED` and `PHASES_DONE`, plus a 15 s cooldown on `IN_ACTIVE_3D`
+/// entry). Runs at `EcoQoS` + `THREAD_PRIORITY_LOWEST` while sleeping and
+/// temporarily raises to `HighQoS` + `THREAD_PRIORITY_BELOW_NORMAL (-1)`
+/// around `CreateComputePipelineState` to prevent lock inversion inside
+/// `nvwgf2umx.dll`.
 fn start_compute_trickle() {
     if !trickle_compute_enabled() {
         return;
@@ -1662,18 +2096,15 @@ fn start_compute_trickle() {
             builder = builder.stack_size(stack);
         }
         let spawned = builder.spawn(|| {
-            larp_core::cpu::pin_background_thread("compute-trickle");
-            // SAFETY: lower only our own trickle worker priority below normal
-            // E-core workers (`dstorage`, `texevents`, `apu`, `dsp`, requested PSOs).
-            unsafe {
-                use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
-                };
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-            }
+            register_worker(TRICKLE_WORKER_IDX);
+            restore_trickle_worker_state();
+            let trickle_lock = &PRIORITY_LOCKS[TRICKLE_WORKER_IDX];
+            let trickle_mark = &BOOSTED[TRICKLE_WORKER_IDX];
             let mut compiled = 0u64;
             let mut skipped = 0u64;
             let mut announced_done = false;
+            let mut prev_in_active_3d = false;
+            let mut active_3d_cooldown_until: Option<Instant> = None;
             let pause_in_3d = crate::perf_flags::trickle_pause_3d();
             loop {
                 let p = {
@@ -1704,14 +2135,26 @@ fn start_compute_trickle() {
                     }
                 };
 
-                // Yield immediately to any on-demand pipeline, low-commit state,
-                // VRAM tightness/criticality, high GPU busy load, or hard 3D pause
-                // (`LARP_TRICKLE_PAUSE_3D=1`) so cold compute PSO blob compiles
-                // never contend with gameplay.
+                // Yield immediately between `HOLD_ENDED` and `PHASES_DONE`,
+                // during the 15 s cooldown after `IN_ACTIVE_3D` entry, or to
+                // any on-demand pipeline, low-commit state, VRAM pressure,
+                // high GPU busy load, or hard 3D pause (`LARP_TRICKLE_PAUSE_3D=1`)
+                // so cold compute PSO compiles never contend with world entry.
                 loop {
+                    let in_active_3d = crate::host::in_active_3d();
+                    let awaiting_phases =
+                        PHASES_HOOKED.load(Ordering::Acquire) && !PHASES_DONE.load(Ordering::Acquire);
+                    let in_3d_entry_cooldown = update_3d_entry_cooldown(
+                        &mut prev_in_active_3d,
+                        &mut active_3d_cooldown_until,
+                        in_active_3d,
+                        Instant::now(),
+                    );
                     if let Some(delay) = trickle_yield_delay(
                         pause_in_3d,
-                        crate::host::in_active_3d(),
+                        in_active_3d,
+                        awaiting_phases,
+                        in_3d_entry_cooldown,
                         WAITING.load(Ordering::Relaxed),
                         IN_WAIT.load(Ordering::Relaxed),
                         DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
@@ -1728,17 +2171,22 @@ fn start_compute_trickle() {
                     break;
                 }
 
+                // Re-check `blobs::has_blob` / resident state right before claim.
                 if trickle_already_done(&p) {
                     skipped += 1;
                     continue;
                 }
 
-                // Atomically claim ONLY if still `NOT_QUEUED` so on-demand
-                // `start`/`claim_direct` never double-compiles or deadlocks.
+                // Atomically claim ONLY if still `NOT_QUEUED` and unwarmed so
+                // on-demand `start`/`claim_direct` never double-compiles or deadlocks.
                 let claimed = {
                     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    if p.made.get().is_none() && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+                    if !p.is_made()
+                        && !p.warmed.load(Ordering::Relaxed)
+                        && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                    {
                         p.queue_state.store(MAKING, Ordering::Relaxed);
+                        p.maker.store(worker_id(TRICKLE_WORKER_IDX), Ordering::Release);
                         true
                     } else {
                         false
@@ -1749,12 +2197,33 @@ fn start_compute_trickle() {
                     continue;
                 }
 
-                p.make();
+                // Raise from `LOWEST (-2)` + `EcoQoS` to `BELOW_NORMAL (-1)` + `HighQoS`
+                // around `CreateComputePipelineState` without downgrading an active
+                // waiter's `BOOST_RAISED`/`BOOST_URGENT`.
+                {
+                    let _held = trickle_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if trickle_mark.load(Ordering::Relaxed) < BOOST_RAISED {
+                        set_trickle_compile_priority();
+                    }
+                }
+                {
+                    let _making = Making::new(&p.maker, worker_id(TRICKLE_WORKER_IDX));
+                    p.make();
+                }
+                let _ = after_made_level(trickle_lock, trickle_mark);
+                restore_trickle_worker_state();
                 compiled += 1;
                 if compiled.is_multiple_of(8) {
                     refresh_drawn_commit_guard();
                 }
-                std::thread::sleep(trickle_post_compile_delay(pause_in_3d, crate::host::in_active_3d()));
+                let in_active_3d = crate::host::in_active_3d();
+                let _ = update_3d_entry_cooldown(
+                    &mut prev_in_active_3d,
+                    &mut active_3d_cooldown_until,
+                    in_active_3d,
+                    Instant::now(),
+                );
+                std::thread::sleep(trickle_post_compile_delay(pause_in_3d, in_active_3d));
             }
         });
         if let Err(e) = spawned {
@@ -1804,7 +2273,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && g.takes_quad_mask()
     {
         let q = shared(Pending::quad_of(&p));
-        if q.made.get().is_none() {
+        if !q.is_made() {
             queue(&q);
             QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
         }
@@ -1879,7 +2348,7 @@ fn note_hold_ended() {
 
 /// Called when the detour of the title's render-phase build is placed.
 pub(crate) fn render_phases_hooked() {
-    PHASES_HOOKED.store(true, Ordering::Relaxed);
+    PHASES_HOOKED.store(true, Ordering::Release);
 }
 
 /// Whether a creation now falls in the world's load: the render-phase
@@ -2059,7 +2528,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    PHASES_DONE.store(true, Ordering::Relaxed);
+    PHASES_DONE.store(true, Ordering::Release);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -2135,6 +2604,12 @@ fn progress() {
                     HOLD.store(false, Ordering::Relaxed);
                     HOLD_ENDED.store(true, Ordering::Release);
                     start_compute_trickle();
+                    // Persist `warm-manifest-v1.bin` immediately after startup hold
+                    // so `TerminateProcess` exits never discard manifest entries.
+                    if let Some(Err(error)) = super::manifest::flush() {
+                        tracing::warn!(%error, "pipeline warm manifest: post-hold flush failed");
+                    }
+                    larp_core::cpu::pin_background_thread_eco("pipelines-progress");
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -2144,6 +2619,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                        resident_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
@@ -2191,6 +2667,7 @@ fn progress() {
         note_hold_ended();
         HOLD.store(false, Ordering::Relaxed);
         HOLD_ENDED.store(true, Ordering::Release);
+        let _ = super::manifest::flush();
         start_compute_trickle();
     }
 }
@@ -2300,6 +2777,9 @@ const QUEUED: u8 = 1;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
+/// Compiled and resident (or permanently failed); `sweep_cold_pipelines` resets
+/// evicted entries back to `NOT_QUEUED`.
+const MADE: u8 = 4;
 
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
@@ -2576,8 +3056,19 @@ fn workers() -> bool {
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
-                        // back, at its next pipeline ([`after_made`]).
-                        raised = after_made(lock, mark, raised);
+                        // back, at its next pipeline ([`after_made`]). If a
+                        // waiter urgently un-pinned us to P+E cores, re-pin to
+                        // E-cores immediately once the urgent compile completes.
+                        let prev_boost = after_made_level(lock, mark);
+                        if prev_boost >= BOOST_RAISED {
+                            raised = None;
+                            if prev_boost == BOOST_URGENT {
+                                if pinned_bg {
+                                    larp_core::cpu::pin_background_thread_normal("pso");
+                                }
+                                set_own_thread_priority(raised_now(holding_input(), raise_in_hold()));
+                            }
+                        }
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -2618,26 +3109,24 @@ fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
     holding && raise_in_hold
 }
 
-/// Workers a waiting thread can raise ([`boost_maker`]); any past these
-/// keep their own priority throughout.
+/// Workers a waiting thread can raise ([`boost_maker`]); slot `BOOSTABLE - 1`
+/// is reserved for the background `larp-compute-trickle` worker.
 const BOOSTABLE: usize = 64;
+const TRICKLE_WORKER_IDX: usize = BOOSTABLE - 1;
 
-/// Each worker's thread, duplicated with only the rights to set and read
-/// its priority ([`register_worker`]); 0 before it starts or if that
-/// failed. Never closed: a waiter may hold one it just read, and a closed
-/// handle's value can be reused for another object; a thread that left
-/// keeps a valid handle its priority calls fail on.
+/// Each worker's thread, duplicated with `THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION`
+/// so a blocked title thread can temporarily raise priority AND un-pin affinity
+/// from E-cores to all cores (`SetThreadAffinityMask`). Never closed.
 static WORKER_HANDLES: [AtomicUsize; BOOSTABLE] = [const { AtomicUsize::new(0) }; BOOSTABLE];
 
-/// Boost state per worker in [`BOOSTED`]: unboosted, provisionally
-/// checking ownership under [`PRIORITY_LOCKS`], or raised to normal priority.
-/// Separating `BOOST_CHECKING` from `BOOST_RAISED` keeps `after_made`
-/// lock-free when unboosted without letting a stale waiter's provisional
-/// check make a live waiter (or `boost_on_pop`) skip raising on its
-/// lock-free fast path.
+/// Boost state per worker in [`BOOSTED`]: unboosted, provisionally checking
+/// ownership under [`PRIORITY_LOCKS`], raised to normal priority (`BOOST_RAISED`),
+/// or urgently un-pinned to P+E cores at `THREAD_PRIORITY_ABOVE_NORMAL`
+/// (`BOOST_URGENT`) when a title thread blocks in `wait_for()`.
 const BOOST_NONE: u8 = 0;
 const BOOST_CHECKING: u8 = 1;
 const BOOST_RAISED: u8 = 2;
+const BOOST_URGENT: u8 = 3;
 
 /// Workers raised to normal priority by a thread waiting for the pipeline
 /// they make ([`boost_maker`]), until they set themselves back
@@ -2669,11 +3158,13 @@ fn set_own_thread_priority(normal: bool) -> bool {
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
 }
 
-/// Keeps worker `i`'s thread handle for [`boost_maker`] (on the worker's own thread).
+/// Keeps worker `i`'s thread handle for [`boost_maker`] / [`boost_maker_urgent`]
+/// (on the worker's own thread). Uses `THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION`
+/// so urgent boosts can call both `SetThreadPriority` and `SetThreadAffinityMask`.
 fn register_worker(i: usize) {
     use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentProcess, GetCurrentThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
     };
     let Some(slot) = WORKER_HANDLES.get(i) else { return };
     let mut handle: HANDLE = std::ptr::null_mut();
@@ -2685,7 +3176,7 @@ fn register_worker(i: usize) {
             GetCurrentThread(),
             GetCurrentProcess(),
             &mut handle,
-            THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
             0,
             0,
         )
@@ -2695,6 +3186,42 @@ fn register_worker(i: usize) {
     } else {
         tracing::debug!(worker = i, "host pipeline workers: no handle to raise one by, waits on it are not boosted");
     }
+}
+
+/// Restores `larp-compute-trickle` back to E-core affinity, `EcoQoS`, and
+/// `THREAD_PRIORITY_LOWEST` while idling/sleeping between compiles.
+fn restore_trickle_worker_state() {
+    larp_core::cpu::pin_background_thread_eco("compute-trickle");
+    // SAFETY: lowers only our own trickle worker thread.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    }
+}
+
+/// Raises `larp-compute-trickle` to `THREAD_PRIORITY_BELOW_NORMAL (-1)` and
+/// clears `EcoQoS` around `CreateComputePipelineState` so it cannot suffer
+/// lock inversion inside `nvwgf2umx.dll`.
+fn set_trickle_compile_priority() {
+    larp_core::cpu::set_thread_high_qos();
+    // SAFETY: adjusts only our own trickle worker thread.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// Combined P-core + E-core affinity mask on hybrid CPUs (`None` on non-hybrid CPUs).
+#[inline]
+fn all_cores_mask() -> Option<usize> {
+    let p = larp_core::cpu::pcore_mask()?;
+    let e = larp_core::cpu::ecore_mask()?;
+    let all = p | e;
+    (all != 0).then_some(all)
 }
 
 /// The worker a thread waiting for a pipeline raises: the one making it
@@ -2721,26 +3248,50 @@ fn boost_target(maker: u32, made: bool) -> Option<usize> {
 /// raise. Because the lock-free fast path only skips on `BOOST_RAISED`, a
 /// stale waiter checking an already-finished pipeline never causes a
 /// concurrent live waiter or `boost_on_pop` to skip raising.
+fn raise_marked_to(
+    lock: &Mutex<()>,
+    mark: &AtomicU8,
+    level: u8,
+    still_making: impl FnOnce() -> bool,
+    raise: impl FnOnce() -> bool,
+) -> bool {
+    if mark.load(Ordering::Acquire) >= level {
+        return false;
+    }
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = mark.load(Ordering::Relaxed);
+    if prev >= level {
+        return false;
+    }
+    if prev == BOOST_NONE {
+        mark.store(BOOST_CHECKING, Ordering::SeqCst);
+    }
+    if still_making() && raise() {
+        mark.store(level, Ordering::SeqCst);
+        return true;
+    }
+    mark.store(prev, Ordering::SeqCst);
+    false
+}
+
 fn raise_marked(
     lock: &Mutex<()>,
     mark: &AtomicU8,
     still_making: impl FnOnce() -> bool,
     raise: impl FnOnce() -> bool,
 ) -> bool {
-    if mark.load(Ordering::Acquire) == BOOST_RAISED {
-        return false;
+    raise_marked_to(lock, mark, BOOST_RAISED, still_making, raise)
+}
+
+/// Clears `mark` after a worker finishes a pipeline and returns the previous
+/// boost level (`BOOST_NONE`, `BOOST_RAISED`, or `BOOST_URGENT`). Lock-free
+/// when `mark == BOOST_NONE`.
+fn after_made_level(lock: &Mutex<()>, mark: &AtomicU8) -> u8 {
+    if mark.load(Ordering::SeqCst) == BOOST_NONE {
+        return BOOST_NONE;
     }
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if mark.load(Ordering::Relaxed) == BOOST_RAISED {
-        return false;
-    }
-    mark.store(BOOST_CHECKING, Ordering::SeqCst);
-    if still_making() && raise() {
-        mark.store(BOOST_RAISED, Ordering::SeqCst);
-        return true;
-    }
-    mark.store(BOOST_NONE, Ordering::SeqCst);
-    false
+    mark.swap(BOOST_NONE, Ordering::SeqCst)
 }
 
 /// A worker's priority as it knows it (`raised`, [`raised_now`]) after a
@@ -2748,12 +3299,9 @@ fn raise_marked(
 /// worker sets it again before its next pipeline. Waiters only raise; only
 /// the worker lowers itself. Its lock (`lock`) is taken only when
 /// `mark != BOOST_NONE`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn after_made(lock: &Mutex<()>, mark: &AtomicU8, raised: Option<bool>) -> Option<bool> {
-    if mark.load(Ordering::SeqCst) == BOOST_NONE {
-        return raised;
-    }
-    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if mark.swap(BOOST_NONE, Ordering::SeqCst) == BOOST_RAISED { None } else { raised }
+    if after_made_level(lock, mark) >= BOOST_RAISED { None } else { raised }
 }
 
 /// Sets a worker's own priority (`set`, normal if true) to `want` for its
@@ -2772,7 +3320,7 @@ fn set_own_priority(
         return raised;
     }
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if mark.load(Ordering::Relaxed) == BOOST_RAISED {
+    if mark.load(Ordering::Relaxed) >= BOOST_RAISED {
         return raised;
     }
     set(want);
@@ -2788,15 +3336,27 @@ fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOn
     p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, || true, raise)
 }
 
+/// Raises the worker making `p` to `level` (`raise`, given its index), through
+/// its lock and mark in `locks` and `marks` ([`raise_marked_to`]): whether it did.
+fn boost_maker_level_in(
+    p: &Pending,
+    locks: &[Mutex<()>],
+    marks: &[AtomicU8],
+    level: u8,
+    raise: impl FnOnce(usize) -> bool,
+) -> bool {
+    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.is_made());
+    let Some(i) = target() else { return false };
+    let (Some(lock), Some(mark)) = (locks.get(i), marks.get(i)) else { return false };
+    raise_marked_to(lock, mark, level, || target() == Some(i), || raise(i))
+}
+
 /// Raises the worker making `p` (`raise`, given its index), through its
 /// lock and mark in `locks` and `marks` ([`raise_marked`]): whether it did.
 /// Its maker is looked at again under the lock, so a worker that finished
 /// `p` or gave it up to another meanwhile is left as it is.
 fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: impl FnOnce(usize) -> bool) -> bool {
-    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.made.get().is_some());
-    let Some(i) = target() else { return false };
-    let (Some(lock), Some(mark)) = (locks.get(i), marks.get(i)) else { return false };
-    raise_marked(lock, mark, || target() == Some(i), || raise(i))
+    boost_maker_level_in(p, locks, marks, BOOST_RAISED, raise)
 }
 
 /// Raises the worker making `p` to normal priority, for a thread that waits
@@ -2813,6 +3373,35 @@ fn boost_maker(p: &Pending) {
                 use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
                 SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
             }
+    });
+    if raised {
+        BOOSTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Urgently boosts the worker (or `larp-compute-trickle`) making `p` when a
+/// title thread is synchronously blocked in [`wait_for`]: temporarily un-pins
+/// its affinity from E-cores to all cores (`pcore_mask | ecore_mask`) AND
+/// raises priority to `THREAD_PRIORITY_ABOVE_NORMAL`. Restored in the worker's
+/// post-make cleanup via `after_made_level`.
+fn boost_maker_urgent(p: &Pending) {
+    let raised = boost_maker_level_in(p, &PRIORITY_LOCKS, &BOOSTED, BOOST_URGENT, |i| {
+        let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
+        if handle == 0 {
+            return false;
+        }
+        let h = handle as windows_sys::Win32::Foundation::HANDLE;
+        // SAFETY: handle duplicated with `THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION`, never closed.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            let _ = larp_core::cpu::set_thread_high_qos_handle(h.cast());
+            if let Some(mask) = all_cores_mask() {
+                let _ = SetThreadAffinityMask(h, mask);
+            }
+            SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL) != 0
+        }
     });
     if raised {
         BOOSTS.fetch_add(1, Ordering::Relaxed);
@@ -3190,9 +3779,17 @@ mod tests {
     fn hold_priority_switch_parses() {
         assert!(parse_raise_in_hold(Some("normal")));
         assert!(parse_raise_in_hold(Some(" 1 ")));
-        assert_eq!(parse_raise_in_hold(Some("other")), RAISE_IN_HOLD_DEFAULT);
         assert!(!parse_raise_in_hold(Some("Below")));
-        assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
+        assert!(!parse_raise_in_hold(Some(" 0 ")));
+        // Wave 3 fork default keeps workers at NORMAL priority during the
+        // startup hold (`RAISE_IN_HOLD_DEFAULT = true`), dropping to below
+        // normal once the hold ends (`below`/`0` still opts out). Literals,
+        // not `RAISE_IN_HOLD_DEFAULT`, so accidental flips fail the test.
+        assert!(parse_raise_in_hold(None));
+        assert!(parse_raise_in_hold(Some("")));
+        assert!(parse_raise_in_hold(Some("other")));
+        assert!(raised_now(true, parse_raise_in_hold(None)));
+        assert!(!raised_now(false, parse_raise_in_hold(None)));
     }
 
     #[test]
@@ -3650,7 +4247,7 @@ mod tests {
                     let _making = Making::new(&p.maker, worker_id(2));
                     p.maker.store(worker_id(3), Ordering::Release);
                 } else {
-                    let _ = p.made.set(None);
+                    let _ = p.store_made(None);
                     drop(Making::new(&p.maker, worker_id(2)));
                 }
                 drop(held);
@@ -3667,12 +4264,183 @@ mod tests {
         // Made before the first look: nothing to raise.
         let p = pending("pixel", "made");
         p.maker.store(worker_id(1), Ordering::Release);
-        let _ = p.made.set(None);
+        let _ = p.store_made(None);
         assert!(!boost_maker_in(&p, &locks, &marks, |_| panic!("made already")));
         // Past the slots: never raised.
         let past = pending("pixel", "past the slots");
         past.maker.store(worker_id(9), Ordering::Release);
         assert!(!boost_maker_in(&past, &locks, &marks, |_| panic!("no slot, no raise")));
+    }
+
+    #[test]
+    fn dropped_once_allows_bounded_drops_while_making_and_urgent_boost_escalates_over_raised() {
+        assert!(!should_escalate_dropped_once(true, true, MAKING, 100, 100));
+        assert!(!should_escalate_dropped_once(true, true, MAKING, 100, 100 + MAX_MAKING_DROP_FRAMES - 1));
+        assert!(should_escalate_dropped_once(true, true, MAKING, 100, 100 + MAX_MAKING_DROP_FRAMES));
+        assert!(should_escalate_dropped_once(true, true, QUEUED, 100, 101));
+        assert!(!should_escalate_dropped_once(false, true, QUEUED, 100, 500));
+
+        // Urgent boost escalates even if the worker was already boosted to BOOST_RAISED.
+        let locks = [const { Mutex::new(()) }; 4];
+        let marks = [const { AtomicU8::new(BOOST_NONE) }; 4];
+        let p = pending("compute", "urgent_escalation");
+        p.maker.store(worker_id(1), Ordering::Release);
+        assert!(boost_maker_in(&p, &locks, &marks, |_| true));
+        assert_eq!(marks[1].load(Ordering::SeqCst), BOOST_RAISED);
+        assert!(boost_maker_level_in(&p, &locks, &marks, BOOST_URGENT, |i| i == 1));
+        assert_eq!(marks[1].load(Ordering::SeqCst), BOOST_URGENT);
+        assert!(!boost_maker_level_in(&p, &locks, &marks, BOOST_URGENT, |_| panic!("already urgent")));
+        assert_eq!(after_made_level(&locks[1], &marks[1]), BOOST_URGENT);
+        assert_eq!(marks[1].load(Ordering::SeqCst), BOOST_NONE);
+    }
+
+    #[test]
+    fn cold_pso_lru_eviction_respects_caps_idle_frames_blobs_and_lasting_bake_shaders() {
+        assert_eq!(runtime_pso_caps_for(true), (LRU_GFX_CAP_SMALL_VRAM, LRU_CS_CAP_SMALL_VRAM));
+        assert_eq!(runtime_pso_caps_for(false), (LRU_GFX_CAP_LARGE_VRAM, LRU_CS_CAP_LARGE_VRAM));
+
+        let frame = 10_000;
+        // (idx, is_compute, is_lasting_gfx, has_blob, last_used_frame)
+        let entries = [
+            (0, false, false, true, 1_000), // coldest evictable gfx (idle 9000 >= 7200)
+            (1, false, true, true, 50),     // lasting gfx bake -> MUST NOT evict (nor query has_blob)
+            (2, false, false, false, 80),   // no disk blob -> MUST NOT evict
+            (3, false, false, true, 5_000), // warm gfx (idle 5000 < 7200) -> MUST NOT evict (nor query has_blob)
+            (4, false, false, true, 2_000), // 2nd coldest evictable gfx (idle 8000 >= 7200)
+            (5, true, false, true, 0),      // never-dispatched prewarmed compute (idle >= 1800) -> evictable first!
+            (6, true, false, true, 5_000),  // actively-dispatched compute (idle 5000 < 7200) -> MUST NOT evict
+            (7, true, false, true, 1_500),  // deeply cold compute (idle 8500 >= 7200) -> evictable after unasked
+            (8, true, false, false, 0),     // compute without blob -> MUST NOT evict
+        ];
+        let mut blob_checks = Vec::new();
+        // Excess: 1 gfx (3585 vs 3584), 2 cs (1538 vs 1536) -> picks idx 0 (oldest gfx), then idx 5 (unasked cs) and idx 7 (deeply cold cs).
+        let picked = select_cold_evictions(
+            frame,
+            3_585,
+            1_538,
+            3_584,
+            1_536,
+            256,
+            entries.iter().map(|&(i, c, l, _, u)| (i, c, l, u)),
+            |i| {
+                blob_checks.push(i);
+                entries[i].3
+            },
+        );
+        assert_eq!(picked, vec![0, 5, 7]);
+        // Warm gfx (3), lasting gfx (1), and warm active compute (6) must NEVER invoke has_blob().
+        assert!(!blob_checks.contains(&1), "lasting gfx must not query has_blob");
+        assert!(!blob_checks.contains(&3), "warm gfx must not query has_blob");
+        assert!(!blob_checks.contains(&6), "warm active compute must not query has_blob");
+
+        // Excess: 2 gfx, 0 cs -> picks 0 then 4 in LRU order, and queries zero compute blobs.
+        let mut gfx_only_checks = Vec::new();
+        let picked_two = select_cold_evictions(
+            frame,
+            3_586,
+            1_536,
+            3_584,
+            1_536,
+            256,
+            entries.iter().map(|&(i, c, l, _, u)| (i, c, l, u)),
+            |i| {
+                gfx_only_checks.push(i);
+                entries[i].3
+            },
+        );
+        assert_eq!(picked_two, vec![0, 4]);
+        assert!(gfx_only_checks.iter().all(|&i| !entries[i].1));
+
+        // Under cap -> evicts nothing and never invokes has_blob.
+        let picked_none = select_cold_evictions(
+            frame,
+            3_584,
+            1_536,
+            3_584,
+            1_536,
+            256,
+            entries.iter().map(|&(i, c, l, _, u)| (i, c, l, u)),
+            |_| panic!("must not check blobs when under cap"),
+        );
+        assert!(picked_none.is_empty());
+    }
+
+    #[test]
+    fn sweep_cold_eviction_rechecks_last_used_under_write_lock_against_same_frame_race() {
+        let frame = 10_000u64;
+
+        // Deterministic TOCTOU test: a draw thread holds `slot.read()` while the
+        // sweeper waits for `slot.write()`; the draw thread updates `last_used_frame`
+        // to `frame` before releasing `slot.read()`. After acquiring `slot.write()`,
+        // `take_if_still_cold` must observe the updated `last_used_frame` and skip eviction.
+        let slot = Arc::new(RwLock::new(Some("live-pso")));
+        let last_used = Arc::new(AtomicU64::new(100));
+        let entered_read = Arc::new(std::sync::Barrier::new(2));
+
+        let slot_r = Arc::clone(&slot);
+        let last_used_r = Arc::clone(&last_used);
+        let barrier_r = Arc::clone(&entered_read);
+        let reader = std::thread::spawn(move || {
+            let guard = slot_r.read().unwrap();
+            assert_eq!(*guard, Some("live-pso"));
+            barrier_r.wait();
+            // Give the sweeper a chance to block on `slot.write()` before updating last_used.
+            std::thread::sleep(Duration::from_millis(10));
+            last_used_r.store(frame, Ordering::Release);
+            drop(guard);
+        });
+
+        entered_read.wait();
+        let evicted = take_if_still_cold(&slot, &last_used, frame, false, |s| s.take());
+        reader.join().unwrap();
+        assert_eq!(evicted, None, "PSO drawn on the same frame must not be evicted");
+        assert_eq!(*slot.read().unwrap(), Some("live-pso"));
+
+        // Never-used prewarmed PSO (`last_used == 0`) uses shorter `LRU_EVICT_UNASKED_IDLE_FRAMES` (1,800).
+        let unasked_slot = RwLock::new(Some("unasked-gfx"));
+        let unasked_last = AtomicU64::new(0);
+        assert_eq!(
+            take_if_still_cold(&unasked_slot, &unasked_last, LRU_EVICT_UNASKED_IDLE_FRAMES - 1, false, |s| s.take()),
+            None
+        );
+        assert_eq!(
+            take_if_still_cold(&unasked_slot, &unasked_last, LRU_EVICT_UNASKED_IDLE_FRAMES, false, |s| s.take()),
+            Some("unasked-gfx")
+        );
+
+        // Compute boundary: actively dispatched compute (< 7200 idle) is preserved,
+        // while a truly cold compute (>= 7200 idle) or cold gfx (>= 7200 idle) is evicted.
+        let cs_slot = RwLock::new(Some("live-cs"));
+        let cs_last = AtomicU64::new(frame - (LRU_EVICT_CS_ACTIVE_IDLE_FRAMES - 1));
+        assert_eq!(take_if_still_cold(&cs_slot, &cs_last, frame, true, |s| s.take()), None);
+        assert_eq!(*cs_slot.read().unwrap(), Some("live-cs"));
+
+        cs_last.store(frame - LRU_EVICT_CS_ACTIVE_IDLE_FRAMES, Ordering::Release);
+        assert_eq!(
+            take_if_still_cold(&cs_slot, &cs_last, frame, true, |s| s.take()),
+            Some("live-cs")
+        );
+        assert_eq!(*cs_slot.read().unwrap(), None);
+
+        // Truly cold gfx at exact idle threshold is evicted.
+        let gfx_slot = RwLock::new(Some("cold-gfx"));
+        let gfx_last = AtomicU64::new(frame - LRU_EVICT_GFX_IDLE_FRAMES);
+        assert_eq!(
+            take_if_still_cold(&gfx_slot, &gfx_last, frame, false, |s| s.take()),
+            Some("cold-gfx")
+        );
+        assert_eq!(*gfx_slot.read().unwrap(), None);
+
+        // Monotonicity: a stale thread carrying an older frame number (e.g. after a long wait
+        // or across a frame boundary) must never regress `last_used_frame` backwards and expose
+        // a hot PSO to eviction.
+        let hot_slot = RwLock::new(Some("hot-pso"));
+        let hot_last = AtomicU64::new(0);
+        mark_last_used(&hot_last, frame);
+        mark_last_used(&hot_last, frame - LRU_EVICT_GFX_IDLE_FRAMES - 50);
+        assert_eq!(hot_last.load(Ordering::Acquire), frame);
+        assert_eq!(take_if_still_cold(&hot_slot, &hot_last, frame, false, |s| s.take()), None);
+        assert_eq!(*hot_slot.read().unwrap(), Some("hot-pso"));
     }
 
     /// A pipeline a draw asked for while it was still queued: a thread that
@@ -3907,13 +4675,28 @@ mod tests {
 
     #[test]
     fn trickle_pacing_respects_active_3d_and_yield_conditions() {
-        // Hard pause when `LARP_TRICKLE_PAUSE_3D=1` and in active 3D.
+        // Pause between HOLD_ENDED and PHASES_DONE even while outside active 3D.
         assert_eq!(
-            trickle_yield_delay(true, true, 0, 0, false, false, false, false),
+            trickle_yield_delay(false, false, true, false, 0, 0, false, false, false, false),
             Some(TRICKLE_PAUSE_3D_SLEEP)
         );
-        // Paced active-3D mode (`pause_in_3d = false`): proceeds when idle/cool/low-busy, sleeps 750 ms post-compile.
-        assert_eq!(trickle_yield_delay(false, true, 0, 0, false, false, false, false), None);
+        // Pause during 15 s cooldown after entering active 3D even when pause_in_3d is off.
+        assert_eq!(
+            trickle_yield_delay(false, true, false, true, 0, 0, false, false, false, false),
+            Some(TRICKLE_PAUSE_3D_SLEEP)
+        );
+        assert_eq!(
+            trickle_yield_delay(false, false, false, true, 0, 0, false, false, false, false),
+            Some(TRICKLE_PAUSE_3D_SLEEP)
+        );
+
+        // Hard pause when `LARP_TRICKLE_PAUSE_3D=1` and in active 3D.
+        assert_eq!(
+            trickle_yield_delay(true, true, false, false, 0, 0, false, false, false, false),
+            Some(TRICKLE_PAUSE_3D_SLEEP)
+        );
+        // Paced active-3D mode (`pause_in_3d = false`): proceeds when phases done, cooldown expired, and idle/cool/low-busy.
+        assert_eq!(trickle_yield_delay(false, true, false, false, 0, 0, false, false, false, false), None);
         assert_eq!(trickle_post_compile_delay(false, true), Duration::from_millis(750));
         // Outside active 3D (or when hard-pause is on and outside 3D): sleeps 200 ms post-compile.
         assert_eq!(trickle_post_compile_delay(false, false), Duration::from_millis(200));
@@ -3921,15 +4704,48 @@ mod tests {
 
         // Yields 250 ms whenever WAITING > 0, IN_WAIT > 0, DRAWN_COMMIT_LOW,
         // VRAM is tight, VRAM is critical, or GPU busy load is high.
-        assert_eq!(trickle_yield_delay(false, true, 1, 0, false, false, false, false), Some(TRICKLE_YIELD_SLEEP));
-        assert_eq!(trickle_yield_delay(false, true, 0, 1, false, false, false, false), Some(TRICKLE_YIELD_SLEEP));
-        assert_eq!(trickle_yield_delay(false, true, 0, 0, true, false, false, false), Some(TRICKLE_YIELD_SLEEP));
-        assert_eq!(trickle_yield_delay(false, true, 0, 0, false, true, false, false), Some(TRICKLE_YIELD_SLEEP));
-        assert_eq!(trickle_yield_delay(false, false, 0, 0, false, true, false, false), Some(TRICKLE_YIELD_SLEEP));
-        assert_eq!(trickle_yield_delay(false, true, 0, 0, false, false, true, false), Some(TRICKLE_YIELD_SLEEP));
-        assert_eq!(trickle_yield_delay(false, false, 0, 0, false, false, true, false), Some(TRICKLE_YIELD_SLEEP));
-        assert_eq!(trickle_yield_delay(false, true, 0, 0, false, false, false, true), Some(TRICKLE_YIELD_SLEEP));
-        assert_eq!(trickle_yield_delay(false, false, 0, 0, false, false, false, true), Some(TRICKLE_YIELD_SLEEP));
+        assert_eq!(trickle_yield_delay(false, true, false, false, 1, 0, false, false, false, false), Some(TRICKLE_YIELD_SLEEP));
+        assert_eq!(trickle_yield_delay(false, true, false, false, 0, 1, false, false, false, false), Some(TRICKLE_YIELD_SLEEP));
+        assert_eq!(trickle_yield_delay(false, true, false, false, 0, 0, true, false, false, false), Some(TRICKLE_YIELD_SLEEP));
+        assert_eq!(trickle_yield_delay(false, true, false, false, 0, 0, false, true, false, false), Some(TRICKLE_YIELD_SLEEP));
+        assert_eq!(trickle_yield_delay(false, false, false, false, 0, 0, false, true, false, false), Some(TRICKLE_YIELD_SLEEP));
+        assert_eq!(trickle_yield_delay(false, true, false, false, 0, 0, false, false, true, false), Some(TRICKLE_YIELD_SLEEP));
+        assert_eq!(trickle_yield_delay(false, false, false, false, 0, 0, false, false, true, false), Some(TRICKLE_YIELD_SLEEP));
+        assert_eq!(trickle_yield_delay(false, true, false, false, 0, 0, false, false, false, true), Some(TRICKLE_YIELD_SLEEP));
+        assert_eq!(trickle_yield_delay(false, false, false, false, 0, 0, false, false, false, true), Some(TRICKLE_YIELD_SLEEP));
+
+        // 15 s cooldown latches on false -> true IN_ACTIVE_3D transition, persists through
+        // brief dips until 15 s elapse, expires at +15 s, and re-arms on next entry.
+        let t0 = Instant::now();
+        let mut prev = false;
+        let mut until = None;
+        assert!(!update_3d_entry_cooldown(&mut prev, &mut until, false, t0));
+        assert!(update_3d_entry_cooldown(&mut prev, &mut until, true, t0 + Duration::from_secs(1)));
+        assert!(update_3d_entry_cooldown(&mut prev, &mut until, false, t0 + Duration::from_secs(10)));
+        assert!(!update_3d_entry_cooldown(&mut prev, &mut until, false, t0 + Duration::from_secs(16)));
+        assert!(update_3d_entry_cooldown(&mut prev, &mut until, true, t0 + Duration::from_secs(20)));
+        assert!(!update_3d_entry_cooldown(&mut prev, &mut until, true, t0 + Duration::from_secs(35)));
+    }
+
+    #[test]
+    fn drawn_compute_prewarm_residency_caps_at_runtime_cs_cap_and_respects_pressure() {
+        // < 10 GiB tuned card caps startup prewarm drawn compute PSOs at LRU_CS_CAP_SMALL_VRAM (1,536).
+        assert!(compute_prewarm_residency_room(true, false, false, 0));
+        assert!(compute_prewarm_residency_room(true, false, false, LRU_CS_CAP_SMALL_VRAM - 1));
+        assert!(!compute_prewarm_residency_room(true, false, false, LRU_CS_CAP_SMALL_VRAM));
+        assert!(!compute_prewarm_residency_room(true, true, false, 0));
+        assert!(!compute_prewarm_residency_room(true, false, true, 0));
+
+        // >= 10 GiB caps at LRU_CS_CAP_LARGE_VRAM (4,096) and still respects commit_low / vram_tight.
+        assert!(compute_prewarm_residency_room(false, false, false, LRU_CS_CAP_LARGE_VRAM - 1));
+        assert!(!compute_prewarm_residency_room(false, false, false, LRU_CS_CAP_LARGE_VRAM));
+        assert!(!compute_prewarm_residency_room(false, true, false, 0));
+        assert!(!compute_prewarm_residency_room(false, false, true, 0));
+
+        // Drawn compute (`keep_drawn = true`) stays resident during startup prewarm,
+        // while cold unasked compute (`keep_drawn = false`) remains blob-only.
+        assert!(keep_resident_policy(true, false, false, true, false, false));
+        assert!(!keep_resident_policy(true, false, false, false, false, false));
     }
 
     #[test]
@@ -4000,8 +4816,8 @@ mod tests {
         assert_eq!(parse_keep_lru_override(false, None), KeepLruOverride::Auto);
         assert_eq!(parse_keep_lru_override(false, Some("bogus")), KeepLruOverride::Auto);
 
-        // < 10 GiB + opt_vram_tune + !on_wine -> 4,096 default cap.
-        assert_eq!(resolve_keep_lru_limit(KeepLruOverride::Auto, true, false, Some(vram_8gb)), 4_096);
+        // < 10 GiB + opt_vram_tune + !on_wine -> 2,048 default cap.
+        assert_eq!(resolve_keep_lru_limit(KeepLruOverride::Auto, true, false, Some(vram_8gb)), 2_048);
         // Wine/Proton, >= 10 GiB, untuned, or unknown adapter VRAM -> 12,288 default cap.
         assert_eq!(resolve_keep_lru_limit(KeepLruOverride::Auto, true, true, Some(vram_8gb)), DEFAULT_KEEP_LRU);
         assert_eq!(resolve_keep_lru_limit(KeepLruOverride::Auto, true, false, Some(vram_12gb)), 12_288);

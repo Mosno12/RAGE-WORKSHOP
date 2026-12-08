@@ -39,6 +39,83 @@ const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
+const IR_SENTINEL: u32 = 0xFFFF_ACE1;
+
+/// Whether the CPU convolution reverb is enabled. Read once so the audio
+/// command path does not query the process environment for every block.
+fn reverb_enabled_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn reverb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = reverb_enabled_value(std::env::var("LARP_DSP_REVERB").ok().as_deref());
+        if !enabled {
+            tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
+        }
+        enabled
+    })
+}
+
+/// Checks whether `desc` describes a supported mono 1024-sample convolution
+/// stream without allocating `ConvolutionState` buffers.
+fn is_mono_convolution_desc(desc: &StreamDesc) -> bool {
+    let (kind, frames, channels, ir_floats, ir) = (
+        desc.kind,
+        desc.frames,
+        desc.channels,
+        desc.ir_floats,
+        desc.ir,
+    );
+    if kind != CONVOLUTION || channels != 1 || frames != BLOCK_SIZE as u32 || ir.is_null() {
+        return false;
+    }
+    let mut num_partitions = (ir_floats as usize) / fft::FFT_SIZE;
+    if num_partitions == 0 {
+        return false;
+    }
+    // SAFETY: `num_partitions * FFT_SIZE` floats of the title's, per `StreamDesc`.
+    let ir_slice = unsafe { std::slice::from_raw_parts(ir, num_partitions * fft::FFT_SIZE) };
+    if ir_slice[(num_partitions - 1) * fft::FFT_SIZE].to_bits() == IR_SENTINEL {
+        num_partitions -= 1;
+    }
+    num_partitions > 0
+}
+
+/// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
+///
+/// Uses raw pointers rather than `&[f32]` / `&mut [f32]` so in-place processing
+/// (`input == output`) is free of Rust aliasing UB.
+///
+/// # Safety
+/// If `samples > 0`, `input` must be valid for `samples` reads of `f32` and
+/// `output` must be valid for `samples` writes of `f32`. `input` and `output`
+/// may be disjoint or identical (`input == output`).
+unsafe fn dry_passthrough_ptr(
+    input: *const f32,
+    output: *mut f32,
+    samples: usize,
+    gains: [f32; 2],
+) {
+    if samples == 0 {
+        return;
+    }
+    let gain_step = (gains[1] - gains[0]) / (samples as f32);
+    for i in 0..samples {
+        // SAFETY: caller guarantees `input` and `output` cover `samples` floats
+        // and are disjoint or identical.
+        unsafe {
+            let sample = *input.add(i);
+            *output.add(i) = sample * (gains[0] + gain_step * i as f32);
+        }
+    }
+}
 
 pub struct Dsp {
     max_streams: u32,
@@ -78,8 +155,9 @@ pub struct Stream {
     channels: u32,
     id: u32,
     asynchronous: bool,
+    dry_bypass: bool,
     in_flight: AtomicU32,
-    last_ticket: Mutex<u32>,
+    last_ticket: AtomicU32,
     convolution: Mutex<Option<ConvolutionState>>,
     spare: Mutex<Vec<Vec<f32>>>,
     status: Box<Status>,
@@ -135,11 +213,15 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .name(name)
                     .spawn(move || {
                         use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
                         };
                         larp_core::cpu::pin_background_thread_normal("dsp");
+                        // Stay below the 2.7 ms XMA decoder (`+2`) on E-cores to prevent
+                        // priority-inversion audio crackles during streaming bursts.
                         // SAFETY: current thread pseudo handle.
-                        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        let _ = unsafe {
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)
+                        };
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }
@@ -252,6 +334,16 @@ pub extern "system" fn XDspActivate(
     status: *mut *const Status,
     stream: *mut *mut Stream,
 ) -> HRESULT {
+    activate_inner(dsp, desc, status, stream, reverb_enabled())
+}
+
+fn activate_inner(
+    dsp: *mut Dsp,
+    desc: *const StreamDesc,
+    status: *mut *const Status,
+    stream: *mut *mut Stream,
+    reverb: bool,
+) -> HRESULT {
     if status.is_null() || stream.is_null() {
         return E_POINTER;
     }
@@ -280,20 +372,30 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let convolution = ConvolutionState::from_desc(desc);
+    let (convolution, dry_bypass) = if reverb {
+        (ConvolutionState::from_desc(desc), false)
+    } else {
+        (None, is_mono_convolution_desc(desc))
+    };
     let async_stream = convolution.is_some() && asynchronous();
     let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
     let samples = (desc.frames * desc.channels) as usize;
+    let initial_spares = if convolution.is_some() {
+        vec![vec![0.0f32; samples]]
+    } else {
+        Vec::new()
+    };
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
         channels: desc.channels,
         id,
         asynchronous: async_stream,
+        dry_bypass,
         in_flight: AtomicU32::new(0),
-        last_ticket: Mutex::new(0),
+        last_ticket: AtomicU32::new(0),
         convolution: Mutex::new(convolution),
-        spare: Mutex::new(vec![vec![0.0f32; samples]]),
+        spare: Mutex::new(initial_spares),
         status: Box::new(Status {
             submitted: AtomicU32::new(0),
             completed: AtomicU32::new(0),
@@ -347,6 +449,31 @@ pub extern "system" fn XDspSubmitCommand(
     // aliasing the atomic `Status` block polled concurrently by the title.
     let (stream, command) = unsafe { (&*stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
+    if stream.dry_bypass {
+        if !command.output.is_null() {
+            if !command.input.is_null() {
+                // SAFETY: title provides one block; raw-pointer loop handles `input == output`.
+                unsafe {
+                    dry_passthrough_ptr(command.input, command.output, samples, command.gains);
+                }
+            } else {
+                // SAFETY: the title's output buffer holds one block of the stream.
+                unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+            }
+        }
+        let next = stream
+            .last_ticket
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        stream.status.submitted.store(next, Ordering::Release);
+        stream.status.result.store(S_OK, Ordering::Relaxed);
+        stream.status.completed.store(next, Ordering::Release);
+        if !ticket.is_null() {
+            // SAFETY: optional out parameter.
+            unsafe { ticket.write(next) };
+        }
+        return S_OK;
+    }
     let input = if !command.output.is_null() && !command.input.is_null() {
         // SAFETY: title provides one block; copy now because `input` may alias `output`.
         let raw_in = unsafe { std::slice::from_raw_parts(command.input, samples) };
@@ -362,9 +489,10 @@ pub extern "system" fn XDspSubmitCommand(
     } else {
         None
     };
-    let mut last = stream.last_ticket.lock().unwrap_or_else(|e| e.into_inner());
-    let next = last.wrapping_add(1);
-    *last = next;
+    let next = stream
+        .last_ticket
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     stream.status.submitted.store(next, Ordering::Release);
     let job = Job {
         stream,
@@ -374,7 +502,6 @@ pub extern "system" fn XDspSubmitCommand(
         ticket: next,
     };
     stream.in_flight.fetch_add(1, Ordering::AcqRel);
-    drop(last);
     if stream.asynchronous {
         let pool = workers();
         let sent = pool[stream.id as usize % pool.len()]
@@ -428,6 +555,116 @@ pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> St
 mod tests {
     use super::fft::{FFT_SIZE, IFFT_SCALE};
     use super::*;
+
+    #[test]
+    fn reverb_switch_defaults_on_and_accepts_off_values() {
+        assert!(reverb_enabled_value(None));
+        assert!(reverb_enabled_value(Some("1")));
+        assert!(reverb_enabled_value(Some("true")));
+        assert!(!reverb_enabled_value(Some("0")));
+        assert!(!reverb_enabled_value(Some("off")));
+        assert!(!reverb_enabled_value(Some(" false ")));
+        assert!(!reverb_enabled_value(Some("no")));
+    }
+
+    #[test]
+    fn dry_bypass_preserves_input_and_gain_ramp() {
+        let input = vec![1.0f32; BLOCK_SIZE];
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        // SAFETY: disjoint buffers of `BLOCK_SIZE` floats.
+        unsafe {
+            dry_passthrough_ptr(input.as_ptr(), output.as_mut_ptr(), BLOCK_SIZE, [0.25, 0.75]);
+        }
+        assert!((output[0] - 0.25).abs() < 1e-6);
+        assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dry_bypass_in_place_input_equals_output_preserves_gain_ramp() {
+        let mut buf: Vec<f32> = (0..BLOCK_SIZE).map(|i| (i as f32 + 1.0) * 0.5).collect();
+        let orig = buf.clone();
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: identical pointer for `BLOCK_SIZE` floats; raw-pointer loop is aliasing-safe.
+        unsafe {
+            dry_passthrough_ptr(ptr as *const f32, ptr, BLOCK_SIZE, [0.25, 0.75]);
+        }
+        for (i, (&actual, &before)) in buf.iter().zip(orig.iter()).enumerate() {
+            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+            let expected = before * gain;
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "in-place sample {i}: {actual} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn reverb_disabled_stream_runs_inline_in_place_without_async_pool() {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                4,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[0] = 1.0;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(activate_inner(dsp, &desc, &mut status_ptr, &mut stream, false), S_OK);
+        assert!(!stream.is_null());
+
+        // SAFETY: `stream` is live until `XDspDeactivate`.
+        unsafe {
+            assert!(!(*stream).asynchronous);
+            assert!((*stream).dry_bypass);
+            assert!((*stream).convolution.lock().unwrap().is_none());
+        }
+
+        // Submit an in-place (`input == output`) command.
+        let mut buf: Vec<f32> = (0..BLOCK_SIZE).map(|i| (i as f32) * 0.125 - 10.0).collect();
+        let orig = buf.clone();
+        let ptr = buf.as_mut_ptr();
+        let cmd = Command {
+            gains: [0.25, 0.75],
+            input: ptr.cast_const(),
+            output: ptr,
+            reserved: 0,
+        };
+        let mut ticket = 0u32;
+        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        assert_eq!(ticket, 1);
+
+        // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
+        let status = unsafe { &*status_ptr };
+        assert_eq!(
+            (
+                status.submitted.load(Ordering::Acquire),
+                status.completed.load(Ordering::Acquire),
+                status.result.load(Ordering::Acquire),
+            ),
+            (1, 1, S_OK)
+        );
+        for (i, (&actual, &before)) in buf.iter().zip(orig.iter()).enumerate() {
+            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+            let expected = before * gain;
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "bypass submit sample {i}: {actual} vs {expected}"
+            );
+        }
+
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
 
     #[test]
     fn unsupported_modes_output_silence_and_publish_completion() {

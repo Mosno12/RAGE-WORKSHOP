@@ -174,6 +174,7 @@ async fn install_or_update_port_cmd(
     state: State<'_, AppState>,
     port_id: String,
     task_id: String,
+    target_tag: Option<String>,
 ) -> Result<LauncherConfig, String> {
     if port_id != "my-port" && port_id != "analog-port" {
         return Err("Unsupported port id".into());
@@ -190,8 +191,17 @@ async fn install_or_update_port_cmd(
         .clone();
 
     let disk = config::port_disk_status(&cfg, &port);
+    let target_tag_clean = target_tag
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let include_prereleases = target_tag_clean.is_some()
+        || port.channel.eq_ignore_ascii_case("release-candidate")
+        || port.channel.eq_ignore_ascii_case("nightly");
+
     let check = github::check_github_updates(
         &port.github_repo,
+        &port.channel,
+        include_prereleases,
         &port.installed_version,
         disk.installed && disk.managed,
         env!("CARGO_PKG_VERSION"),
@@ -199,20 +209,44 @@ async fn install_or_update_port_cmd(
     )
     .await;
 
-    let rel = check.latest_release.ok_or_else(|| {
-        format!(
-            "No published release found on github.com/{} yet.",
-            port.github_repo
-        )
-    })?;
-    let asset = check.recommended_asset.ok_or_else(|| {
-        format!(
-            "No downloadable Windows .zip asset in release {} of {}.",
-            rel.tag_name, port.github_repo
-        )
-    })?;
+    let (rel, asset_mode, asset) = if let Some(ref wanted_tag) = target_tag_clean {
+        let found = check
+            .releases
+            .iter()
+            .find(|r| r.tag_name.eq_ignore_ascii_case(wanted_tag))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "Release '{}' was not found on github.com/{}.",
+                    wanted_tag, port.github_repo
+                )
+            })?;
+        let (mode, picked_asset) =
+            github::pick_release_asset(&found.assets, disk.installed && disk.managed);
+        let asset = picked_asset.ok_or_else(|| {
+            format!(
+                "No downloadable Windows .zip asset in release {} of {}.",
+                found.tag_name, port.github_repo
+            )
+        })?;
+        (found, mode, asset)
+    } else {
+        let rel = check.latest_release.ok_or_else(|| {
+            format!(
+                "No published release found on github.com/{} yet.",
+                port.github_repo
+            )
+        })?;
+        let asset = check.recommended_asset.ok_or_else(|| {
+            format!(
+                "No downloadable Windows .zip asset in release {} of {}.",
+                rel.tag_name, port.github_repo
+            )
+        })?;
+        (rel, check.recommended_asset_mode, asset)
+    };
 
-    let is_update = check.recommended_asset_mode == "update" && disk.installed && disk.managed;
+    let is_update = asset_mode == "update" && disk.installed && disk.managed;
     let install_dir = config::managed_port_dir(&cfg, &port_id);
     let downloads_dir = config::resolve_workshop_root(&cfg).join("downloads");
 
@@ -437,26 +471,45 @@ async fn restore_save_backup_cmd(
 async fn check_github_updates_cmd(
     state: State<'_, AppState>,
     repo: Option<String>,
-    _channel: Option<String>,
+    channel: Option<String>,
+    include_prereleases: Option<bool>,
 ) -> Result<GithubCheckResponse, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    let active_port = cfg.ports.iter().find(|p| p.id == cfg.active_port_id);
-    let eff_repo = repo
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| active_port.map(|p| p.github_repo.clone()))
+    let repo_clean = repo.filter(|s| !s.trim().is_empty());
+    let matched_port = repo_clean
+        .as_ref()
+        .and_then(|r| {
+            cfg.ports
+                .iter()
+                .find(|p| p.github_repo.eq_ignore_ascii_case(r.trim()))
+        })
+        .or_else(|| cfg.ports.iter().find(|p| p.id == cfg.active_port_id));
+
+    let eff_repo = repo_clean
+        .or_else(|| matched_port.map(|p| p.github_repo.clone()))
         .unwrap_or_else(|| "Mosno12/RAGE-WORKSHOP".into());
-    let installed_ver = active_port
+    let eff_channel = channel
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| matched_port.map(|p| p.channel.clone()))
+        .unwrap_or_else(|| "main".into());
+    let eff_include_pre = include_prereleases.unwrap_or_else(|| {
+        eff_channel.eq_ignore_ascii_case("release-candidate")
+            || eff_channel.eq_ignore_ascii_case("nightly")
+    });
+    let installed_ver = matched_port
         .map(|p| p.installed_version.clone())
         .unwrap_or_default();
-    let installed_on_disk = active_port
+    let installed_on_disk = matched_port
         .map(|p| config::port_disk_status(&cfg, p).installed)
         .unwrap_or(false);
 
     Ok(github::check_github_updates(
         &eff_repo,
+        &eff_channel,
+        eff_include_pre,
         &installed_ver,
         installed_on_disk,
         env!("CARGO_PKG_VERSION"),
@@ -600,14 +653,18 @@ fn check_nv_profile_cmd(state: State<'_, AppState>) -> Result<NvProfileStatus, S
             .map(|p| p.exe_path.clone())
             .unwrap_or_default()
     };
-    let is_nvidia = diagnostics::query_gpus()
-        .first()
-        .is_some_and(|g| g.vendor_id == 0x10DE);
-    Ok(runner::check_nv_profile_sync(&exe, is_nvidia))
+    let gpus = diagnostics::query_gpus();
+    let primary = gpus.first();
+    let is_nvidia = primary.is_some_and(|g| g.vendor_id == 0x10DE);
+    let vram_mib = primary.map(|g| g.vram_mib).unwrap_or(0);
+    Ok(runner::check_nv_profile_sync(&exe, is_nvidia, vram_mib))
 }
 
 #[tauri::command]
-fn apply_nv_profile_uac_cmd(state: State<'_, AppState>) -> Result<String, String> {
+fn apply_nv_profile_uac_cmd(
+    state: State<'_, AppState>,
+    target_mb: Option<u32>,
+) -> Result<String, String> {
     let exe = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard
@@ -617,7 +674,17 @@ fn apply_nv_profile_uac_cmd(state: State<'_, AppState>) -> Result<String, String
             .map(|p| p.exe_path.clone())
             .unwrap_or_default()
     };
-    runner::apply_nv_profile_uac(&exe)
+    let mb = match target_mb {
+        Some(v) => v,
+        None => {
+            let vram_mib = diagnostics::query_gpus()
+                .first()
+                .map(|g| g.vram_mib)
+                .unwrap_or(0);
+            runner::recommended_nv_heap_mb(vram_mib)
+        }
+    };
+    runner::apply_nv_profile_uac(&exe, mb)
 }
 
 #[tauri::command]

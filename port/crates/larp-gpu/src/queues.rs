@@ -114,7 +114,7 @@ fn parse_one_queue(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.trim() == "1")
 }
 
-fn one() -> bool {
+pub(crate) fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());

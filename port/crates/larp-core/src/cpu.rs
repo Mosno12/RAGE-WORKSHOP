@@ -82,6 +82,17 @@ mod sys {
 
     pub(super) const RELATION_PROCESSOR_CORE: u32 = 0;
     pub(super) const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    // `THREAD_INFORMATION_CLASS::ThreadPowerThrottling` (`processthreadsapi.h`).
+    const THREAD_POWER_THROTTLING: u32 = 3;
+    const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+    #[repr(C)]
+    struct ThreadPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -94,6 +105,12 @@ mod sys {
         ) -> i32;
         pub(super) fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize;
         pub(super) fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+        pub(super) fn SetThreadInformation(
+            thread: *mut c_void,
+            class: u32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
         pub(super) fn GetLogicalProcessorInformationEx(
             relationship: u32,
             buffer: *mut u8,
@@ -184,6 +201,29 @@ mod sys {
             }
         }
     }
+
+    pub(super) unsafe fn set_thread_qos(thread: *mut c_void, eco: bool) -> bool {
+        let state = ThreadPowerThrottlingState {
+            version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: if eco { THREAD_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+        };
+        // SAFETY: caller guarantees `thread` is a valid handle or pseudo-handle
+        // with `THREAD_SET_INFORMATION`; `state` is 12-byte POD outliving call.
+        unsafe {
+            SetThreadInformation(
+                thread,
+                THREAD_POWER_THROTTLING,
+                (&raw const state).cast(),
+                std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
+            ) != 0
+        }
+    }
+
+    pub(super) fn set_current_thread_qos(eco: bool) -> bool {
+        // SAFETY: pseudo-handle of the calling thread always has full rights.
+        unsafe { set_thread_qos(GetCurrentThread(), eco) }
+    }
 }
 
 #[cfg(not(windows))]
@@ -193,6 +233,14 @@ mod sys {
     }
 
     pub(super) fn apply_pin(_mask: usize, _lower_priority: bool) {}
+
+    pub(super) unsafe fn set_thread_qos(_thread: *mut std::ffi::c_void, _eco: bool) -> bool {
+        false
+    }
+
+    pub(super) fn set_current_thread_qos(_eco: bool) -> bool {
+        false
+    }
 }
 
 fn topology() -> Option<&'static HybridTopology> {
@@ -251,6 +299,53 @@ pub fn pin_background_thread_normal(_label: &str) {
     if let Some(mask) = ecore_mask() {
         sys::apply_pin(mask, false);
     }
+}
+
+/// Pins an idle/housekeeping thread to hybrid E-cores (when `LARP_BG_ECORES` is
+/// on, the default), lowers its priority to `THREAD_PRIORITY_BELOW_NORMAL`, and
+/// enables Windows 11 `EcoQoS` (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`) so it
+/// does not draw from the package P-core turbo power budget.
+///
+/// Only use on low-urgency housekeeping threads (`cpu-prof`, sweepers, reapers,
+/// trimmers). Never use on `dstorage`, `texevents`, audio (`xma`/`apu`/`dsp`),
+/// or active PSO compile workers.
+pub fn pin_background_thread_eco(_label: &str) {
+    if bg_ecores_enabled()
+        && let Some(mask) = ecore_mask()
+    {
+        sys::apply_pin(mask, true);
+    }
+    let _ = sys::set_current_thread_qos(true);
+}
+
+/// Marks the current thread `HighQoS` (`ControlMask = EXECUTION_SPEED`,
+/// `StateMask = 0`) so Windows 11 Dynamic QoS / Intel Thread Director avoids
+/// downclocking or core-parking P-core threads in borderless mode.
+pub fn set_thread_high_qos() {
+    let _ = sys::set_current_thread_qos(false);
+}
+
+/// Marks a Win32 thread handle `HighQoS` (`ControlMask = EXECUTION_SPEED`,
+/// `StateMask = 0`). Returns `false` if the host refuses or does not support it.
+///
+/// # Safety
+/// `thread` must be a valid Win32 thread handle (or `GetCurrentThread()`
+/// pseudo-handle) with `THREAD_SET_INFORMATION` access.
+pub unsafe fn set_thread_high_qos_handle(thread: *mut std::ffi::c_void) -> bool {
+    // SAFETY: forwarded to `sys::set_thread_qos` with caller's invariants.
+    unsafe { sys::set_thread_qos(thread, false) }
+}
+
+/// Marks a Win32 thread handle `EcoQoS` (`ControlMask = EXECUTION_SPEED`,
+/// `StateMask = EXECUTION_SPEED`). Returns `false` if the host refuses or does
+/// not support it.
+///
+/// # Safety
+/// `thread` must be a valid Win32 thread handle (or `GetCurrentThread()`
+/// pseudo-handle) with `THREAD_SET_INFORMATION` access.
+pub unsafe fn set_thread_eco_qos_handle(thread: *mut std::ffi::c_void) -> bool {
+    // SAFETY: forwarded to `sys::set_thread_qos` with caller's invariants.
+    unsafe { sys::set_thread_qos(thread, true) }
 }
 
 #[cfg(test)]

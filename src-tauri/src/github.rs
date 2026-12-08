@@ -87,6 +87,204 @@ fn is_launcher_exe_asset(name: &str) -> bool {
     l.ends_with(".exe") && (l.contains("launcher") || l == "rage-workshop.exe")
 }
 
+pub fn is_launcher_self_repo(repo: &str) -> bool {
+    repo.eq_ignore_ascii_case("Mosno12/RAGE-WORKSHOP")
+}
+
+fn tag_tokens(tag: &str) -> Vec<String> {
+    tag.to_ascii_lowercase()
+        .split(|c: char| matches!(c, '-' | '_' | '.' | '/' | '+'))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+pub fn is_linux_release_tag(tag: &str) -> bool {
+    tag_tokens(tag).iter().any(|t| t == "linux")
+}
+
+pub fn is_amd_release_tag(tag: &str) -> bool {
+    tag_tokens(tag).iter().any(|t| t == "amd")
+}
+
+/// Returns true for non-Windows-NVIDIA platform-specific tags (`-linux`, `-amd`).
+pub fn is_non_windows_nvidia_tag(tag: &str) -> bool {
+    is_linux_release_tag(tag) || is_amd_release_tag(tag)
+}
+
+/// Returns true when the tag name itself denotes a pre-release (`-rc`, `-alpha`, `-beta`, `-pre`, `-nightly`).
+/// Tags like `v1.2.5` (even if marked `prerelease: true` on GitHub) return `false` so they are
+/// eligible on the `"main"` stable channel.
+pub fn is_prerelease_tag_name(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    let Some((_, suffix)) = lower.split_once('-') else {
+        return false;
+    };
+    suffix
+        .split(|c: char| matches!(c, '-' | '_' | '.' | '+'))
+        .any(|seg| {
+            seg == "rc"
+                || (seg.starts_with("rc")
+                    && seg.len() > 2
+                    && seg[2..].chars().all(|c| c.is_ascii_digit()))
+                || seg == "alpha"
+                || (seg.starts_with("alpha")
+                    && seg.len() > 5
+                    && seg[5..].chars().all(|c| c.is_ascii_digit()))
+                || seg == "beta"
+                || (seg.starts_with("beta")
+                    && seg.len() > 4
+                    && seg[4..].chars().all(|c| c.is_ascii_digit()))
+                || seg == "pre"
+                || seg == "nightly"
+                || seg == "canary"
+        })
+}
+
+/// Filters out Linux-only tags from the Windows UI release list while keeping all Windows
+/// releases (including RC builds and any Windows `-amd` builds) selectable.
+pub fn filter_selectable_windows_releases(releases: Vec<GithubReleaseInfo>) -> Vec<GithubReleaseInfo> {
+    releases
+        .into_iter()
+        .filter(|r| !is_linux_release_tag(&r.tag_name))
+        .collect()
+}
+
+/// Selects the default release for a repo/channel:
+/// - `Mosno12/RAGE-WORKSHOP` (launcher self-update): strictly stable `!r.prerelease` & non-RC tags.
+/// - Other repos (e.g. `larpcity/larp`): filters out `-linux` / `-amd` tags for default Windows NVIDIA pick;
+///   treats non-`-rc`/`-alpha`/`-beta` tags (e.g. `v1.2.5` marked `prerelease: true`) as eligible on `"main"`,
+///   and includes `-rc.*` (e.g. `v1.2.6-rc.2`) when `channel == "release-candidate"`/`"nightly"` or `include_prereleases`.
+pub fn select_latest_release(
+    releases: &[GithubReleaseInfo],
+    repo: &str,
+    channel: &str,
+    include_prereleases: bool,
+) -> Option<GithubReleaseInfo> {
+    if is_launcher_self_repo(repo) {
+        return releases
+            .iter()
+            .find(|r| {
+                !r.prerelease
+                    && !is_prerelease_tag_name(&r.tag_name)
+                    && !is_non_windows_nvidia_tag(&r.tag_name)
+            })
+            .cloned();
+    }
+
+    let win_nvidia: Vec<&GithubReleaseInfo> = releases
+        .iter()
+        .filter(|r| !is_non_windows_nvidia_tag(&r.tag_name))
+        .collect();
+    let win_any: Vec<&GithubReleaseInfo> = if win_nvidia.is_empty() {
+        releases
+            .iter()
+            .filter(|r| !is_linux_release_tag(&r.tag_name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let pool = if !win_nvidia.is_empty() {
+        &win_nvidia
+    } else {
+        &win_any
+    };
+    if pool.is_empty() {
+        return None;
+    }
+
+    let allow_rc = include_prereleases
+        || channel.eq_ignore_ascii_case("release-candidate")
+        || channel.eq_ignore_ascii_case("nightly");
+    if allow_rc {
+        pool.first().copied().cloned()
+    } else {
+        pool.iter()
+            .find(|r| !is_prerelease_tag_name(&r.tag_name))
+            .or_else(|| pool.iter().find(|r| !r.prerelease))
+            .or_else(|| pool.first())
+            .copied()
+            .cloned()
+    }
+}
+
+/// Extracts unique release tag names (in page order, newest first) from GitHub's
+/// `https://github.com/{repo}/releases` HTML page (used on HTTP 403 API rate-limit fallback).
+pub fn parse_release_tags_from_html(repo: &str, html: &str) -> Vec<String> {
+    let needle = format!("/{}/releases/tag/", repo.to_ascii_lowercase());
+    let lower_html = html.to_ascii_lowercase();
+    let mut tags = Vec::new();
+    let mut search_from = 0usize;
+
+    while let Some(rel_idx) = lower_html[search_from..].find(&needle) {
+        let start = search_from + rel_idx + needle.len();
+        let rest = &html[start..];
+        let end = rest
+            .find(|c: char| matches!(c, '"' | '\'' | '?' | '#' | '<' | '>' | ' ' | '\r' | '\n' | '\t'))
+            .unwrap_or(rest.len());
+        let candidate = rest[..end].trim();
+        if !candidate.is_empty()
+            && !candidate.contains('/')
+            && !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(candidate))
+        {
+            tags.push(candidate.to_string());
+            if tags.len() >= 15 {
+                break;
+            }
+        }
+        search_from = start + end;
+    }
+
+    tags
+}
+
+async fn fetch_expanded_assets(
+    client: &reqwest::Client,
+    repo: &str,
+    tag: &str,
+) -> (Vec<GithubAsset>, Option<String>) {
+    let mut assets = Vec::new();
+    let mut sha_url = None;
+    if let Ok(a_resp) = client
+        .get(format!(
+            "https://github.com/{repo}/releases/expanded_assets/{tag}"
+        ))
+        .send()
+        .await
+    {
+        if let Ok(html) = a_resp.text().await {
+            let prefix_lower = format!("/{}/releases/download/{}/", repo.to_ascii_lowercase(), tag.to_ascii_lowercase());
+            let lower_html = html.to_ascii_lowercase();
+            let mut search_from = 0usize;
+            while let Some(rel_idx) = lower_html[search_from..].find(&prefix_lower) {
+                let start = search_from + rel_idx + prefix_lower.len();
+                let rest = &html[start..];
+                if let Some(end) = rest.find('"') {
+                    let fname = rest[..end].to_string();
+                    if !fname.is_empty() && !fname.contains('/') {
+                        let dl = format!("https://github.com/{repo}/releases/download/{tag}/{fname}");
+                        if fname.to_ascii_lowercase().contains("sha256") {
+                            sha_url = Some(dl.clone());
+                        }
+                        if !assets.iter().any(|a: &GithubAsset| a.name == fname) {
+                            assets.push(GithubAsset {
+                                name: fname,
+                                download_url: dl,
+                                size_bytes: 0,
+                                content_type: String::new(),
+                            });
+                        }
+                    }
+                    search_from = start + end;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (assets, sha_url)
+}
+
 /// Picks the proper Windows `.zip` port package:
 /// - Fresh install (`!already_installed`) -> prefers `*-FULL.zip`
 /// - Updating an existing install (`already_installed`) -> prefers `*-UPDATE.zip`, falling back to `*-FULL.zip`.
@@ -131,16 +329,31 @@ pub fn pick_release_asset(assets: &[GithubAsset], already_installed: bool) -> (S
 
 pub async fn check_github_updates(
     repo_raw: &str,
+    channel: &str,
+    include_prereleases: bool,
     installed_version: &str,
     port_installed_on_disk: bool,
     current_launcher_version: &str,
     token: &str,
 ) -> GithubCheckResponse {
     let repo = normalize_repo(repo_raw);
+    let normalized_channel = if is_launcher_self_repo(&repo) {
+        "main".to_string()
+    } else if channel.eq_ignore_ascii_case("release-candidate") {
+        "release-candidate".to_string()
+    } else if channel.eq_ignore_ascii_case("nightly") {
+        "nightly".to_string()
+    } else {
+        "main".to_string()
+    };
+    let eff_include_pre = !is_launcher_self_repo(&repo)
+        && (include_prereleases
+            || normalized_channel == "release-candidate"
+            || normalized_channel == "nightly");
     let now = Utc::now().to_rfc3339();
     let empty_err = |msg: String| GithubCheckResponse {
         repo: repo.clone(),
-        channel: "main".into(),
+        channel: normalized_channel.clone(),
         reachable: false,
         status_message: msg,
         has_update: false,
@@ -211,68 +424,85 @@ pub async fn check_github_updates(
             } else if status.as_u16() == 404 {
                 status_message = format!("Repository '{repo}' not found (HTTP 404)");
             } else if status.as_u16() == 403 {
-                // Fallback to GitHub `/releases/latest` HTML redirect (no REST API rate limit!)
-                if let Ok(web_resp) = client
-                    .get(format!("https://github.com/{repo}/releases/latest"))
-                    .send()
-                    .await
-                {
-                    reachable = true;
-                    let final_url = web_resp.url().as_str().to_string();
-                    if let Some(tag) = final_url.rsplit("/tag/").next() {
-                        let tag = tag.trim();
-                        if !tag.is_empty()
-                            && !tag.contains('/')
-                            && !tag.contains('?')
-                            && final_url.contains("/releases/tag/")
-                        {
-                            let mut assets = Vec::new();
-                            let mut sha_url = None;
-                            if let Ok(a_resp) = client
-                                .get(format!(
-                                    "https://github.com/{repo}/releases/expanded_assets/{tag}"
-                                ))
-                                .send()
-                                .await
-                            {
-                                if let Ok(html) = a_resp.text().await {
-                                    let prefix = format!("/{repo}/releases/download/{tag}/");
-                                    for chunk in html.split(&prefix).skip(1) {
-                                        if let Some(end) = chunk.find('"') {
-                                            let fname = chunk[..end].to_string();
-                                            let dl = format!(
-                                                "https://github.com/{repo}/releases/download/{tag}/{fname}"
-                                            );
-                                            if fname.to_ascii_lowercase().contains("sha256") {
-                                                sha_url = Some(dl.clone());
-                                            }
-                                            if !assets.iter().any(|a: &GithubAsset| a.name == fname) {
-                                                assets.push(GithubAsset {
-                                                    name: fname,
-                                                    download_url: dl,
-                                                    size_bytes: 0,
-                                                    content_type: String::new(),
-                                                });
-                                            }
-                                        }
+                // Fallback to GitHub web releases HTML (no REST API rate limit!).
+                // For non-launcher repos (e.g. `larpcity/larp`) or when pre-releases are enabled,
+                // parse `/releases` tag links so `v1.2.5` (marked prerelease on GitHub) and
+                // `v1.2.6-rc.2` are discovered instead of getting pinned to `/releases/latest`.
+                let mut web_ok = false;
+                if !is_launcher_self_repo(&repo) || eff_include_pre {
+                    if let Ok(list_resp) = client
+                        .get(format!("https://github.com/{repo}/releases"))
+                        .send()
+                        .await
+                    {
+                        if list_resp.status().is_success() {
+                            if let Ok(html) = list_resp.text().await {
+                                let tags = parse_release_tags_from_html(&repo, &html);
+                                let win_tags: Vec<String> = tags
+                                    .into_iter()
+                                    .filter(|t| !is_linux_release_tag(t))
+                                    .take(6)
+                                    .collect();
+                                if !win_tags.is_empty() {
+                                    reachable = true;
+                                    web_ok = true;
+                                    for tag in win_tags {
+                                        let (assets, sha_url) =
+                                            fetch_expanded_assets(&client, &repo, &tag).await;
+                                        let is_pre = is_prerelease_tag_name(&tag);
+                                        releases_vec.push(GithubReleaseInfo {
+                                            tag_name: tag.clone(),
+                                            name: tag.clone(),
+                                            body: String::new(),
+                                            published_at: String::new(),
+                                            html_url: format!(
+                                                "https://github.com/{repo}/releases/tag/{tag}"
+                                            ),
+                                            prerelease: is_pre,
+                                            assets,
+                                            sha256_asset_url: sha_url,
+                                        });
                                     }
+                                    status_message =
+                                        "Connected via GitHub releases web endpoint".into();
                                 }
                             }
-                            releases_vec.push(GithubReleaseInfo {
-                                tag_name: tag.to_string(),
-                                name: tag.to_string(),
-                                body: String::new(),
-                                published_at: String::new(),
-                                html_url: final_url,
-                                prerelease: false,
-                                assets,
-                                sha256_asset_url: sha_url,
-                            });
                         }
                     }
-                    status_message = "Connected via GitHub releases web endpoint".into();
-                } else {
-                    status_message = "GitHub API rate limit reached (HTTP 403)".into();
+                }
+                if !web_ok {
+                    if let Ok(web_resp) = client
+                        .get(format!("https://github.com/{repo}/releases/latest"))
+                        .send()
+                        .await
+                    {
+                        reachable = true;
+                        let final_url = web_resp.url().as_str().to_string();
+                        if let Some(tag) = final_url.rsplit("/tag/").next() {
+                            let tag = tag.trim();
+                            if !tag.is_empty()
+                                && !tag.contains('/')
+                                && !tag.contains('?')
+                                && final_url.contains("/releases/tag/")
+                            {
+                                let (assets, sha_url) =
+                                    fetch_expanded_assets(&client, &repo, tag).await;
+                                releases_vec.push(GithubReleaseInfo {
+                                    tag_name: tag.to_string(),
+                                    name: tag.to_string(),
+                                    body: String::new(),
+                                    published_at: String::new(),
+                                    html_url: final_url,
+                                    prerelease: false,
+                                    assets,
+                                    sha256_asset_url: sha_url,
+                                });
+                            }
+                        }
+                        status_message = "Connected via GitHub releases web endpoint".into();
+                    } else {
+                        status_message = "GitHub API rate limit reached (HTTP 403)".into();
+                    }
                 }
             } else {
                 status_message = format!("GitHub API returned HTTP {}", status.as_u16());
@@ -283,11 +513,13 @@ pub async fn check_github_updates(
         }
     }
 
-    let latest_release = releases_vec
-        .iter()
-        .find(|r| !r.prerelease)
-        .or_else(|| releases_vec.first())
-        .cloned();
+    let selectable_releases = filter_selectable_windows_releases(releases_vec);
+    let latest_release = select_latest_release(
+        &selectable_releases,
+        &repo,
+        &normalized_channel,
+        eff_include_pre,
+    );
 
     // Fetch recent commits on `main`
     let mut commits: Vec<GithubCommitInfo> = Vec::new();
@@ -347,12 +579,17 @@ pub async fn check_github_updates(
         ),
     };
 
-    // Detect launcher self-update from our own repo `Mosno12/RAGE-WORKSHOP`
+    // Detect launcher self-update from our own repo `Mosno12/RAGE-WORKSHOP` (strictly stable `!r.prerelease`)
     let mut launcher_update_available = false;
     let mut launcher_asset_name = None;
     let mut launcher_asset_url = None;
-    if repo.eq_ignore_ascii_case("Mosno12/RAGE-WORKSHOP") {
-        if let Some(ref rel) = latest_release {
+    if is_launcher_self_repo(&repo) {
+        let stable_launcher_rel = selectable_releases.iter().find(|r| {
+            !r.prerelease
+                && !is_prerelease_tag_name(&r.tag_name)
+                && !is_non_windows_nvidia_tag(&r.tag_name)
+        });
+        if let Some(rel) = stable_launcher_rel {
             let tag_ver = rel.tag_name.trim().trim_start_matches('v');
             let cur_ver = current_launcher_version.trim().trim_start_matches('v');
             if !tag_ver.is_empty() && !tag_ver.eq_ignore_ascii_case(cur_ver) {
@@ -393,7 +630,7 @@ pub async fn check_github_updates(
 
     GithubCheckResponse {
         repo,
-        channel: "main".into(),
+        channel: normalized_channel,
         reachable,
         status_message,
         has_update,
@@ -403,7 +640,7 @@ pub async fn check_github_updates(
         launcher_asset_name,
         launcher_asset_url,
         latest_release,
-        releases: releases_vec,
+        releases: selectable_releases,
         commits,
         checked_at: now,
     }
@@ -827,5 +1064,108 @@ mod tests {
         let (mode_upd, asset_upd) = pick_release_asset(&assets, true);
         assert_eq!(mode_upd, "update");
         assert_eq!(asset_upd.unwrap().name, "larp-v1.2.4-windows-UPDATE.zip");
+    }
+
+    fn mk_release(tag: &str, prerelease: bool) -> GithubReleaseInfo {
+        GithubReleaseInfo {
+            tag_name: tag.into(),
+            name: tag.into(),
+            body: String::new(),
+            published_at: String::new(),
+            html_url: format!("https://github.com/larpcity/larp/releases/tag/{tag}"),
+            prerelease,
+            assets: vec![mk_asset(&format!("larp-{tag}-windows-FULL.zip"))],
+            sha256_asset_url: None,
+        }
+    }
+
+    #[test]
+    fn select_latest_release_handles_larp_channels_and_platform_filters() {
+        let releases = vec![
+            mk_release("v1.2.6-linux-rc.2", true),
+            mk_release("v1.2.6-rc.2", true),
+            mk_release("v1.2.5", true),
+            mk_release("v1.2.4", false),
+        ];
+
+        // On `"main"` (stable): skips `-linux` and `-rc.2`, treats `v1.2.5` (even though prerelease=true) as stable.
+        let main_pick = select_latest_release(&releases, "larpcity/larp", "main", false).unwrap();
+        assert_eq!(main_pick.tag_name, "v1.2.5");
+
+        // On `"release-candidate"`: skips `-linux`, selects `v1.2.6-rc.2`.
+        let rc_pick =
+            select_latest_release(&releases, "larpcity/larp", "release-candidate", false).unwrap();
+        assert_eq!(rc_pick.tag_name, "v1.2.6-rc.2");
+
+        // With explicit `include_prereleases = true` on `"main"`: selects `v1.2.6-rc.2`.
+        let pre_pick = select_latest_release(&releases, "larpcity/larp", "main", true).unwrap();
+        assert_eq!(pre_pick.tag_name, "v1.2.6-rc.2");
+
+        // `-amd` tags are skipped for default Windows NVIDIA pick while remaining selectable in Windows list.
+        let with_amd = vec![
+            mk_release("v1.2.6-linux-rc.2", true),
+            mk_release("v1.2.6-amd-rc.2", true),
+            mk_release("v1.2.6-rc.2", true),
+            mk_release("v1.2.5-amd", true),
+            mk_release("v1.2.5", true),
+            mk_release("v1.2.4", false),
+        ];
+        assert_eq!(
+            select_latest_release(&with_amd, "larpcity/larp", "main", false)
+                .unwrap()
+                .tag_name,
+            "v1.2.5"
+        );
+        assert_eq!(
+            select_latest_release(&with_amd, "larpcity/larp", "release-candidate", false)
+                .unwrap()
+                .tag_name,
+            "v1.2.6-rc.2"
+        );
+        let selectable = filter_selectable_windows_releases(with_amd);
+        assert!(!selectable.iter().any(|r| r.tag_name == "v1.2.6-linux-rc.2"));
+        assert!(selectable.iter().any(|r| r.tag_name == "v1.2.6-amd-rc.2"));
+        assert!(selectable.iter().any(|r| r.tag_name == "v1.2.5-amd"));
+        assert!(selectable.iter().any(|r| r.tag_name == "v1.2.5"));
+        assert!(selectable.iter().any(|r| r.tag_name == "v1.2.6-rc.2"));
+
+        // Ensure `-amd64` is NOT falsely classified as `-amd`.
+        assert!(is_non_windows_nvidia_tag("v1.2.6-linux-rc.2"));
+        assert!(is_non_windows_nvidia_tag("v1.2.5-amd"));
+        assert!(!is_non_windows_nvidia_tag("v1.2.5-amd64"));
+        assert!(!is_non_windows_nvidia_tag("v1.2.6-rc.2"));
+    }
+
+    #[test]
+    fn launcher_self_update_repo_stays_strictly_on_stable_non_prerelease() {
+        let releases = vec![
+            mk_release("v2.0.0-rc.1", true),
+            mk_release("v1.9.0", true),
+            mk_release("v1.8.0", false),
+        ];
+        let picked_main =
+            select_latest_release(&releases, "Mosno12/RAGE-WORKSHOP", "main", false).unwrap();
+        assert_eq!(picked_main.tag_name, "v1.8.0");
+
+        let picked_rc =
+            select_latest_release(&releases, "Mosno12/RAGE-WORKSHOP", "release-candidate", true)
+                .unwrap();
+        assert_eq!(picked_rc.tag_name, "v1.8.0");
+    }
+
+    #[test]
+    fn parse_release_tags_from_html_extracts_ordered_unique_tags() {
+        let html = r#"
+            <a href="/larpcity/larp/releases/tag/v1.2.6-linux-rc.2">v1.2.6-linux-rc.2</a>
+            <a href="/larpcity/larp/releases/tag/v1.2.6-rc.2">v1.2.6-rc.2</a>
+            <a href="/larpcity/larp/releases/tag/v1.2.6-rc.2">duplicate</a>
+            <a href="/larpcity/larp/releases/tag/v1.2.5">v1.2.5</a>
+            <a href="/larpcity/larp/releases/tag/v1.2.4">v1.2.4</a>
+        "#;
+        let tags = parse_release_tags_from_html("larpcity/larp", html);
+        assert_eq!(
+            tags,
+            vec!["v1.2.6-linux-rc.2", "v1.2.6-rc.2", "v1.2.5", "v1.2.4"]
+        );
     }
 }

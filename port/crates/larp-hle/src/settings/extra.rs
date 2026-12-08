@@ -327,43 +327,43 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
-        println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        tracing::info!("settings menu: panel_shown -> {}", name(o.values[to].1));
         return;
     }
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
             if let Err(e) = set_controls_value(o.key, value) {
-                println!("settings       menu: controls.ini not written ({e})");
+                tracing::warn!("settings menu: controls.ini not written ({e})");
             }
         }
     }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         larp_gpu::overlay::panels::set(o.key, value);
-        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        tracing::info!("settings menu: {} -> {}", o.key, name(o.values[to].1));
         return;
     }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
-        println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        tracing::info!("settings menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
     if o.key == "ds_trigger_strength" {
         crate::modules::gameinput::set_dualsense_trigger_intensity(value);
-        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        tracing::info!("settings menu: ds_trigger_strength -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_lightbar" {
         crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
-        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        tracing::info!("settings menu: ds_lightbar -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_haptics" {
         let now = crate::modules::gameinput::set_dualsense_haptics(value);
-        println!(
-            "settings       menu: ds_haptics -> {}{}",
+        tracing::info!(
+            "settings menu: ds_haptics -> {}{}",
             name(o.values[to].1),
             if now { "" } else { " at the next start" }
         );
@@ -373,10 +373,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         if let Ok(db) = value.parse::<f32>() {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
-        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        tracing::info!("settings menu: haptics_gain -> {}", name(o.values[to].1));
         return;
     }
-    println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    tracing::info!("settings menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 
 /// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
@@ -398,7 +398,7 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
         return;
     }
     menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
-    println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
+    tracing::info!("settings Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
@@ -502,12 +502,12 @@ pub(super) fn restart() -> bool {
     }
     match cmd.spawn() {
         Ok(_) => {
-            println!("settings       menu: restarting");
+            tracing::info!("settings menu: restarting");
             crate::modules::gameinput::shutdown();
             std::process::exit(0);
         }
         Err(e) => {
-            println!("settings       menu: restart not started ({e})");
+            tracing::warn!("settings menu: restart not started ({e})");
             false
         }
     }
@@ -515,18 +515,93 @@ pub(super) fn restart() -> bool {
 
 // ------------------------------------------------------------ shader heap
 
-/// NVIDIA's shader heap for larp.exe as read at the start: none if it
+/// NVIDIA's shader heap for this executable as read at the start: none if it
 /// could not be read (no NVIDIA driver), else the profile's size in MiB
 /// (none: the driver's default, 512).
 static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
+/// Recommended NVIDIA shader heap in MiB for the active GPU VRAM tier (`1024` or `2048`).
+static HEAP_RECOMMENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1024);
 
-/// The shader heap as `larp run` read it at the start.
+struct HeapStartup {
+    read_set: bool,
+    recommended_set: bool,
+    logged: bool,
+}
+
+static HEAP_STARTUP: Mutex<HeapStartup> = Mutex::new(HeapStartup {
+    read_set: false,
+    recommended_set: false,
+    logged: false,
+});
+
+/// Emits the startup `nvidia         shader heap: ...` line once both the
+/// driver heap read and the active GPU VRAM tier recommendation are known.
+fn maybe_log_heap() {
+    let line = {
+        let mut st = HEAP_STARTUP.lock().unwrap_or_else(|e| e.into_inner());
+        if st.logged || !st.read_set || (cfg!(windows) && !st.recommended_set) {
+            return;
+        }
+        st.logged = true;
+        let read = *HEAP.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = HEAP_RECOMMENDED.load(std::sync::atomic::Ordering::Relaxed);
+        heap_line(read, rec)
+    };
+    if let Some(line) = line {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "nvidia         {line}");
+    }
+}
+
+/// The shader heap as `larp run` read it at the start; said in the log, as
+/// device-removed reports need it (the driver's 512 MiB default is a known
+/// cause of 0x887A0005, #2925).
 pub fn shader_heap_is(read: Option<Option<u32>>) {
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+    HEAP_STARTUP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .read_set = true;
+    maybe_log_heap();
+}
+
+/// The VRAM-recommended shader heap size (`1024` for `< 11,264 MiB` / 8–10 GB,
+/// `2048` for `>= 11,264 MiB` / 12 GB+).
+pub fn shader_heap_recommended_is(mb: u32) {
+    if HEAPS.contains(&mb) {
+        HEAP_RECOMMENDED.store(mb, std::sync::atomic::Ordering::Relaxed);
+    }
+    HEAP_STARTUP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .recommended_set = true;
+    maybe_log_heap();
+}
+
+/// The log's line for the heap read at the start (`None`: no NVIDIA driver,
+/// nothing to say). Recommends `1024 MiB` on `< 11,264 MiB` (8–10 GB GPUs)
+/// and `2048 MiB` on `>= 11,264 MiB` (12 GB+).
+fn heap_line(read: Option<Option<u32>>, recommended_mb: u32) -> Option<String> {
+    Some(match read? {
+        None => format!(
+            "shader heap: 512 MiB, the driver's default (`rage-workshop-port nv-profile --mb {recommended_mb}` raises it)"
+        ),
+        Some(mb) if mb < 1024 => format!(
+            "shader heap: {mb} MiB, from the driver profile (`rage-workshop-port nv-profile --mb {recommended_mb}` raises it)"
+        ),
+        Some(mb) if mb >= 2048 && recommended_mb < 2048 => format!(
+            "shader heap: {mb} MiB, from the driver profile (`rage-workshop-port nv-profile --mb {recommended_mb}` recommended for 8-10 GB GPUs)"
+        ),
+        Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
+    })
 }
 
 pub(super) fn heap() -> Option<Option<u32>> {
     *HEAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn recommended_heap() -> u32 {
+    HEAP_RECOMMENDED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The sizes `larp nv-profile` sets.
@@ -570,13 +645,48 @@ pub(super) fn set_heap(mb: u32) -> bool {
     if started {
         *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
+    tracing::info!("settings menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
     started
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heap's size reaches the log at the start (#2925 / #2988) with the
+    /// VRAM-tier recommendation (`1024 MiB` on 8–10 GB, `2048 MiB` on 12 GB+),
+    /// and nothing is said without an NVIDIA driver.
+    #[test]
+    fn heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
+        assert_eq!(heap_line(None, 1024), None);
+        assert_eq!(heap_line(None, 2048), None);
+        assert_eq!(
+            heap_line(Some(None), 1024).as_deref(),
+            Some(
+                "shader heap: 512 MiB, the driver's default (`rage-workshop-port nv-profile --mb 1024` raises it)"
+            )
+        );
+        assert_eq!(
+            heap_line(Some(None), 2048).as_deref(),
+            Some(
+                "shader heap: 512 MiB, the driver's default (`rage-workshop-port nv-profile --mb 2048` raises it)"
+            )
+        );
+        assert_eq!(
+            heap_line(Some(Some(1024)), 1024).as_deref(),
+            Some("shader heap: 1024 MiB, from the driver profile")
+        );
+        assert_eq!(
+            heap_line(Some(Some(2048)), 2048).as_deref(),
+            Some("shader heap: 2048 MiB, from the driver profile")
+        );
+        assert_eq!(
+            heap_line(Some(Some(2048)), 1024).as_deref(),
+            Some(
+                "shader heap: 2048 MiB, from the driver profile (`rage-workshop-port nv-profile --mb 1024` recommended for 8-10 GB GPUs)"
+            )
+        );
+    }
 
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
     /// changes its line and keeps the others, instead of writing a file of

@@ -902,6 +902,7 @@ impl Hub {
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
+            larp_core::cpu::pin_background_thread_normal("gameinput-rumble");
             loop {
                 std::thread::sleep(POLL);
                 hub.rumble();

@@ -325,6 +325,69 @@ fn budget_from(from: u8) -> &'static str {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Minimum `--stream-budget` at which tiny non-texture metadata/script/physics
+/// categories (`cats 5..CATEGORIES`, `<= 41 MB` total on GTA VI) are protected
+/// from proportional underflow, with their small delta reclaimed from the large
+/// pool categories (`cats 0..5`) so total budget stays `<= asked`.
+const PROTECT_SMALL_CATS_MIN_BUDGET: u64 = 3584 << 20;
+const PROTECTED_CAT_START: usize = 5;
+const PROTECTED_CAT_MAX_TOTAL: u64 = 64 << 20;
+
+/// Scales the title's per-category streaming budgets from `own` down to `asked`
+/// (all 64 KiB aligned). When `asked >= 3584 MiB` (`< own`), protects tiny
+/// metadata categories `5..CATEGORIES` (`<= 64 MiB` combined) at their 64 KiB-
+/// aligned console minimums and reclaims the tiny delta proportionally from
+/// `0..5` (with any 64 KiB remainder taken from the largest category in `0..5`)
+/// so the total across all categories never exceeds the proportional sum.
+fn scale_category_budgets(orig: &[u64; CATEGORIES], own: u64, asked: u64) -> [u64; CATEGORIES] {
+    let mut scaled = [0u64; CATEGORIES];
+    if own == 0 {
+        return scaled;
+    }
+    for i in 0..CATEGORIES {
+        scaled[i] = ((u128::from(orig[i]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+    }
+    if asked >= PROTECT_SMALL_CATS_MIN_BUDGET && asked < own {
+        let protected_total: u64 = orig[PROTECTED_CAT_START..].iter().map(|&v| v & !0xFFFF).sum();
+        if protected_total > 0 && protected_total <= PROTECTED_CAT_MAX_TOTAL {
+            let mut delta = 0u64;
+            for i in PROTECTED_CAT_START..CATEGORIES {
+                let floor = orig[i] & !0xFFFF;
+                if scaled[i] < floor {
+                    delta = delta.saturating_add(floor - scaled[i]);
+                    scaled[i] = floor;
+                }
+            }
+            let large_sum: u64 = scaled[..PROTECTED_CAT_START].iter().sum();
+            if delta > 0 && large_sum > delta {
+                let mut remaining = delta;
+                for v in &mut scaled[..PROTECTED_CAT_START] {
+                    let share =
+                        (((u128::from(*v) * u128::from(delta)) / u128::from(large_sum)) as u64) & !0xFFFF;
+                    let take = share.min(*v).min(remaining);
+                    *v -= take;
+                    remaining -= take;
+                }
+                while remaining > 0 {
+                    let Some(idx) = (0..PROTECTED_CAT_START)
+                        .filter(|&i| scaled[i] >= 0x10000)
+                        .max_by_key(|&i| scaled[i])
+                    else {
+                        break;
+                    };
+                    let take = remaining.min(scaled[idx] & !0xFFFF);
+                    if take == 0 {
+                        break;
+                    }
+                    scaled[idx] -= take;
+                    remaining -= take;
+                }
+            }
+        }
+    }
+    scaled
+}
+
 fn lower_budget() {
     let cli_asked = ASKED.load(Relaxed) & !0xFFFF;
     let env_asked = if cli_asked == 0 { env_stream_budget() } else { 0 };
@@ -355,17 +418,22 @@ fn lower_budget() {
         );
         return;
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
+    let mut orig = [0u64; CATEGORIES];
+    for (i, slot) in orig.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        *slot = unsafe { at.read_volatile() };
+    }
+    let scaled = scale_category_budgets(&orig, own, asked);
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    for (i, c) in categories.iter_mut().enumerate() {
+        c[0] = orig[i];
+        c[1] = scaled[i];
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: as above; writes the lowered 64 KiB-aligned category budget.
+        unsafe { at.write_volatile(c[1]) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
@@ -1154,6 +1222,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         .is_some_and(|t| unsafe { (t.starved as *const u8).read_volatile() != 0 });
     if REFUSAL_GATE.can_skip(frame, total, starved) {
         refuse(REFUSED_BUDGET, total);
+        backoff_same_frame_refusal(frame);
         return false;
     }
     let t = Locked::take();
@@ -1161,6 +1230,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         REFUSAL_GATE.record(frame, total);
+        drop(t);
+        backoff_same_frame_refusal(frame);
         return false;
     }
     let mut g = state();
@@ -1375,9 +1446,48 @@ const REFUSED_ROOM_BYTES: usize = 28;
 const COUNTS: usize = 29;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Monotonic budget-refusal count for Spike Flight Recorder deltas.
+static REFUSED_BUDGET_TOTAL: AtomicU64 = AtomicU64::new(0);
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Per-thread streak of budget refusals inside the same `(frame, gate_seq)`.
+    static REFUSAL_STREAK: std::cell::Cell<(u64, u64, u32)> = const { std::cell::Cell::new((u64::MAX, 0, 0)) };
+}
+
+fn next_refusal_streak(prev: (u64, u64, u32), frame: u64, seq: u64) -> ((u64, u64, u32), u32) {
+    let streak = if prev.0 == frame && prev.1 == seq {
+        prev.2.saturating_add(1)
+    } else {
+        1
+    };
+    ((frame, seq, streak), streak)
+}
+
+/// Dampens tight title-streamer spin loops (observed up to 470k refusals/s =
+/// 61.5% of a P-core on Series X under tight budgets) WITHOUT holding any lock.
+/// Resets immediately on the next frame or any `free_map` (`REFUSAL_GATE.invalidate()`).
+fn backoff_same_frame_refusal(frame: u64) {
+    let seq = REFUSAL_GATE.seq.load(Acquire);
+    let streak = REFUSAL_STREAK.with(|c| {
+        let (next, s) = next_refusal_streak(c.get(), frame, seq);
+        c.set(next);
+        s
+    });
+    if streak >= 32 {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    } else if streak >= 8 {
+        std::thread::yield_now();
+    }
+}
+
+/// Monotonic cumulative budget refusals (for Spike Flight Recorder).
+#[inline]
+pub(crate) fn refused_budget_total() -> u64 {
+    REFUSED_BUDGET_TOTAL.load(Relaxed)
+}
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -1387,6 +1497,9 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    if i == REFUSED_BUDGET {
+        REFUSED_BUDGET_TOTAL.fetch_add(1, Relaxed);
+    }
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
 }
 
@@ -1877,5 +1990,70 @@ mod tests {
         gate.invalidate();
         assert_eq!(gate.seq.load(Acquire), seq_frame_11 + 2);
         assert!(!gate.can_skip(11, 16 * MIB, true));
+    }
+
+    #[test]
+    fn refusal_streak_increments_within_frame_and_resets_on_frame_or_invalidate() {
+        let state0 = (u64::MAX, 0, 0);
+        let (s1, n1) = super::next_refusal_streak(state0, 42, 10);
+        assert_eq!(n1, 1);
+        let (s2, n2) = super::next_refusal_streak(s1, 42, 10);
+        assert_eq!(n2, 2);
+        // Same frame but seq bumped (free_map -> invalidate) resets streak to 1.
+        let (s3, n3) = super::next_refusal_streak(s2, 42, 12);
+        assert_eq!(n3, 1);
+        // Next frame resets streak to 1.
+        let (_, n4) = super::next_refusal_streak(s3, 43, 12);
+        assert_eq!(n4, 1);
+    }
+
+    #[test]
+    fn scale_category_budgets_protects_small_metadata_cats_at_3648_mb() {
+        const MIB: u64 = 1 << 20;
+        let own = 3977 * MIB;
+        let orig: [u64; CATEGORIES] = [
+            1029 * MIB,
+            96 * MIB,
+            100 * MIB,
+            80 * MIB,
+            100 * MIB,
+            16 * MIB,
+            8 * MIB,
+            16 * MIB,
+            1 * MIB,
+            0,
+        ];
+
+        // At 3648 MiB (>= 3584 MiB), cats 5..=9 stay at their console floors
+        // while the tiny delta is reclaimed from cats 0..5 with 0 net budget growth.
+        let asked_3648 = 3648 * MIB;
+        let scaled = super::scale_category_budgets(&orig, own, asked_3648);
+        let prop_sum: u64 = orig
+            .iter()
+            .map(|&v| ((u128::from(v) * u128::from(asked_3648) / u128::from(own)) as u64) & !0xFFFF)
+            .sum();
+        for i in 5..CATEGORIES {
+            assert_eq!(scaled[i], orig[i] & !0xFFFF, "cat {i} must not shrink below floor at 3648 MB");
+        }
+        for (i, &v) in scaled.iter().enumerate() {
+            assert_eq!(v & 0xFFFF, 0, "cat {i} must remain 64 KiB aligned");
+        }
+        let total: u64 = scaled.iter().sum();
+        assert!(total <= prop_sum, "total category sum ({total}) must not exceed proportional sum ({prop_sum})");
+        assert!(scaled[0] < ((u128::from(orig[0]) * u128::from(asked_3648) / u128::from(own)) as u64) & !0xFFFF);
+
+        // Threshold boundary (3584 MiB) also protects cats 5..=9.
+        let scaled_3584 = super::scale_category_budgets(&orig, own, 3584 * MIB);
+        for i in 5..CATEGORIES {
+            assert_eq!(scaled_3584[i], orig[i] & !0xFFFF, "cat {i} must be protected at 3584 MB");
+        }
+
+        // Below 3584 MiB (e.g. 2816 MiB), falls back to standard proportional scaling.
+        let asked_low = 2816 * MIB;
+        let scaled_low = super::scale_category_budgets(&orig, own, asked_low);
+        for i in 0..CATEGORIES {
+            let expected = ((u128::from(orig[i]) * u128::from(asked_low) / u128::from(own)) as u64) & !0xFFFF;
+            assert_eq!(scaled_low[i], expected, "cat {i} should scale proportionally below 3584 MB");
+        }
     }
 }

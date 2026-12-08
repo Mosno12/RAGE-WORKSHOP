@@ -11,7 +11,7 @@ use crate::models::{
     GpuInfo, IntegrityCheckItem, IntegrityReport, LauncherConfig, NvProfileStatus, ScanResult,
     SystemDiagnostics, TaskProgressEvent,
 };
-use crate::runner::check_nv_profile_sync;
+use crate::runner::{check_nv_profile_sync, recommended_nv_heap_mb};
 
 fn vendor_name(id: u32) -> String {
     match id {
@@ -125,13 +125,18 @@ pub async fn run_diagnostics(cfg: &LauncherConfig) -> SystemDiagnostics {
         .map(|p| p.exe_path.clone())
         .unwrap_or_default();
     let is_nvidia = primary_gpu.as_ref().is_some_and(|g| g.vendor_id == 0x10DE);
+    let primary_vram = primary_gpu.as_ref().map(|g| g.vram_mib).unwrap_or(0);
     let nv_shader_heap_status: Option<NvProfileStatus> = if is_nvidia && !active_exe.is_empty() {
-        Some(check_nv_profile_sync(&active_exe, is_nvidia))
+        Some(check_nv_profile_sync(&active_exe, is_nvidia, primary_vram))
     } else if is_nvidia {
         Some(NvProfileStatus {
             available: false,
             is_nvidia: true,
             ok: false,
+            current_mb: None,
+            recommended_mb: recommended_nv_heap_mb(primary_vram),
+            vram_mib: primary_vram,
+            status_kind: "too_low".into(),
             raw_output: "Port executable not configured yet".into(),
         })
     } else {
@@ -432,13 +437,16 @@ pub fn check_integrity(cfg: &LauncherConfig) -> IntegrityReport {
 
     // 6. NVIDIA Shader Heap check (when NVIDIA GPU present)
     let gpus = query_gpus();
-    let is_nvidia = gpus.first().is_some_and(|g| g.vendor_id == 0x10DE);
+    let primary_gpu = gpus.first();
+    let is_nvidia = primary_gpu.is_some_and(|g| g.vendor_id == 0x10DE);
+    let vram_mib = primary_gpu.map(|g| g.vram_mib).unwrap_or(0);
     if is_nvidia && port_ok {
-        let nv = check_nv_profile_sync(&port_exe_str, true);
+        let nv = check_nv_profile_sync(&port_exe_str, true, vram_mib);
+        let rec = nv.recommended_mb;
         items.push(IntegrityCheckItem {
             id: "nv_shader_heap".into(),
-            label_ru: "NVIDIA Shader Heap (2048 MiB профиль драйвера)".into(),
-            label_en: "NVIDIA Shader Heap (2048 MiB driver profile)".into(),
+            label_ru: format!("NVIDIA Shader Heap ({rec} MiB профиль драйвера)"),
+            label_en: format!("NVIDIA Shader Heap ({rec} MiB driver profile)"),
             ok: nv.ok,
             detail: nv.raw_output,
             severity: if nv.ok { "ok" } else { "warn" }.into(),

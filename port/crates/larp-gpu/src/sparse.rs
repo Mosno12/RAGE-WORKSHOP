@@ -725,39 +725,156 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
-    let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(key);
-    for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
-            .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
-            .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
-        // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
-        // in the buffer and the heap ranges in the heap (pieces of it).
-        unsafe {
-            queue.UpdateTileMappings(
-                &group[0].resource,
-                n,
-                Some(coords.as_ptr()),
-                Some(sizes.as_ptr()),
-                group[0].heap.as_ref().map(|h| &h.0),
-                n,
-                Some(flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
+#[derive(Default)]
+struct UpdateScratch {
+    coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+    sizes: Vec<D3D12_TILE_REGION_SIZE>,
+    flags: Vec<D3D12_TILE_RANGE_FLAGS>,
+    offsets: Vec<u32>,
+    counts: Vec<u32>,
+}
+
+impl UpdateScratch {
+    fn clear(&mut self) {
+        const MAX_CAP: usize = 4096;
+        if self.coords.capacity() > MAX_CAP {
+            *self = Self::default();
+        } else {
+            self.coords.clear();
+            self.sizes.clear();
+            self.flags.clear();
+            self.offsets.clear();
+            self.counts.clear();
         }
     }
+}
+
+thread_local! {
+    static UPDATE_SCRATCH: std::cell::RefCell<UpdateScratch> = std::cell::RefCell::new(UpdateScratch::default());
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TileOp {
+    coord: D3D12_TILED_RESOURCE_COORDINATE,
+    tiles: u32,
+    heap_tile: Option<u32>,
+}
+
+/// Appends `ops` (assumed sorted by virtual `coord.X` within one `(resource, heap)` group)
+/// into `s`, coalescing contiguous 1D virtual regions (`Y == 0 && Z == 0 && Subresource == 0`
+/// guard) and contiguous heap tile ranges (both NULL, or same heap with contiguous tile offsets).
+fn coalesce_tile_ops(ops: impl IntoIterator<Item = TileOp>, s: &mut UpdateScratch) {
+    for op in ops {
+        if op.tiles == 0 {
+            continue;
+        }
+        let is_1d = op.coord.Y == 0 && op.coord.Z == 0 && op.coord.Subresource == 0;
+        let merged_region = if is_1d {
+            if let (Some(prev_c), Some(prev_s)) = (s.coords.last(), s.sizes.last_mut()) {
+                let prev_1d = prev_c.Y == 0 && prev_c.Z == 0 && prev_c.Subresource == 0;
+                if prev_1d && prev_c.X.checked_add(prev_s.NumTiles) == Some(op.coord.X) {
+                    if let Some(new_tiles) = prev_s.NumTiles.checked_add(op.tiles) {
+                        prev_s.NumTiles = new_tiles;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !merged_region {
+            s.coords.push(op.coord);
+            s.sizes.push(D3D12_TILE_REGION_SIZE {
+                NumTiles: op.tiles,
+                UseBox: false.into(),
+                ..Default::default()
+            });
+        }
+
+        let flag = if op.heap_tile.is_some() {
+            D3D12_TILE_RANGE_FLAG_NONE
+        } else {
+            D3D12_TILE_RANGE_FLAG_NULL
+        };
+        let offset = op.heap_tile.unwrap_or(0);
+        let merged_range = if let (Some(&prev_flag), Some(&prev_off), Some(prev_cnt)) =
+            (s.flags.last(), s.offsets.last(), s.counts.last_mut())
+        {
+            let contiguous = if prev_flag == D3D12_TILE_RANGE_FLAG_NULL && flag == D3D12_TILE_RANGE_FLAG_NULL {
+                true
+            } else if prev_flag == D3D12_TILE_RANGE_FLAG_NONE && flag == D3D12_TILE_RANGE_FLAG_NONE {
+                prev_off.checked_add(*prev_cnt) == Some(offset)
+            } else {
+                false
+            };
+            if contiguous {
+                if let Some(new_cnt) = prev_cnt.checked_add(op.tiles) {
+                    *prev_cnt = new_cnt;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !merged_range {
+            s.flags.push(flag);
+            s.offsets.push(offset);
+            s.counts.push(op.tiles);
+        }
+    }
+}
+
+/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
+/// coalescing contiguous 1D virtual regions and heap tile ranges.
+fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+    let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
+    ops.sort_by_key(|o| (key(o), o.tile));
+    UPDATE_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        for group in ops.chunk_by(|a, b| key(a) == key(b)) {
+            s.clear();
+            coalesce_tile_ops(
+                group.iter().map(|o| TileOp {
+                    coord: D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 },
+                    tiles: o.tiles,
+                    heap_tile: o.heap.as_ref().map(|h| h.1),
+                }),
+                &mut s,
+            );
+            if s.coords.is_empty() {
+                continue;
+            }
+            let num_regions = s.coords.len() as u32;
+            let num_ranges = s.flags.len() as u32;
+            // SAFETY: our queue, a live reserved buffer and heap; region and range arrays
+            // sum to identical tile counts; regions lie in the buffer and heap ranges in the heap.
+            unsafe {
+                queue.UpdateTileMappings(
+                    &group[0].resource,
+                    num_regions,
+                    Some(s.coords.as_ptr()),
+                    Some(s.sizes.as_ptr()),
+                    group[0].heap.as_ref().map(|h| &h.0),
+                    num_ranges,
+                    Some(s.flags.as_ptr()),
+                    Some(s.offsets.as_ptr()),
+                    Some(s.counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        }
+        s.clear();
+    });
 }
 
 /// A class's counts for the ray-tracing report.
@@ -903,5 +1020,92 @@ mod span_tests {
         assert_eq!(idle_us_for(true, false, false, false, false), IDLE_US);
         assert_eq!(idle_us_for(false, true, true, true, true), IDLE_US_OPT);
         assert_eq!(idle_us_for(false, true, true, true, false), IDLE_US);
+    }
+
+    #[test]
+    fn coalesce_tile_ops_merges_contiguous_null_and_mapped_and_guards_2d() {
+        use super::{TileOp, UpdateScratch, coalesce_tile_ops};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NULL, D3D12_TILED_RESOURCE_COORDINATE,
+        };
+
+        let op_1d = |x: u32, tiles: u32, heap_tile: Option<u32>| TileOp {
+            coord: D3D12_TILED_RESOURCE_COORDINATE { X: x, Y: 0, Z: 0, Subresource: 0 },
+            tiles,
+            heap_tile,
+        };
+
+        // 1. Contiguous NULL unmaps collapse to 1 virtual region + 1 NULL range.
+        let mut s = UpdateScratch::default();
+        coalesce_tile_ops([op_1d(0, 32, None), op_1d(32, 32, None), op_1d(64, 16, None)], &mut s);
+        assert_eq!(s.coords.len(), 1);
+        assert_eq!(s.coords[0].X, 0);
+        assert_eq!(s.sizes[0].NumTiles, 80);
+        assert_eq!(s.flags, vec![D3D12_TILE_RANGE_FLAG_NULL]);
+        assert_eq!(s.counts, vec![80]);
+
+        // 2. Non-contiguous NULL unmaps keep 2 virtual regions but still coalesce to 1 NULL range.
+        s.clear();
+        coalesce_tile_ops([op_1d(0, 32, None), op_1d(64, 32, None)], &mut s);
+        assert_eq!(s.coords.len(), 2);
+        assert_eq!((s.coords[0].X, s.sizes[0].NumTiles), (0, 32));
+        assert_eq!((s.coords[1].X, s.sizes[1].NumTiles), (64, 32));
+        assert_eq!(s.flags, vec![D3D12_TILE_RANGE_FLAG_NULL]);
+        assert_eq!(s.counts, vec![64]);
+
+        // 3. Contiguous mapped virtual + contiguous heap collapse to 1 region + 1 range.
+        s.clear();
+        coalesce_tile_ops([op_1d(10, 32, Some(100)), op_1d(42, 32, Some(132))], &mut s);
+        assert_eq!(s.coords.len(), 1);
+        assert_eq!((s.coords[0].X, s.sizes[0].NumTiles), (10, 64));
+        assert_eq!(s.flags, vec![D3D12_TILE_RANGE_FLAG_NONE]);
+        assert_eq!(s.offsets, vec![100]);
+        assert_eq!(s.counts, vec![64]);
+
+        // 4. Contiguous virtual with non-contiguous heap: 1 virtual region, 2 heap ranges;
+        //    non-contiguous virtual with contiguous heap: 2 virtual regions, 1 heap range.
+        s.clear();
+        coalesce_tile_ops([op_1d(0, 32, Some(100)), op_1d(32, 32, Some(200))], &mut s);
+        assert_eq!(s.coords.len(), 1);
+        assert_eq!(s.sizes[0].NumTiles, 64);
+        assert_eq!(s.offsets, vec![100, 200]);
+        assert_eq!(s.counts, vec![32, 32]);
+
+        s.clear();
+        coalesce_tile_ops([op_1d(0, 32, Some(100)), op_1d(96, 32, Some(132))], &mut s);
+        assert_eq!(s.coords.len(), 2);
+        assert_eq!(s.offsets, vec![100]);
+        assert_eq!(s.counts, vec![64]);
+
+        // 5. 2D/3D/subresource guard: Y != 0, Z != 0, or Subresource != 0 MUST NOT merge regions.
+        s.clear();
+        coalesce_tile_ops(
+            [
+                TileOp {
+                    coord: D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 1, Z: 0, Subresource: 0 },
+                    tiles: 32,
+                    heap_tile: Some(100),
+                },
+                TileOp {
+                    coord: D3D12_TILED_RESOURCE_COORDINATE { X: 32, Y: 1, Z: 0, Subresource: 0 },
+                    tiles: 32,
+                    heap_tile: Some(132),
+                },
+                TileOp {
+                    coord: D3D12_TILED_RESOURCE_COORDINATE { X: 64, Y: 0, Z: 1, Subresource: 0 },
+                    tiles: 32,
+                    heap_tile: Some(164),
+                },
+                TileOp {
+                    coord: D3D12_TILED_RESOURCE_COORDINATE { X: 96, Y: 0, Z: 0, Subresource: 1 },
+                    tiles: 32,
+                    heap_tile: Some(196),
+                },
+            ],
+            &mut s,
+        );
+        assert_eq!(s.coords.len(), 4, "non-1D regions must never be coalesced");
+        assert_eq!(s.sizes.iter().map(|sz| sz.NumTiles).sum::<u32>(), 128);
+        assert_eq!(s.counts.iter().sum::<u32>(), 128);
     }
 }

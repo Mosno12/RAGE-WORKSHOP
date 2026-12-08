@@ -40,6 +40,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 }) => {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [scanning, setScanning] = useState(false);
+  const [nvApplying, setNvApplying] = useState(false);
   const [foundGames, setFoundGames] = useState<string[]>(diagnostics?.detectedGamePaths ?? []);
   const [foundPorts, setFoundPorts] = useState<string[]>(diagnostics?.detectedPortExes ?? []);
   const [defaultStorageDir, setDefaultStorageDir] = useState<string>('');
@@ -94,6 +95,19 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       { name: 'Executable', extensions: ['exe'] },
     ]);
     if (exe) setPrimaryExe(exe);
+  };
+
+  const handleApplyNvProfile = async (targetMb: number) => {
+    setNvApplying(true);
+    try {
+      const msg = await api.applyNvProfileUac(targetMb);
+      onNotify('info', msg);
+      setTimeout(() => onRefreshDiag(), 2200);
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setNvApplying(false);
+    }
   };
 
   const handleBrowseStorage = async () => {
@@ -357,36 +371,71 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                       </div>
                     </Tooltip>
 
-                    {diagnostics?.nvShaderHeapStatus && (
-                      <Tooltip
-                        className="block"
-                        text={
-                          lang === 'ru'
-                            ? 'Настройка драйвера NVIDIA (0x001ABC0F): расширенный буфер шейдеров до 1024–2048 MiB предотвращает вылеты Device Lost.'
-                            : 'NVIDIA driver setting (0x001ABC0F): larger shader heap (1024–2048 MiB) prevents Device Lost crashes.'
-                        }
-                      >
-                        <div className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="text-xs font-semibold text-on-surface-variant">
-                              {t(lang, 'nvHeapLabel')}
+                    {diagnostics?.nvShaderHeapStatus && (() => {
+                      const nv = diagnostics.nvShaderHeapStatus;
+                      const recMb = nv.recommendedMb || 1024;
+                      const isNotApplicable =
+                        nv.statusKind === 'not_applicable' || nv.isNvidia === false;
+                      const isOversized = nv.statusKind === 'oversized_for_vram';
+                      const applyLabel = isOversized
+                        ? lang === 'ru'
+                          ? `Снизить до ${recMb} MiB (UAC)`
+                          : `Lower to ${recMb} MiB (UAC)`
+                        : lang === 'ru'
+                          ? `Применить ${recMb} MiB (UAC)`
+                          : `Apply ${recMb} MiB (UAC)`;
+                      return (
+                        <Tooltip
+                          className="block"
+                          text={
+                            isNotApplicable
+                              ? lang === 'ru'
+                                ? 'Видеокарта не NVIDIA — профиль буфера шейдеров NVIDIA не требуется.'
+                                : 'Non-NVIDIA GPU — NVIDIA shader heap profile is not required.'
+                              : lang === 'ru'
+                                ? `Настройка драйвера NVIDIA (0x001ABC0F): для вашей видеокарты рекомендуется ${recMb} MiB (1024 MiB для 8–10 ГБ, 2048 MiB для 12 ГБ+).`
+                                : `NVIDIA driver setting (0x001ABC0F): ${recMb} MiB is recommended for your GPU (1024 MiB for 8–10 GB, 2048 MiB for 12 GB+).`
+                          }
+                        >
+                          <div className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant flex flex-col gap-2">
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-on-surface-variant">
+                                  {isNotApplicable
+                                    ? t(lang, 'nvHeapLabel')
+                                    : `${t(lang, 'nvHeapLabel')} (${recMb} MiB)`}
+                                </div>
+                                <div className="font-mono text-xs text-on-surface whitespace-pre-wrap break-all mt-0.5">
+                                  {nv.rawOutput}
+                                </div>
+                              </div>
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-xs font-semibold shrink-0 ${
+                                  isNotApplicable
+                                    ? 'bg-surface-container border border-outline-variant text-on-surface-variant'
+                                    : nv.ok
+                                      ? 'bg-success-container text-on-success-container'
+                                      : 'bg-warning-container text-on-warning-container'
+                                }`}
+                              >
+                                {isNotApplicable ? 'N/A' : nv.ok ? 'OK' : 'WARN'}
+                              </span>
                             </div>
-                            <div className="font-mono text-xs text-on-surface truncate mt-0.5">
-                              {diagnostics.nvShaderHeapStatus.rawOutput}
-                            </div>
+                            {!isNotApplicable && !nv.ok && nv.available && (
+                              <button
+                                type="button"
+                                disabled={nvApplying}
+                                onClick={() => void handleApplyNvProfile(recMb)}
+                                className="self-start inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-primary text-primary hover:bg-primary hover:text-on-primary text-xs font-semibold disabled:opacity-50"
+                              >
+                                <Icon name="admin_panel_settings" size={14} />
+                                <span>{nvApplying ? '...' : applyLabel}</span>
+                              </button>
+                            )}
                           </div>
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-xs font-semibold shrink-0 ${
-                              diagnostics.nvShaderHeapStatus.ok
-                                ? 'bg-success-container text-on-success-container'
-                                : 'bg-warning-container text-on-warning-container'
-                            }`}
-                          >
-                            {diagnostics.nvShaderHeapStatus.ok ? 'OK' : 'WARN'}
-                          </span>
-                        </div>
-                      </Tooltip>
-                    )}
+                        </Tooltip>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>

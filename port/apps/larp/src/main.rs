@@ -20,6 +20,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod title_tune;
 mod translate;
 mod ziplogs;
 
@@ -169,23 +170,48 @@ enum Command {
     /// Pack loose shader and pipeline cache files into `.pak` archives to
     /// eliminate NTFS lookup stutter (keeps loose fallback intact).
     PackCache,
-    /// Bundle the latest logs and settings into a `.zip` with the Windows
-    /// username stripped out for safe bug reports.
+    /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    /// 1024 or 2048 MiB (or `auto` by GPU VRAM) to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
     NvProfile {
-        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
-        #[arg(long, value_name = "MB")]
-        mb: Option<u32>,
-        /// Remove the "Larp (shader heap)" profile (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        /// Set the shader heap to 1024, 2048, or `auto` by VRAM (requires Administrator).
+        #[arg(long, value_name = "MB|auto", value_parser = parse_nv_profile_mb)]
+        mb: Option<NvProfileMb>,
+        /// Output structured JSON status for the current executable and GPU VRAM.
+        #[arg(long, conflicts_with_all = ["mb", "remove"])]
+        json: bool,
+        /// Remove the "RAGE Workshop (shader heap)" profile (requires Administrator).
+        #[arg(long, conflicts_with_all = ["mb", "exes", "json"])]
         remove: bool,
-        /// Extra executable names to include alongside `larp.exe`.
+        /// Extra executable names to include alongside `larp.exe` and this binary.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvProfileMb {
+    Auto,
+    Fixed(u32),
+}
+
+#[cfg(windows)]
+fn parse_nv_profile_mb(value: &str) -> Result<NvProfileMb, String> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(NvProfileMb::Auto);
+    }
+    let mb = trimmed
+        .parse::<u32>()
+        .map_err(|_| "expected 1024, 2048, or auto".to_owned())?;
+    if nvprofile::SIZES_MB.contains(&mb) {
+        Ok(NvProfileMb::Fixed(mb))
+    } else {
+        Err(format!("--mb {mb}: use 1024, 2048, or auto"))
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -263,6 +289,13 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // Reserve the virtual-only <4 GiB cushion before `nvapi64.dll`,
+            // `winmm.dll`, and `ViceHook.dll`/`.asi` `DllMain`s load so the
+            // title's 32-bit descriptor heap reservation always fits.
+            // (`reserve_low4g_cushion` is idempotent with `run.rs`.)
+            if execute {
+                larp_hle::modules::xmem::reserve_low4g_cushion();
+            }
             // Save the real profile name, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -271,17 +304,25 @@ fn main() -> Result<()> {
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
             let own = nvprofile::own_name();
+            #[cfg(not(windows))]
+            let own = "larp.exe".to_owned();
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let heap = nvprofile::query_heap_mb(&own);
             #[cfg(not(windows))]
             let heap = None;
+            #[cfg(windows)]
+            let vram_mib = heap.and_then(|_| nvprofile::detect_nvidia_vram_mib());
+            #[cfg(not(windows))]
+            let vram_mib = None;
             larp_hle::settings::shader_heap_is(heap);
+            #[cfg(windows)]
+            larp_hle::settings::shader_heap_recommended_is(nvprofile::recommended_mb_for_vram(vram_mib));
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(heap);
+                advisor::check(&own, heap, vram_mib);
                 mods::load_all(host);
             }
             run::run(
@@ -299,14 +340,20 @@ fn main() -> Result<()> {
         Command::PackCache => pack_cache(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
-            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+        Command::NvProfile { mb, json, remove, exes } => {
+            let own = nvprofile::own_name();
+            let names = nvprofile::exe_names(Some(&own), &exes);
             if remove {
                 nvprofile::remove()
+            } else if json {
+                nvprofile::status_json(&names, &own)
             } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names)
+                match mb {
+                    NvProfileMb::Auto => nvprofile::install_auto(&names),
+                    NvProfileMb::Fixed(mb) => nvprofile::install(mb, &names),
+                }
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&names, &own)
             }
         }
     }
@@ -360,6 +407,17 @@ mod tests {
         assert!(
             Cli::try_parse_from(["larp", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
                 .is_ok()
+        );
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--mb", "auto"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--mb", "2048"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--mb", "512"]).is_err());
+        assert_eq!(
+            Cli::try_parse_from(["larp", "nv-profile", "--json", "--mb", "auto"])
+                .err()
+                .unwrap()
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict
         );
     }
 

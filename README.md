@@ -12,7 +12,7 @@
 
 ## Why RAGE Workshop Is Better Than Stock `larpcity/larp`
 
-**RAGE Workshop** builds on the open-source `larp` foundation (`v1.2.4`+) and adds **60+ targeted engine, memory, shader, and UX upgrades** across `larp-gpu`, `larp-shader`, replacement shaders, and a dedicated native Windows launcher.
+**RAGE Workshop** builds on the open-source `larp` foundation (synced up to `v1.2.6-rc.2` / `main`) and adds **80+ targeted engine, memory, CPU, GPU, shader, and UX upgrades** across `larp-gpu`, `larp-hle`, `larp-shader`, replacement shaders, and a dedicated native Windows launcher.
 
 ### Side-by-Side Comparison
 
@@ -79,7 +79,7 @@ Every official GitHub Release `vX.Y.Z` ships with verified checksums:
 Package locally:
 
 ```powershell
-.\scripts\package-release.ps1 -Version v1.0.0
+.\scripts\package-release.ps1 -Version v1.1.0
 ```
 
 You can also trigger `.github/workflows/release.yml` manually (`workflow_dispatch`) to build `rage-workshop-launcher.exe` in GitHub Actions.

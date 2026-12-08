@@ -7,7 +7,8 @@
         "es-419"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: {0} nv-profile --mb {1}",
+        "advisor.nv_heap_oversized": "[asesor] La memoria de shaders de NVIDIA es de {0} MiB en una GPU de {1} MiB; se recomiendan {2} MiB en tarjetas de 8–10 GB.",
         "advisor.nv_heap_warn": "[asesor] La memoria de shaders de NVIDIA está en 512 MiB por defecto (puede causar cierres 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[asesor] La RAM funciona a {0} MT/s (su valor es {1} MT/s; XMP/EXPO parece desactivado en la BIOS).",
         "controls.about.keyboard_driving": "Al activarla, W/S controlan el acelerador y el freno en coches, barcos y motos. Requiere reiniciar el juego.",
@@ -46,11 +47,12 @@
         "look.foot.reset_default": "Restablecer al valor por defecto",
         "look.foot.select": "Seleccionar",
         "look.foot.switch_tab": "Cambiar pestaña",
-        "look.heap.about": "La memoria del controlador para shaders compilados. Con los 512 MiB por defecto el juego puede cerrarse por pérdida del dispositivo; 1024 o 2048 MiB lo evitan.",
+        "look.heap.about": "La memoria del controlador para shaders compilados. Con los 512 MiB por defecto el juego puede cerrarse por pérdida del dispositivo; usa 1024 MiB en GPUs de 8–10 GB o 2048 MiB en 12 GB+.",
         "look.heap.admin": "Al cambiarla Windows pide permisos de administrador; se aplica en el próximo inicio.",
         "look.heap.asked": "Pedido: {0}. Reinicia el juego para usarlo.",
         "look.heap.driver_default": "por defecto del controlador",
         "look.heap.label": "Memoria de shaders de NVIDIA",
+        "look.heap.recommended": "Recomendado para tu GPU: {0}.",
         "look.heap.refused": "No se cambió: no se dieron permisos de administrador.",
         "look.heap.unknown": "No leída: ningún controlador de NVIDIA respondió.",
         "look.intensity.medium": "Media",

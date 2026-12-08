@@ -8,7 +8,8 @@
         "zh-CHT"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：{0} nv-profile --mb {1}",
+        "advisor.nv_heap_oversized": "[advisor] NVIDIA 著色器堆積在 {1} MiB 顯示卡上設為 {0} MiB；8–10 GB 顯示卡建議 {2} MiB 以節省視訊記憶體。",
         "advisor.nv_heap_warn": "[advisor] NVIDIA 著色器堆積仍為預設 512 MiB（可能導致 0x887A0005 裝置遺失當機）。",
         "advisor.ram_below_rated": "[advisor] 桌面記憶體目前運行於 {0} MT/s（額定 {1} MT/s，BIOS 中可能未開啟 XMP/EXPO）。",
         "controls.about.keyboard_driving": "啟用後，W/S 控制汽車、船隻和機車的油門與煞車。需要重新啟動遊戲。",
@@ -47,11 +48,12 @@
         "look.foot.reset_default": "恢復預設值",
         "look.foot.select": "選擇",
         "look.foot.switch_tab": "切換分頁",
-        "look.heap.about": "驅動程式用於已編譯著色器的記憶體。預設 512 MiB 時遊戲可能因裝置遺失而停止；1024 或 2048 MiB 可避免。",
+        "look.heap.about": "驅動程式用於已編譯著色器的記憶體。預設 512 MiB 時遊戲可能因裝置遺失而停止；8–10 GB 顯示卡建議使用 1024 MiB，12 GB+ 顯示卡使用 2048 MiB。",
         "look.heap.admin": "變更時 Windows 會要求系統管理員權限；下次啟動時生效。",
         "look.heap.asked": "已要求：{0}。重新啟動遊戲後生效。",
         "look.heap.driver_default": "驅動預設",
         "look.heap.label": "NVIDIA 著色器堆積",
+        "look.heap.recommended": "建議您的顯示卡使用：{0}。",
         "look.heap.refused": "未變更：未授予系統管理員權限。",
         "look.heap.unknown": "未讀取：沒有 NVIDIA 驅動程式回應。",
         "look.intensity.medium": "中",

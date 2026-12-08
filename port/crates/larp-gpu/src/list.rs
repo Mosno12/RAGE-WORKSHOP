@@ -690,6 +690,7 @@ fn cut_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        crate::vrs::reset_list_state();
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -831,6 +832,7 @@ fn end_at_write_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        crate::vrs::reset_list_state();
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1241,6 +1243,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
+        crate::vrs::reset_list_state();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });

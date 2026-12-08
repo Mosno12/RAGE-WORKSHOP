@@ -1,12 +1,12 @@
 # Stages runtime DLL dependencies beside larp.exe for RTX 5060 + i5-13400F:
-#   - target\<profile>\D3D12\  : Microsoft Direct3D 12 Agility SDK 1.620.2 (D3D12Core.dll, d3d12SDKLayers.dll)
+#   - target\<profile>\D3D12\  : Microsoft Direct3D 12 Agility SDK 1.621.0 (D3D12Core.dll, d3d12SDKLayers.dll)
 #   - target\<profile>\fsr\    : AMD FidelityFX SDK v2.4.0 (loader, upscaler, framegeneration)
 #   - target\<profile>\dlss\   : NVIDIA DLSS + Streamline runtime (nvngx_dlss*, sl.*)
 #
 # Read-only on external source directories; verifies every staged DLL is present and non-empty.
 param(
     [string[]]$Profiles = @('release', 'fast'),
-    [string]$AgilityVersion = '1.620.2',
+    [string]$AgilityVersion = '1.621.0',
     [string]$FsrSource = 'D:\work\ScarlettPort\engine\target\release\fidelityfx',
     [string]$DlssSource = ''
 )

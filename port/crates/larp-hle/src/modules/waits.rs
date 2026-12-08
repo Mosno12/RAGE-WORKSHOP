@@ -13,9 +13,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET,
+    CreateWaitableTimerExW, SetWaitableTimer, TIMER_ALL_ACCESS,
     WaitForMultipleObjects as host_wait_for_multiple_objects,
     WaitForMultipleObjectsEx as host_wait_for_multiple_objects_ex,
     WaitForSingleObject as host_wait_for_single_object,
@@ -113,6 +115,171 @@ extern "system" fn Sleep(_ms: u32) {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from)
 }
 
+/// Whether bounded per-thread backoff for `Sleep(0)` spin storms is active
+/// (`LARP_OPT_SLEEP0_BACKOFF`, default ON; set `0`/`off`/`false`/`no` to disable).
+fn sleep0_backoff_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_OPT_SLEEP0_BACKOFF")
+            .and_then(|v| v.into_string().ok())
+            .is_none_or(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            });
+        tracing::info!(on, "perf: bounded Sleep(0) spin-storm backoff (LARP_OPT_SLEEP0_BACKOFF)");
+        on
+    })
+}
+
+/// Per-thread consecutive `Sleep(0)` spin-storm tracker.
+///
+/// Short/isolated `Sleep(0)` yields (`streak < 8`) pass straight to the host
+/// with zero added delay. Sustained back-to-back `Sleep(0)` spin loops at the
+/// same caller site (observed at ~299k/s `NtYieldExecution` in title waits)
+/// substitute brief user-mode `PAUSE` spins on 3/4 (`streak < 64`) or 7/8
+/// (`streak >= 64`) iterations, cutting kernel transitions by up to 87.5%
+/// without ever injecting a 1 ms `Sleep(1)` latency spike.
+#[derive(Clone, Copy)]
+struct Sleep0Backoff {
+    last_place: usize,
+    streak: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sleep0Action {
+    /// Call host `Sleep(0)` immediately.
+    Yield,
+    /// Brief user-mode `spin_loop` pause (`n` iterations), skipping the kernel syscall.
+    Pause(u32),
+}
+
+impl Sleep0Backoff {
+    const fn new() -> Self {
+        Self { last_place: 0, streak: 0 }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.streak = 0;
+        self.last_place = 0;
+    }
+
+    #[inline]
+    fn step(&mut self, place: usize) -> Sleep0Action {
+        if place != self.last_place {
+            self.last_place = place;
+            self.streak = 1;
+            return Sleep0Action::Yield;
+        }
+        self.streak = self.streak.saturating_add(1);
+        if self.streak <= 8 {
+            Sleep0Action::Yield
+        } else if self.streak <= 64 {
+            if self.streak & 3 == 0 {
+                Sleep0Action::Yield
+            } else {
+                Sleep0Action::Pause(16)
+            }
+        } else if self.streak & 7 == 0 {
+            Sleep0Action::Yield
+        } else {
+            Sleep0Action::Pause(64)
+        }
+    }
+}
+
+fn parse_hires_sleep(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Whether short `Sleep(1..=15)` waits use a per-thread high-resolution
+/// waitable timer (`LARP_OPT_HIRES_SLEEP`, default ON).
+fn hires_sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_hires_sleep(std::env::var("LARP_OPT_HIRES_SLEEP").ok().as_deref());
+        tracing::info!(
+            on,
+            "waits: high-resolution waitable timer for Sleep(1..=15) (LARP_OPT_HIRES_SLEEP)"
+        );
+        on
+    })
+}
+
+struct HiResTimer(HANDLE);
+
+impl HiResTimer {
+    fn new() -> Self {
+        // SAFETY: unnamed manual-reset high-resolution waitable timer owned by
+        // this thread's TLS slot and closed in `Drop`.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self(handle)
+    }
+
+    #[inline]
+    fn sleep_ms(&self, ms: u32) -> bool {
+        if self.0.is_null() {
+            return false;
+        }
+        // Negative due time: relative interval in 100-nanosecond units.
+        let due_100ns = -(i64::from(ms) * 10_000);
+        // SAFETY: `self.0` is a valid waitable timer handle owned by this thread;
+        // `due_100ns` outlives the call; non-alertable wait matches Win32 `Sleep`.
+        unsafe {
+            if SetWaitableTimer(self.0, &due_100ns, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            host_wait_for_single_object(self.0, u32::MAX);
+        }
+        true
+    }
+}
+
+impl Drop for HiResTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle returned by `CreateWaitableTimerExW` and owned
+            // solely by this `HiResTimer`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SLEEP0_BACKOFF: std::cell::Cell<Sleep0Backoff> = const {
+        std::cell::Cell::new(Sleep0Backoff::new())
+    };
+    static HIRES_TIMER: HiResTimer = HiResTimer::new();
+}
+
+#[inline]
+fn host_sleep(ms: u32) {
+    if (1..=15).contains(&ms)
+        && hires_sleep_enabled()
+        && HIRES_TIMER.try_with(|t| t.sleep_ms(ms)).unwrap_or(false)
+    {
+        return;
+    }
+    // SAFETY: plain wait.
+    unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+}
+
 /// `Sleep(ms)` called from `caller`.
 extern "system" fn sleep_from(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
@@ -120,20 +287,46 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
+    if ms != 0 {
+        if sleep0_backoff_enabled() {
+            SLEEP0_BACKOFF.with(|cell| {
+                let mut state = cell.get();
+                if state.streak != 0 {
+                    state.reset();
+                    cell.set(state);
+                }
+            });
+        }
+    } else if sleep0_backoff_enabled() {
+        let action = SLEEP0_BACKOFF.with(|cell| {
+            let mut state = cell.get();
+            let act = state.step(place);
+            cell.set(state);
+            act
+        });
+        if let Sleep0Action::Pause(iters) = action {
+            if cpu_profile_enabled() {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    spin_loop();
+                }
+                STAT_SLEEP_0.record(t0.elapsed(), false);
+            } else {
+                for _ in 0..iters {
+                    spin_loop();
+                }
+            }
+            return;
+        }
+    }
     if cpu_profile_enabled() {
         let t0 = Instant::now();
-        // SAFETY: plain wait.
-        larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-            windows_sys::Win32::System::Threading::Sleep(ms)
-        });
+        larp_gpu::framewaits::title_sleep(place, ms, || host_sleep(ms));
         let bucket = if ms == 0 { &STAT_SLEEP_0 } else { &STAT_SLEEP_GT0 };
         bucket.record(t0.elapsed(), false);
         return;
     }
-    // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
-    });
+    larp_gpu::framewaits::title_sleep(place, ms, || host_sleep(ms));
 }
 
 /// Maximum spin window accepted from the environment. Longer windows
@@ -561,5 +754,81 @@ mod tests {
 
         let empty = format_wait_report(&[("wfso", (0, 0, 0))], 30.0);
         assert!(empty.contains("(no title wait calls)"), "{empty}");
+    }
+
+    #[test]
+    fn sleep0_backoff_yields_immediately_then_reduces_kernel_yields_without_sleep1() {
+        let mut b = Sleep0Backoff::new();
+        // First 8 calls at the same site yield directly.
+        for _ in 0..8 {
+            assert_eq!(b.step(0x1234), Sleep0Action::Yield);
+        }
+        // Next 56 calls yield 1 in 4 (14 yields, 42 pauses).
+        let (mut yields_mid, mut pauses_mid) = (0u32, 0u32);
+        for _ in 0..56 {
+            match b.step(0x1234) {
+                Sleep0Action::Yield => yields_mid += 1,
+                Sleep0Action::Pause(16) => pauses_mid += 1,
+                other => panic!("unexpected mid action {other:?}"),
+            }
+        }
+        assert_eq!(yields_mid, 14);
+        assert_eq!(pauses_mid, 42);
+
+        // Sustained spin storm (>= 65) yields 1 in 8 (87.5% kernel syscall reduction).
+        let (mut yields_hi, mut pauses_hi) = (0u32, 0u32);
+        for _ in 0..64 {
+            match b.step(0x1234) {
+                Sleep0Action::Yield => yields_hi += 1,
+                Sleep0Action::Pause(64) => pauses_hi += 1,
+                other => panic!("unexpected high action {other:?}"),
+            }
+        }
+        assert_eq!(yields_hi, 8);
+        assert_eq!(pauses_hi, 56);
+
+        // Switching caller site or resetting immediately returns to direct Yield.
+        assert_eq!(b.step(0x5678), Sleep0Action::Yield);
+        b.reset();
+        assert_eq!(b.step(0x1234), Sleep0Action::Yield);
+    }
+
+    #[test]
+    fn hires_sleep_1ms_stays_within_high_resolution_bound() {
+        assert!(parse_hires_sleep(None));
+        assert!(parse_hires_sleep(Some("1")));
+        assert!(!parse_hires_sleep(Some("0")));
+        assert!(!parse_hires_sleep(Some("off")));
+        assert!(!parse_hires_sleep(Some("false")));
+        assert!(!parse_hires_sleep(Some("no")));
+
+        // Run on a fresh thread so `HIRES_TIMER`'s `Drop` (`CloseHandle`) path is
+        // exercised cleanly on thread exit as well.
+        let p95 = std::thread::spawn(|| {
+            let has_timer = HIRES_TIMER.with(|t| !t.0.is_null());
+            if !has_timer {
+                return None;
+            }
+            for _ in 0..3 {
+                sleep_from(1, 0);
+            }
+            let mut samples = Vec::with_capacity(40);
+            for _ in 0..40 {
+                let t0 = Instant::now();
+                sleep_from(1, 0);
+                samples.push(t0.elapsed());
+            }
+            samples.sort_unstable();
+            Some(samples[(samples.len() * 95) / 100])
+        })
+        .join()
+        .expect("hires sleep test thread");
+
+        if let Some(p95) = p95 {
+            assert!(
+                p95 < Duration::from_millis(2),
+                "expected high-res sleep_from(1) p95 < 2.0 ms, got {p95:?}"
+            );
+        }
     }
 }

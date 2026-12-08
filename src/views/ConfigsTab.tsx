@@ -217,11 +217,37 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
     };
   }, [selectedLogPath]);
 
+  const adjustBudgetForConsole = (
+    budget: number | null,
+    consoleModel: 'series-s' | 'series-x',
+    frameGen: string,
+    resolution: string
+  ): number | null => {
+    if (budget === null) return null;
+    const heavy =
+      (frameGen && frameGen !== 'off') ||
+      resolution === '2560x1440' ||
+      resolution === '3840x2160';
+    if (consoleModel === 'series-x' && budget === 2816) {
+      return heavy ? 3328 : 3456;
+    }
+    if (consoleModel === 'series-s' && (budget === 3328 || budget === 3456)) {
+      return 2816;
+    }
+    return budget;
+  };
+
   const applyPresetToDraft = (preset: LaunchPresetInfo) => {
     setLaunchDraft({
       ...preset.options,
       console: launchDraft.console,
       controls: launchDraft.controls,
+      streamBudgetMb: adjustBudgetForConsole(
+        preset.options.streamBudgetMb,
+        launchDraft.console,
+        preset.options.frameGen,
+        preset.options.resolution
+      ),
     });
   };
 
@@ -386,10 +412,10 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
     }
   };
 
-  const handleApplyNvProfile = async () => {
+  const handleApplyNvProfile = async (targetMb?: number) => {
     setToolBusy('nv-profile');
     try {
-      const msg = await api.applyNvProfileUac();
+      const msg = await api.applyNvProfileUac(targetMb);
       setToolOutput(msg);
       onNotify('info', msg);
       setTimeout(() => void loadTools(), 2200);
@@ -546,8 +572,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
       id: 'tools',
       icon: 'build',
       label: t(lang, 'subTools'),
-      tipRu: 'Папка хранилища, упаковка кэша шейдеров (pack-cache), профиль NVIDIA 2048 MiB и просмотр логов',
-      tipEn: 'Storage folder, shader cache packer (pack-cache), NVIDIA 2048 MiB setup, and logs',
+      tipRu: 'Папка хранилища, упаковка кэша шейдеров (pack-cache), профиль NVIDIA Shader Heap и просмотр логов',
+      tipEn: 'Storage folder, shader cache packer (pack-cache), NVIDIA Shader Heap setup, and logs',
     },
   ];
 
@@ -658,12 +684,19 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                   <span>{t(lang, 'consoleMode')}</span>
                   <select
                     value={launchDraft.console}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextConsole = e.target.value as 'series-s' | 'series-x';
                       setLaunchDraft({
                         ...launchDraft,
-                        console: e.target.value as 'series-s' | 'series-x',
-                      })
-                    }
+                        console: nextConsole,
+                        streamBudgetMb: adjustBudgetForConsole(
+                          launchDraft.streamBudgetMb,
+                          nextConsole,
+                          launchDraft.frameGen,
+                          launchDraft.resolution
+                        ),
+                      });
+                    }}
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="series-s">Xbox Series S (1080p / Low VRAM)</option>
@@ -714,7 +747,14 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                         onChange={(e) =>
                           setLaunchDraft({
                             ...launchDraft,
-                            streamBudgetMb: e.target.checked ? null : 2816,
+                            streamBudgetMb: e.target.checked
+                              ? null
+                              : adjustBudgetForConsole(
+                                  2816,
+                                  launchDraft.console,
+                                  launchDraft.frameGen,
+                                  launchDraft.resolution
+                                ),
                           })
                         }
                         className="accent-primary"
@@ -745,21 +785,32 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Технология масштабирования изображения (LARP_UPSCALER). DLSS — для NVIDIA RTX, FSR 3.1 — универсальный для любых видеокарт.'
-                    : 'Image upscaler (LARP_UPSCALER). DLSS for NVIDIA RTX; FSR 3.1 works on all GPUs.'
+                    ? 'Технология масштабирования изображения (LARP_UPSCALER). DLSS — для NVIDIA RTX, FSR 3.1 — универсальный для любых видеокарт, DittoSR — внешний апскейлер (папка dittosr).'
+                    : 'Image upscaler (LARP_UPSCALER). DLSS for NVIDIA RTX, FSR 3.1 for all GPUs, DittoSR for custom dittosr folder.'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
                   <span>{t(lang, 'upscaler')}</span>
                   <select
                     value={launchDraft.upscaler}
-                    onChange={(e) => setLaunchDraft({ ...launchDraft, upscaler: e.target.value })}
+                    onChange={(e) => {
+                      const nextUpscaler = e.target.value;
+                      if (nextUpscaler === 'off' && launchDraft.frameGen !== 'off') {
+                        setLaunchDraft({
+                          ...launchDraft,
+                          upscaler: 'off',
+                          frameGen: 'off',
+                        });
+                      } else {
+                        setLaunchDraft({ ...launchDraft, upscaler: nextUpscaler });
+                      }
+                    }}
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="off">Off (Native TAA)</option>
                     <option value="dlss">NVIDIA DLSS</option>
                     <option value="fsr">AMD FSR 3.1</option>
-                    <option value="xess">Intel XeSS</option>
+                    <option value="dittosr">DittoSR</option>
                   </select>
                 </label>
               </Tooltip>
@@ -768,8 +819,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Степень масштабирования апскейлера (LARP_UPSCALER_SCALE): Quality — лучшая картинка, Performance — максимум FPS.'
-                    : 'Upscaler quality preset (LARP_UPSCALER_SCALE): Quality for sharpness, Performance for max FPS.'
+                    ? 'Степень масштабирования апскейлера (LARP_UPSCALER_SCALE): Native AA (1.0×), Ultra Quality (0.77×), Quality (0.67×), Balanced (0.58×), Performance (0.50×), Ultra Performance (0.33×).'
+                    : 'Upscaler scale mode (LARP_UPSCALER_SCALE): Native AA (1.0×), Ultra Quality (0.77×), Quality (0.67×), Balanced (0.58×), Performance (0.50×), Ultra Performance (0.33×).'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
@@ -782,11 +833,12 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     }
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface disabled:opacity-50"
                   >
-                    <option value="native">Native AA</option>
-                    <option value="quality">Quality</option>
-                    <option value="balanced">Balanced</option>
-                    <option value="performance">Performance</option>
-                    <option value="ultra-performance">Ultra Performance</option>
+                    <option value="native">Native AA (DLAA)</option>
+                    <option value="ultra quality">Ultra Quality (0.77×)</option>
+                    <option value="quality">Quality (0.67×)</option>
+                    <option value="balanced">Balanced (0.58×)</option>
+                    <option value="performance">Performance (0.50×)</option>
+                    <option value="ultra performance">Ultra Performance (0.33×)</option>
                   </select>
                 </label>
               </Tooltip>
@@ -795,21 +847,61 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Генерация промежуточных кадров (LARP_FRAME_GENERATION). 2× для RTX 40+, 3×/4× Multi-Frame Gen для RTX 50.'
-                    : 'Frame Generation multiplier (LARP_FRAME_GENERATION). 2× for RTX 40+, 3×/4× MFG for RTX 50.'
+                    ? 'Модель Transformer для NVIDIA DLSS 4 (LARP_DLSS_PRESET): Auto — выбор порта (M), M — быстрый и экономный по VRAM, K — максимальная чёткость, J — предыдущий Transformer.'
+                    : 'NVIDIA DLSS 4 Transformer model (LARP_DLSS_PRESET): Auto (port default M), M (fast/low-VRAM), K (max clarity), J (legacy Transformer).'
+                }
+              >
+                <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
+                  <span>{t(lang, 'dlssPreset')}</span>
+                  <select
+                    value={launchDraft.dlssPreset}
+                    disabled={launchDraft.upscaler !== 'dlss'}
+                    onChange={(e) =>
+                      setLaunchDraft({ ...launchDraft, dlssPreset: e.target.value })
+                    }
+                    className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface disabled:opacity-50"
+                  >
+                    <option value="auto">Auto (Default — M)</option>
+                    <option value="M">Preset M (Fast / 8 GB)</option>
+                    <option value="K">Preset K (Max Clarity)</option>
+                    <option value="J">Preset J (Legacy)</option>
+                  </select>
+                </label>
+              </Tooltip>
+
+              <Tooltip
+                className="block"
+                text={
+                  lang === 'ru'
+                    ? 'Генерация промежуточных кадров (LARP_FRAME_GENERATION): 2× для RTX 40+/FSR/Ditto, 3×–6× Multi-Frame Gen для RTX 50 Blackwell или MVFG. Если апскейлер был выключен, автоматически включит DLSS Native (DLAA), чтобы FG не простаивал с 0 кадров.'
+                    : 'Frame Generation multiplier (LARP_FRAME_GENERATION): 2× for RTX 40+/FSR/Ditto, 3×–6× MFG for RTX 50 Blackwell or MVFG. Auto-enables DLSS Native (DLAA) if upscaler was Off so FG never generates 0 frames.'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
                   <span>{t(lang, 'frameGen')}</span>
                   <select
                     value={launchDraft.frameGen}
-                    onChange={(e) => setLaunchDraft({ ...launchDraft, frameGen: e.target.value })}
+                    onChange={(e) => {
+                      const nextFg = e.target.value;
+                      if (nextFg !== 'off' && launchDraft.upscaler === 'off') {
+                        setLaunchDraft({
+                          ...launchDraft,
+                          frameGen: nextFg,
+                          upscaler: 'dlss',
+                          upscalerScale: 'native',
+                        });
+                      } else {
+                        setLaunchDraft({ ...launchDraft, frameGen: nextFg });
+                      }
+                    }}
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="off">Off</option>
                     <option value="2x">2× Frame Generation</option>
                     <option value="3x">3× Multi-Frame Gen</option>
                     <option value="4x">4× Multi-Frame Gen</option>
+                    <option value="5x">5× Multi-Frame Gen (RTX 50 / MVFG)</option>
+                    <option value="6x">6× Multi-Frame Gen (RTX 50 / MVFG)</option>
                   </select>
                 </label>
               </Tooltip>
@@ -840,8 +932,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Variable Rate Shading (LARP_VRS): Foveated сохраняет чёткий центр экрана и экономит до 15% GPU на краях кадра.'
-                    : 'Variable Rate Shading (LARP_VRS): Foveated keeps the center crisp while saving GPU along screen edges.'
+                    ? 'Variable Rate Shading (LARP_VRS): Foveated сохраняет чёткий центр (1×1) и экономит GPU по краям (2×2); 1×2 и 2×2 задают фиксированную сетку шейдинга.'
+                    : 'Variable Rate Shading (LARP_VRS): Foveated keeps the center 1×1 sharp while shading edges at 2×2; 1×2 and 2×2 apply fixed coarse rates.'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
@@ -852,8 +944,9 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="off">Off</option>
-                    <option value="foveated">Foveated (Center sharp, edges 2×2)</option>
-                    <option value="uniform">Uniform</option>
+                    <option value="foveated">Foveated (Center 1×1, edges 2×2)</option>
+                    <option value="1x2">1×2 (Horizontal half-rate)</option>
+                    <option value="2x2">2×2 (Quarter-rate shading)</option>
                   </select>
                 </label>
               </Tooltip>
@@ -876,6 +969,31 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     <option value="off">Off (100% Stock)</option>
                     <option value="balanced">Balanced</option>
                     <option value="turbo">Turbo (High FPS)</option>
+                  </select>
+                </label>
+              </Tooltip>
+
+              <Tooltip
+                className="block"
+                text={
+                  lang === 'ru'
+                    ? 'Удержание дальности детализации мира (LARP_LOD_SCALE): 0.75 снижает число HD-объектов и экономит CPU/VRAM. При активном профиле Balanced/Turbo рекомендуется оставить Default во избежание двойного снижения (< 0.35).'
+                    : 'World object detail distance hold (LARP_LOD_SCALE): 0.75 cuts HD drawables to save CPU/VRAM. Leave at Default when Scene Profile is Balanced/Turbo to avoid compounding below 0.35.'
+                }
+              >
+                <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
+                  <span>{t(lang, 'lodScale')}</span>
+                  <select
+                    value={launchDraft.lodScale}
+                    onChange={(e) => setLaunchDraft({ ...launchDraft, lodScale: e.target.value })}
+                    className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
+                  >
+                    <option value="default">Default ({lang === 'ru' ? 'По профилю' : 'Title / Profile'})</option>
+                    <option value="0.5">0.5× ({lang === 'ru' ? 'Макс. FPS' : 'Max FPS'})</option>
+                    <option value="0.75">0.75× ({lang === 'ru' ? 'Оптимум 8 ГБ' : '8 GB Balanced'})</option>
+                    <option value="1">1.0× ({lang === 'ru' ? 'Сток консоли' : 'Stock Console'})</option>
+                    <option value="1.5">1.5× ({lang === 'ru' ? 'Дальше' : 'Extended'})</option>
+                    <option value="2">2.0× ({lang === 'ru' ? 'Максимум' : 'Ultra'})</option>
                   </select>
                 </label>
               </Tooltip>
@@ -1007,8 +1125,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Движок генерации кадров (DLSS / FSR) и бэкенд Streamline / Native.'
-                    : 'Frame generator engine (DLSS / FSR) and Streamline / Native backend.'
+                    ? 'Движок генерации кадров (LARP_FRAME_GENERATOR: DLSS / FSR / MVFG / Ditto) и бэкенд Streamline / NGX (передаётся через LARP_FG_BACKEND только для DLSS FG).'
+                    : 'Frame generator engine (LARP_FRAME_GENERATOR: DLSS / FSR / MVFG / Ditto) and Streamline / NGX backend (emitted via LARP_FG_BACKEND for DLSS FG only).'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
@@ -1023,23 +1141,27 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                       className="px-2 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-xs text-on-surface disabled:opacity-50"
                     >
                       <option value="dlss">DLSS FG</option>
-                      <option value="fsr">FSR FG</option>
+                      <option value="fsr">FSR FG (2×)</option>
+                      <option value="mvfg">MVFG (up to 6×)</option>
+                      <option value="ditto">Ditto FG (2×)</option>
                     </select>
                     <select
                       value={launchDraft.fgBackend}
-                      disabled={launchDraft.frameGen === 'off'}
+                      disabled={
+                        launchDraft.frameGen === 'off' || launchDraft.frameGenerator !== 'dlss'
+                      }
                       onChange={(e) => setLaunchDraft({ ...launchDraft, fgBackend: e.target.value })}
                       className="px-2 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-xs text-on-surface disabled:opacity-50"
                     >
                       <option value="streamline">Streamline</option>
-                      <option value="native">Native</option>
+                      <option value="ngx">NGX (Native)</option>
                     </select>
                   </div>
                 </label>
               </Tooltip>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-2">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2">
               <Tooltip
                 className="block"
                 text={
@@ -1065,8 +1187,29 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Записывает диагностический профиль загрузки CPU-потоков в лог для поиска узких мест.'
-                    : 'Writes per-thread CPU timing stats into the launch log for performance profiling.'
+                    ? 'Приостанавливает фоновую компиляцию Compute PSO во время активного 3D-геймплея (LARP_TRICKLE_PAUSE_3D=1), чтобы не занимать ядра CPU и VRAM в игре.'
+                    : 'Pauses background Compute PSO trickle during active 3D gameplay (LARP_TRICKLE_PAUSE_3D=1) so it does not consume CPU cores or VRAM in-game.'
+                }
+              >
+                <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2 text-xs">
+                  <span className="text-on-surface font-medium">{t(lang, 'tricklePause3d')}</span>
+                  <input
+                    type="checkbox"
+                    checked={launchDraft.tricklePause3d}
+                    onChange={(e) =>
+                      setLaunchDraft({ ...launchDraft, tricklePause3d: e.target.checked })
+                    }
+                    className="accent-primary w-4 h-4 shrink-0"
+                  />
+                </label>
+              </Tooltip>
+
+              <Tooltip
+                className="block"
+                text={
+                  lang === 'ru'
+                    ? 'Логирование фризов [SPIKE] (> 65 мс) уже включено всегда с 0% потери FPS. Эта галочка включает LARP_CPU_PROFILE=1 (подетальный QPC-профилировщик каждого draw-вызова: ~3–5 мс/кадр нагрузки на CPU — включайте только для глубокой диагностики CPU).'
+                    : '[SPIKE] freeze logging (> 65 ms) is already enabled by default at 0% FPS cost. This toggle enables LARP_CPU_PROFILE=1 (per-draw QPC profiling: ~3–5 ms/frame CPU overhead — enable only for deep CPU profiling).'
                 }
               >
                 <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2 text-xs">
@@ -1095,6 +1238,69 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     checked={launchDraft.autoPackAfterCompile}
                     onChange={(e) =>
                       setLaunchDraft({ ...launchDraft, autoPackAfterCompile: e.target.checked })
+                    }
+                    className="accent-primary w-4 h-4 shrink-0"
+                  />
+                </label>
+              </Tooltip>
+
+              <Tooltip
+                className="block"
+                text={
+                  lang === 'ru'
+                    ? 'CPU-свёрточная реверберация звука (chad.dll). Выключение задаёт LARP_DSP_REVERB=0: передаёт сухой сигнал без FFT-нагрузки на E-ядра и устраняет треск звука при тяжёлом стриминге.'
+                    : 'CPU FFT convolution reverb (chad.dll). Turning OFF sets LARP_DSP_REVERB=0 to pass dry audio through, freeing E-cores and preventing audio crackle during heavy streaming.'
+                }
+              >
+                <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2 text-xs">
+                  <span className="text-on-surface font-medium">{t(lang, 'dspReverb')}</span>
+                  <input
+                    type="checkbox"
+                    checked={launchDraft.dspReverb}
+                    onChange={(e) =>
+                      setLaunchDraft({ ...launchDraft, dspReverb: e.target.checked })
+                    }
+                    className="accent-primary w-4 h-4 shrink-0"
+                  />
+                </label>
+              </Tooltip>
+
+              <Tooltip
+                className="block"
+                text={
+                  lang === 'ru'
+                    ? 'Задаёт LARP_NO_TEARING=1 в оконном без рамок режиме: устраняет пульсацию яркости / мерцание VRR на видеокартах RTX 50 Blackwell (#3161).'
+                    : 'Sets LARP_NO_TEARING=1 in borderless mode: eliminates whole-screen brightness pulsing / VRR flicker on RTX 50 Blackwell GPUs (#3161).'
+                }
+              >
+                <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2 text-xs">
+                  <span className="text-on-surface font-medium">{t(lang, 'noTearing')}</span>
+                  <input
+                    type="checkbox"
+                    checked={launchDraft.noTearing}
+                    onChange={(e) =>
+                      setLaunchDraft({ ...launchDraft, noTearing: e.target.checked })
+                    }
+                    className="accent-primary w-4 h-4 shrink-0"
+                  />
+                </label>
+              </Tooltip>
+
+              <Tooltip
+                className="block"
+                text={
+                  lang === 'ru'
+                    ? 'Если рядом с shader-replace присутствует папка shader-replace-fast, передаёт её через LARP_SHADER_REPLACE (fast-math для 50 fp16-безопасных замен: +3–7% FPS на GPU без пересборки shaders.pak).'
+                    : 'When a sibling shader-replace-fast folder exists beside shader-replace, passes it via LARP_SHADER_REPLACE (fast-math on 50 fp16-safe replacement shaders: +3–7% GPU FPS without touching shaders.pak).'
+                }
+              >
+                <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2 text-xs">
+                  <span className="text-on-surface font-medium">{t(lang, 'fastReplaceShaders')}</span>
+                  <input
+                    type="checkbox"
+                    checked={launchDraft.fastReplaceShaders}
+                    onChange={(e) =>
+                      setLaunchDraft({ ...launchDraft, fastReplaceShaders: e.target.checked })
                     }
                     className="accent-primary w-4 h-4 shrink-0"
                   />
@@ -1515,47 +1721,116 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
             </div>
 
             {/* NVIDIA Shader Heap */}
-            <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-headline text-sm font-semibold text-on-surface">
-                  {t(lang, 'nvProfileTitle')}
-                </h3>
-                {nvStatus && (
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold ${
-                      nvStatus.ok
-                        ? 'bg-success-container text-on-success-container'
-                        : 'bg-warning-container text-on-warning-container'
-                    }`}
+            {(() => {
+              const recMb =
+                nvStatus?.recommendedMb ??
+                ((diagnostics?.primaryGpu?.vramMib ?? 0) >= 11264 ? 2048 : 1024);
+              const isNotApplicable = nvStatus
+                ? nvStatus.statusKind === 'not_applicable' || nvStatus.isNvidia === false
+                : Boolean(
+                    diagnostics?.primaryGpu && diagnostics.primaryGpu.vendorId !== 0x10de
+                  );
+              const isUnavailable = Boolean(nvStatus && !isNotApplicable && !nvStatus.available);
+              const isOversized = nvStatus?.statusKind === 'oversized_for_vram';
+              const isPartial = nvStatus?.statusKind === 'partial_exe';
+              const isSuboptimal = nvStatus?.statusKind === 'suboptimal_low';
+              const statusHint = isNotApplicable
+                ? lang === 'ru'
+                  ? 'Видеокарта не NVIDIA — профиль буфера шейдеров NVIDIA не требуется.'
+                  : 'Non-NVIDIA GPU — NVIDIA shader heap profile is not required.'
+                : nvStatus
+                  ? isUnavailable
+                    ? lang === 'ru'
+                      ? 'Исполняемый файл порта не найден — укажите путь к бинарнику порта, чтобы проверить или настроить буфер шейдеров NVIDIA.'
+                      : 'Port executable not found — configure the port binary path first to inspect or apply the NVIDIA shader heap profile.'
+                    : nvStatus.ok
+                      ? lang === 'ru'
+                        ? `Оптимально для вашей видеокарты (${recMb} MiB).`
+                        : `Optimal for your GPU (${recMb} MiB).`
+                      : isOversized
+                        ? lang === 'ru'
+                          ? `Текущее значение ${nvStatus.currentMb ?? 2048} MiB избыточно для видеокарты 8–10 ГБ (лишний расход VRAM). Рекомендуется снизить до ${recMb} MiB.`
+                          : `Current ${nvStatus.currentMb ?? 2048} MiB is oversized for an 8–10 GB GPU (wastes VRAM). Lowering to ${recMb} MiB is recommended.`
+                        : isPartial
+                          ? lang === 'ru'
+                            ? `Профиль настроен только для другого exe, а активный бинарник порта работает с 512 MiB по умолчанию. Нажмите кнопку ниже, чтобы применить ${recMb} MiB.`
+                            : `Profile is only set for another exe; the active port binary is still at the 512 MiB default. Click below to apply ${recMb} MiB.`
+                          : isSuboptimal
+                            ? lang === 'ru'
+                              ? `Текущее значение ${nvStatus.currentMb ?? 1024} MiB меньше рекомендуемых ${recMb} MiB для видеокарт 12 ГБ+.`
+                              : `Current ${nvStatus.currentMb ?? 1024} MiB is below the ${recMb} MiB recommended for 12 GB+ GPUs.`
+                            : lang === 'ru'
+                              ? `Буфер шейдеров драйвера на стандартных 512 MiB — рекомендуется ${recMb} MiB для защиты от вылетов Device Lost.`
+                              : `Driver shader heap is at the 512 MiB default — ${recMb} MiB is recommended to prevent Device Lost crashes.`
+                  : null;
+              const applyLabel = isNotApplicable
+                ? lang === 'ru'
+                  ? 'Не требуется (не NVIDIA)'
+                  : 'Not required (non-NVIDIA)'
+                : isOversized
+                  ? lang === 'ru'
+                    ? `Снизить до ${recMb} MiB (Админ / UAC)`
+                    : `Lower to ${recMb} MiB (Admin / UAC)`
+                  : lang === 'ru'
+                    ? `Настроить ${recMb} MiB (Админ / UAC)`
+                    : `Apply ${recMb} MiB (Admin / UAC)`;
+              return (
+                <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-headline text-sm font-semibold text-on-surface">
+                      {t(lang, 'nvProfileTitle')}
+                    </h3>
+                    {(nvStatus || isNotApplicable) && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold ${
+                          isNotApplicable
+                            ? 'bg-surface-container border border-outline-variant text-on-surface-variant'
+                            : nvStatus?.ok
+                              ? 'bg-success-container text-on-success-container'
+                              : 'bg-warning-container text-on-warning-container'
+                        }`}
+                      >
+                        {isNotApplicable
+                          ? 'N/A'
+                          : nvStatus?.ok
+                            ? `OK (${nvStatus.currentMb ?? recMb} MiB)`
+                            : 'CHECK'}
+                      </span>
+                    )}
+                  </div>
+                  {statusHint && (
+                    <div className="text-xs text-on-surface-variant">{statusHint}</div>
+                  )}
+                  {nvStatus && (
+                    <pre className="p-2.5 rounded-lg bg-surface-container-low border border-outline-variant font-mono text-[11px] text-on-surface-variant whitespace-pre-wrap break-all">
+                      {nvStatus.rawOutput}
+                    </pre>
+                  )}
+                  <Tooltip
+                    className="block"
+                    text={
+                      isNotApplicable
+                        ? lang === 'ru'
+                          ? 'Настройка буфера шейдеров NVIDIA (0x001ABC0F) применяется только к видеокартам NVIDIA и не требуется для вашей видеокарты.'
+                          : 'NVIDIA shader heap setting (0x001ABC0F) only applies to NVIDIA GPUs and is not required for your GPU.'
+                        : lang === 'ru'
+                          ? `Настраивает буфер шейдеров драйвера NVIDIA (0x001ABC0F) на рекомендуемые ${recMb} MiB (1024 MiB для 8–10 ГБ, 2048 MiB для 12 ГБ+) через запрос прав администратора.`
+                          : `Sets NVIDIA driver shader heap (0x001ABC0F) to the recommended ${recMb} MiB (1024 MiB for 8–10 GB GPUs, 2048 MiB for 12 GB+) via UAC.`
+                    }
                   >
-                    {nvStatus.ok ? 'OK' : 'CHECK'}
-                  </span>
-                )}
-              </div>
-              {nvStatus && (
-                <pre className="p-2.5 rounded-lg bg-surface-container-low border border-outline-variant font-mono text-[11px] text-on-surface-variant whitespace-pre-wrap break-all">
-                  {nvStatus.rawOutput}
-                </pre>
-              )}
-              <Tooltip
-                className="block"
-                text={
-                  lang === 'ru'
-                    ? 'Увеличивает буфер шейдеров драйвера NVIDIA (0x001ABC0F) до 2048 MiB через запрос прав администратора — защищает от вылетов Device Lost.'
-                    : 'Raises NVIDIA driver shader heap (0x001ABC0F) to 2048 MiB via UAC to prevent Device Lost crashes.'
-                }
-              >
-                <button
-                  type="button"
-                  disabled={toolBusy !== null}
-                  onClick={() => void handleApplyNvProfile()}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-primary text-primary hover:bg-primary hover:text-on-primary text-xs font-semibold disabled:opacity-50"
-                >
-                  <Icon name="admin_panel_settings" size={16} />
-                  <span>{t(lang, 'nvApplyBtn')}</span>
-                </button>
-              </Tooltip>
-            </div>
+                    <button
+                      type="button"
+                      disabled={toolBusy !== null || isNotApplicable || isUnavailable}
+                      onClick={() => void handleApplyNvProfile(recMb)}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-primary text-primary hover:bg-primary hover:text-on-primary text-xs font-semibold disabled:opacity-50"
+                    >
+                      <Icon name="admin_panel_settings" size={16} />
+                      <span>{applyLabel}</span>
+                    </button>
+                  </Tooltip>
+                </div>
+              );
+            })()}
 
             {/* Zip Logs */}
             <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-col gap-2.5">

@@ -28,13 +28,15 @@
 //! (256 by default).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+
+use larp_core::fx::FxHashMap;
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
@@ -69,6 +71,9 @@ const INDEX_CHUNK_RECORDS: usize = 910;
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
+/// `FILE_FLAG_RANDOM_ACCESS`: avoids Windows Cache Manager sequential read-ahead
+/// thrashing RAM when jumping across `data.bin` cache records.
+const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
 
 /// Not opened yet, being read, serving, or failed to open (nothing served
 /// or stored).
@@ -100,38 +105,78 @@ static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
 static DATA_END: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Default)]
-struct KeyHasher(u64);
+type IndexMap = FxHashMap<Key, Loc>;
 
-impl Hasher for KeyHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        let mut h = self.0;
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^= h >> 33;
-        h
+/// Session-scoped atomic bitset (`Vec<AtomicU64>`, ~2.5 KiB for 20k entries)
+/// recording which `data.bin` entries have already passed full header + CRC32
+/// validation in this process.
+struct VerifiedBits {
+    words: RwLock<Vec<AtomicU64>>,
+    next_slot: AtomicU32,
+}
+
+impl VerifiedBits {
+    fn new() -> Self {
+        Self {
+            words: RwLock::new(Vec::new()),
+            next_slot: AtomicU32::new(0),
+        }
+    }
+
+    fn reset_for(&self, count: usize) {
+        let words = count.div_ceil(64);
+        let mut guard = self.words.write().unwrap_or_else(|e| e.into_inner());
+        *guard = (0..words).map(|_| AtomicU64::new(0)).collect();
+        self.next_slot.store(count as u32, Release);
+    }
+
+    fn alloc_slot(&self) -> u32 {
+        let slot = self.next_slot.fetch_add(1, Relaxed);
+        let word = (slot as usize) / 64;
+        if self.words.read().unwrap_or_else(|e| e.into_inner()).len() <= word {
+            let mut guard = self.words.write().unwrap_or_else(|e| e.into_inner());
+            while guard.len() <= word {
+                guard.push(AtomicU64::new(0));
+            }
+        }
+        slot
     }
 
     #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    fn is_verified(&self, slot: u32) -> bool {
+        if slot == u32::MAX {
+            return false;
+        }
+        let word = (slot as usize) / 64;
+        let bit = 1u64 << ((slot as usize) & 63);
+        let guard = self.words.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(word)
+            .is_some_and(|w| w.load(Acquire) & bit != 0)
     }
 
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    #[inline]
+    fn mark_verified(&self, slot: u32) {
+        if slot == u32::MAX {
+            return;
+        }
+        let word = (slot as usize) / 64;
+        let bit = 1u64 << ((slot as usize) & 63);
+        let guard = self.words.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = guard.get(word) {
+            w.fetch_or(bit, Release);
         }
     }
 }
-
-type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 
 struct Store {
     data: PathBuf,
     cap: u64,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
+    /// Per-entry session verification bits: set on first CRC32-validated read
+    /// so repeat hits read payload directly without redundant CRC32.
+    verified: VerifiedBits,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -142,6 +187,7 @@ impl Store {
             data: dir.join("data.bin"),
             cap,
             index: RwLock::new(IndexMap::default()),
+            verified: VerifiedBits::new(),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }
@@ -154,17 +200,24 @@ struct Loc {
     path_len: u32,
     len: u32,
     crc: u32,
+    /// Dense session slot in `Store::verified` (`u32::MAX` = always validate).
+    slot: u32,
 }
 
 impl Loc {
     fn record_len(&self) -> u64 {
         (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
     }
+
+    #[inline]
+    fn payload_offset(&self) -> u64 {
+        self.offset + (RECORD_HEAD + self.path_len as usize) as u64
+    }
 }
 
 struct Entry {
     key: Key,
-    path: Box<str>,
+    path: Arc<str>,
     bytes: Kept,
 }
 
@@ -315,6 +368,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 path_len: word(KEY + 8),
                 len: word(KEY + 12),
                 crc: word(KEY + 16),
+                slot: u32::MAX,
             };
             if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
                 || loc.offset < HEADER
@@ -350,6 +404,10 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         unindexed_data_bytes = data_len - data_end,
         "dstorage store: read"
     );
+    for (i, loc) in map.values_mut().enumerate() {
+        loc.slot = u32::try_from(i).unwrap_or(u32::MAX);
+    }
+    store.verified.reset_for(map.len());
     *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
     Ok(Files {
         data,
@@ -389,6 +447,7 @@ fn append_entry(
         path_len,
         len,
         crc: zlib_rs::crc32::crc32(0, bytes),
+        slot: store.verified.alloc_slot(),
     };
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
@@ -476,6 +535,7 @@ fn append_batch(
             path_len,
             len,
             crc: zlib_rs::crc32::crc32(0, bytes),
+            slot: store.verified.alloc_slot(),
         };
         if files.data_end.saturating_add(loc.record_len()) > store.cap {
             if !FULL.swap(true, Relaxed) {
@@ -589,7 +649,7 @@ fn write(store: &Store, mut files: Files) {
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
-    path: Box<str>,
+    path: Arc<str>,
     path_hash: u64,
     size: u64,
     time: u64,
@@ -598,7 +658,7 @@ pub(crate) struct FileId {
 impl FileId {
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        let path: Arc<str> = Arc::from(path.to_lowercase());
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
@@ -694,6 +754,7 @@ impl Reader {
             self.open = OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_RANDOM_ACCESS)
                 .open(path)
                 .ok()
                 .map(|file| (path.to_path_buf(), file));
@@ -767,12 +828,90 @@ impl Wanted<'_> {
         self.get_from(store)
     }
 
+    /// Reads the stored result directly into `dst` (for `Destination::Buffer`),
+    /// avoiding the scratch buffer copy and repeat CRC32 once the entry has
+    /// passed full validation in this session. Returns the bytes written.
+    pub(crate) fn get_into(&self, dst: &mut [u8]) -> Option<usize> {
+        if STATE.load(Acquire) != READY {
+            UNREADY.fetch_add(1, Relaxed);
+            return None;
+        }
+        let store = STORE.get()?;
+        self.get_into_from(store, dst)
+    }
+
+    fn get_into_from(&self, store: &Store, dst: &mut [u8]) -> Option<usize> {
+        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        };
+        if !check() && store.verified.is_verified(loc.slot) {
+            let n = (loc.len as usize).min(dst.len());
+            let outcome = READER.with(|cell| {
+                let mut reader = cell.borrow_mut();
+                let Some(file) = reader.file_for(&store.data) else {
+                    return Err(Unread::NoReader);
+                };
+                read_all_at(file, &mut dst[..n], loc.payload_offset()).map_err(|_| Unread::Bad)
+            });
+            return match outcome {
+                Ok(()) => {
+                    HITS.fetch_add(1, Relaxed);
+                    HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                    Some(n)
+                }
+                Err(Unread::NoReader) => {
+                    UNREADY.fetch_add(1, Relaxed);
+                    None
+                }
+                Err(Unread::Bad) => {
+                    self.evict_bad(store, loc);
+                    None
+                }
+            };
+        }
+        match self.read(store, loc) {
+            Ok(stored) => {
+                store.verified.mark_verified(loc.slot);
+                let bytes = stored.bytes();
+                let n = bytes.len().min(dst.len());
+                dst[..n].copy_from_slice(&bytes[..n]);
+                HITS.fetch_add(1, Relaxed);
+                HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                Some(n)
+            }
+            Err(Unread::NoReader) => {
+                UNREADY.fetch_add(1, Relaxed);
+                None
+            }
+            Err(Unread::Bad) => {
+                self.evict_bad(store, loc);
+                None
+            }
+        }
+    }
+
+    fn evict_bad(&self, store: &Store, loc: Loc) {
+        BAD.fetch_add(1, Relaxed);
+        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+        if index.get(&self.key) == Some(&loc) {
+            index.remove(&self.key);
+        }
+    }
+
     fn get_from(&self, store: &Store) -> Option<Stored> {
         let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
-        match self.read(store, loc) {
+        let read_res = if !check() && store.verified.is_verified(loc.slot) {
+            self.read_verified_payload(store, loc)
+        } else {
+            self.read(store, loc).inspect(|_| {
+                store.verified.mark_verified(loc.slot);
+            })
+        };
+        match read_res {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
@@ -783,13 +922,38 @@ impl Wanted<'_> {
                 None
             }
             Err(Unread::Bad) => {
-                BAD.fetch_add(1, Relaxed);
-                let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-                if index.get(&self.key) == Some(&loc) {
-                    index.remove(&self.key);
-                }
+                self.evict_bad(store, loc);
                 None
             }
+        }
+    }
+
+    /// Warm-hit read for an entry already validated in this session: reads only
+    /// the decoded payload bytes into the thread-local scratch buffer without
+    /// re-running CRC32.
+    fn read_verified_payload(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
+        let need = loc.len as usize;
+        let (mut record, read) = READER.with(|cell| {
+            let mut reader = cell.borrow_mut();
+            let mut record = std::mem::take(&mut reader.scratch);
+            let Some(file) = reader.file_for(&store.data) else {
+                reader.return_scratch(record);
+                return (Vec::new(), None);
+            };
+            if record.len() < need {
+                record.resize(need, 0);
+            }
+            let ok = read_all_at(file, &mut record[..need], loc.payload_offset()).is_ok();
+            (record, Some(ok))
+        });
+        let Some(read) = read else {
+            return Err(Unread::NoReader);
+        };
+        if read {
+            Ok(Stored { record, start: 0, end: need })
+        } else {
+            READER.with(|cell| cell.borrow_mut().return_scratch(std::mem::take(&mut record)));
+            Err(Unread::Bad)
         }
     }
 
@@ -964,7 +1128,7 @@ mod tests {
     }
 
     fn fake_file(path: &str) -> FileId {
-        let lower: Box<str> = path.to_lowercase().into();
+        let lower: Arc<str> = Arc::from(path.to_lowercase());
         FileId {
             path_hash: fnv(lower.as_bytes()),
             path: lower,
@@ -1117,6 +1281,7 @@ mod tests {
             path_len: file.path.len() as u32,
             len: payload.len() as u32,
             crc: zlib_rs::crc32::crc32(0, &payload),
+            slot: u32::MAX,
         };
         assert!(matches!(wanted.read(&store, dummy_loc), Err(Unread::NoReader)));
 
@@ -1153,6 +1318,51 @@ mod tests {
         assert!(w_a.get_from(&store).is_none());
         assert!(!store.index.read().unwrap().contains_key(&e_a.key));
         assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
+    }
+
+    #[test]
+    fn direct_get_into_verifies_first_read_then_skips_scratch_on_warm_hit() {
+        let dir = TempDir::new("direct-warm");
+        let store = Store::new(&dir.0, 16 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("G:\\data\\direct.rpf");
+
+        let payload: Vec<u8> = (0..8192u32).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+        let corrupt_payload = vec![0x44u8; 2048];
+        let e_ok = make_entry(&file, 0x1000, payload.clone());
+        let e_bad = make_entry(&file, 0x3000, corrupt_payload);
+        let mut write_buf = Vec::new();
+        append_entry(&store, &mut files, &e_ok, &mut write_buf).expect("write ok");
+        append_entry(&store, &mut files, &e_bad, &mut write_buf).expect("write bad");
+
+        // Corrupt `e_bad` before its first read: `get_into_from` must catch and evict it.
+        let loc_bad = store.index.read().unwrap()[&e_bad.key];
+        write_all_at(&files.data, &[0x99], loc_bad.payload_offset()).expect("corrupt bad");
+        let w_bad = Wanted { key: e_bad.key, file: &file };
+        let mut dst_bad = vec![0u8; 2048];
+        assert!(w_bad.get_into_from(&store, &mut dst_bad).is_none());
+        assert!(!store.index.read().unwrap().contains_key(&e_bad.key));
+
+        // First read of `e_ok` runs full header + CRC32 validation and sets verified bit.
+        let loc_ok = store.index.read().unwrap()[&e_ok.key];
+        assert!(!store.verified.is_verified(loc_ok.slot));
+        let w_ok = Wanted { key: e_ok.key, file: &file };
+        let mut dst = vec![0u8; payload.len()];
+        assert_eq!(w_ok.get_into_from(&store, &mut dst), Some(payload.len()));
+        assert_eq!(dst, payload);
+        assert!(store.verified.is_verified(loc_ok.slot));
+
+        // Drop TLS scratch buffer and verify the second warm hit reads straight into `dst`
+        // without allocating any scratch buffer.
+        READER.with(|c| {
+            let mut r = c.borrow_mut();
+            r.scratch = Vec::new();
+        });
+        dst.fill(0);
+        assert_eq!(w_ok.get_into_from(&store, &mut dst), Some(payload.len()));
+        assert_eq!(dst, payload);
+        let scratch_cap = READER.with(|c| c.borrow().scratch.capacity());
+        assert_eq!(scratch_cap, 0, "warm direct read must not touch scratch buffer");
     }
 
     #[test]
@@ -1277,7 +1487,7 @@ mod tests {
             let dir_old = TempDir::new(&format!("bench-old-{label}"));
             let store_old = Store::new(&dir_old.0, 256 << 20);
             let mut files_old = load(&store_old, &dir_old.0).expect("load old");
-            let mut old_index: HashMap<u64, Loc> = HashMap::new();
+            let mut old_index: std::collections::HashMap<u64, Loc> = std::collections::HashMap::new();
             let t2 = Instant::now();
             for i in 0..count {
                 let key = fake_key(&file, (i as u64 + 1) * 0x10000, chunk.len() as u32);
@@ -1287,6 +1497,7 @@ mod tests {
                     path_len: file.path.len() as u32,
                     len: chunk.len() as u32,
                     crc: zlib_rs::crc32::crc32(0, &chunk),
+                    slot: u32::MAX,
                 };
                 let mut head = Vec::with_capacity(RECORD_HEAD + file.path.len());
                 head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());

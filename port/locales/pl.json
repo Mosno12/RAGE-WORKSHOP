@@ -5,7 +5,8 @@
         "pl-PL"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Napraw jednorazowo w PowerShell uruchomionym jako administrator: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Napraw jednorazowo w PowerShell uruchomionym jako administrator: {0} nv-profile --mb {1}",
+        "advisor.nv_heap_oversized": "[advisor] Sterta shaderów NVIDIA ma {0} MiB na karcie {1} MiB; dla kart 8–10 GB zalecane jest {2} MiB.",
         "advisor.nv_heap_warn": "[advisor] Sterta shaderów NVIDIA ma domyślne 512 MiB (może powodować awarie 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[advisor] Pamięć RAM działa z prędkością {0} MT/s (znamionowa {1} MT/s — XMP/EXPO w BIOS-ie wygląda na wyłączone).",
         "controls.about.keyboard_driving": "Po włączeniu W/S sterują gazem i hamulcem w samochodach, łodziach i motocyklach. Wymaga ponownego uruchomienia gry.",
@@ -44,11 +45,12 @@
         "look.foot.reset_default": "Przywróć domyślne",
         "look.foot.select": "Wybierz",
         "look.foot.switch_tab": "Zmień kartę",
-        "look.heap.about": "Pamięć sterownika na skompilowane shadery. Przy domyślnych 512 MiB gra może się zatrzymać z błędem utraty urządzenia; 1024 lub 2048 MiB temu zapobiega.",
+        "look.heap.about": "Pamięć sterownika na skompilowane shadery. Przy domyślnych 512 MiB gra może się zatrzymać z błędem utraty urządzenia; użyj 1024 MiB dla kart 8–10 GB lub 2048 MiB dla 12 GB+.",
         "look.heap.admin": "Zmiana wymaga uprawnień administratora Windows i działa od następnego uruchomienia.",
         "look.heap.asked": "Ustawiono: {0}. Uruchom grę ponownie, aby zastosować.",
         "look.heap.driver_default": "wartość domyślna sterownika",
         "look.heap.label": "Sterta shaderów NVIDIA",
+        "look.heap.recommended": "Zalecane dla twojego GPU: {0}.",
         "look.heap.refused": "Nie zmieniono: nie przyznano uprawnień administratora.",
         "look.heap.unknown": "Nie odczytano: żaden sterownik NVIDIA nie odpowiedział.",
         "look.intensity.medium": "Średnia",

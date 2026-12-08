@@ -106,45 +106,8 @@ impl Live {
 
 const SHARDS: usize = 16;
 
-#[derive(Default)]
-struct FxHash(u64);
-
-impl std::hash::Hasher for FxHash {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        let mut h = self.0;
-        while bytes.len() >= 8 {
-            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            let w = u64::from(u32::from_ne_bytes(bytes[..4].try_into().unwrap()));
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-            bytes = &bytes[4..];
-        }
-        for &b in bytes {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
-    }
-}
-
-type FastBuildHasher = std::hash::BuildHasherDefault<FxHash>;
-type TrackMap = std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6], FastBuildHasher>;
-type ShadowViewMap = std::collections::HashMap<(usize, usize, usize), usize, FastBuildHasher>;
+type TrackMap = larp_core::fx::FxHashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>;
+type ShadowViewMap = larp_core::fx::FxHashMap<(usize, usize, usize), usize>;
 
 #[inline]
 fn track_shard(entry: usize) -> usize {

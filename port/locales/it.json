@@ -6,7 +6,8 @@
         "it-CH"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Correggilo una volta da un PowerShell come amministratore: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Correggilo una volta da un PowerShell come amministratore: {0} nv-profile --mb {1}",
+        "advisor.nv_heap_oversized": "[advisor] La memoria shader NVIDIA è a {0} MiB su una GPU da {1} MiB; si consigliano {2} MiB per schede da 8–10 GB.",
         "advisor.nv_heap_warn": "[advisor] La memoria shader di NVIDIA è al valore predefinito di 512 MiB (può causare crash 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[advisor] La RAM del desktop funziona a {0} MT/s (nominali {1} MT/s: XMP/EXPO sembra disattivato nel BIOS).",
         "controls.about.keyboard_driving": "Quando è attivo, W/S controllano acceleratore e freno in auto, barche e moto. Richiede il riavvio del gioco.",
@@ -45,11 +46,12 @@
         "look.foot.reset_default": "Ripristina predefinito",
         "look.foot.select": "Seleziona",
         "look.foot.switch_tab": "Cambia scheda",
-        "look.heap.about": "La memoria del driver per gli shader compilati. Al valore predefinito di 512 MiB il gioco può bloccarsi con un dispositivo perso; con 1024 o 2048 MiB si evita.",
+        "look.heap.about": "La memoria del driver per gli shader compilati. Al valore predefinito di 512 MiB il gioco può bloccarsi con un dispositivo perso; usa 1024 MiB su GPU da 8–10 GB o 2048 MiB su 12 GB+.",
         "look.heap.admin": "Cambiarla richiede i diritti di amministratore a Windows e ha effetto al prossimo avvio.",
         "look.heap.asked": "Richiesto: {0}. Riavvia il gioco per usarlo.",
         "look.heap.driver_default": "predefinito del driver",
         "look.heap.label": "Memoria shader NVIDIA",
+        "look.heap.recommended": "Consigliato per la tua GPU: {0}.",
         "look.heap.refused": "Non modificato: i diritti di amministratore non sono stati concessi.",
         "look.heap.unknown": "Non letto: nessun driver NVIDIA ha risposto.",
         "look.intensity.medium": "Media",

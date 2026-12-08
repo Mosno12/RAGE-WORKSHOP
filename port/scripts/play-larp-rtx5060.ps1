@@ -96,7 +96,7 @@ if ([string]::IsNullOrWhiteSpace($Game)) {
 
 $root = Split-Path -Parent $PSScriptRoot
 $profDir = Join-Path $root ("target\{0}" -f $BuildProfile)
-$larpExe = Join-Path $profDir 'larp.exe'
+$larpExe = Join-Path $profDir 'rage-workshop-port.exe'
 $gameExe = Join-Path $Game 'game_scarlett_master.exe'
 
 if (-not (Test-Path -LiteralPath $gameExe)) {
@@ -355,7 +355,7 @@ if ($Controls -eq 'mnk') {
     $env:LARP_CONTROLS = 'pad'
 }
 
-# 2) Runtime DLL & shader-replace directories beside target\<profile>\larp.exe
+# 2) Runtime DLL & shader-replace directories beside target\<profile>\rage-workshop-port.exe
 $fsrDir     = Join-Path $profDir 'fsr'
 $dlssDir    = Join-Path $profDir 'dlss'
 $replaceDir = Join-Path $root 'target\shader-replace'
