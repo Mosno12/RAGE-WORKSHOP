@@ -1,51 +1,92 @@
-# RAGE Workshop — GTA 6 PC Launcher
+<div align="center">
 
-**RAGE Workshop** is a native, locked-down Windows desktop launcher for GTA VI PC compatibility ports, built with **Tauri v2 (Rust)**, **React 19**, **TypeScript**, and **Tailwind CSS v4**.
+# RAGE Workshop — GTA 6 PC Port & Launcher
 
-Repository: <https://github.com/Mosno12/RAGE-WORKSHOP>
+**🇬🇧 English** &nbsp;|&nbsp; **🇷🇺 [Русская версия (README.ru.md)](README.ru.md)**
+
+*An optimized GTA VI PC compatibility port (`rage-workshop-port.exe`) paired with a locked-down native Windows desktop launcher (`rage-workshop-launcher.exe`) built with Tauri v2, Rust, React 19, and Tailwind CSS v4.*
+
+</div>
 
 ---
 
-## Features / Возможности
+## Why RAGE Workshop Is Better Than Stock `larpcity/larp`
 
-- **Native Frameless Desktop App / Нативное окно лаунчера**
-  - Custom draggable titlebar with Minimize / Maximize / Close controls; Edge WebView2 context menu, browser hotkeys (`F5`, `Ctrl+R`, `Ctrl+P`, `F12`, zoom), drag-navigation, and UI text selection are completely locked down.
-  - Three themes (`Vice Light`, `Oceanic Teal`, `Night Studio` dark mode), instant **RU / EN** switch, and hover tooltips explaining every parameter.
-- **Strictly 2 Official Ports with Isolated Storage / 2 официальных порта с раздельным хранилищем**
-  - **RAGE Workshop** (`Mosno12/RAGE-WORKSHOP`, `rage-workshop-port.exe`, DX12) and **LarpCity (`larpcity/larp`)**.
-  - Each port keeps completely isolated `data\` (saves, `settings.xml`, `settings.ini`), `cache\` (shaders & pipelines), `logs\`, and `mods\`.
-  - **Smart `-FULL` / `-UPDATE` Lifecycle**: first install automatically downloads `*-windows-FULL.zip` (with DLLs/DLSS/FSR/shaders) and auto-configures `game-dir.txt`; subsequent updates overlay lightweight `*-windows-UPDATE.zip` preserving user configs.
-  - **1-Click Complete Uninstall**: wipe a managed port (`ports\larp\` or `ports\rage-workshop\`) cleanly in one confirmation.
-  - **Mandatory Updates & Launcher Self-Update**: enforces GitHub release updates with SHA-256 verification and automatic `rage-workshop-launcher.exe` self-replacement (offline launch allowed when GitHub is unreachable).
-- **Mods & 1-Click VISE Installer / Моды и установка VISE**
-  - Featured **VISE (VI Script Extender — `letilav0/VISE`)** 1-click install, update, and clean uninstall beside the active port binary (preserving `vise.ini`, backing up `xinput1_4.dll`).
-  - `.asi` / `.dll` mod manager with `.disabled` toggle, SHA-256 inspector, and `.zip` installation.
-- **Configs, Presets & Maintenance / Конфиги, пресеты и утилиты**
-  - Xbox Series S / Series X switcher, 7 launch presets, VRAM-adaptive `--stream-budget`, DLSS/FSR/XeSS, Frame Generation, Reflex, VRS, `mnk`/`pad`.
-  - Real `settings.xml` visual editor (with `.bak` backup & restore), comment-preserving `settings.ini` (F10) editor, `pack-cache`, NVIDIA 2048 MiB (`nv-profile --mb 2048` UAC), `zip-logs`, and live log viewer.
-- **Saves & 1-Click 100% Save / Сохранения и 100% сейв**
-  - 1-click **100% Story Save** installer (`assets/GTA6_saves_100.zip`) with automatic pre-install safety backup, plus full `.zip` backup/restore/import.
+**RAGE Workshop** builds on the open-source `larp` foundation (`v1.2.4`+) and adds **60+ targeted engine, memory, shader, and UX upgrades** across `larp-gpu`, `larp-shader`, replacement shaders, and a dedicated native Windows launcher.
+
+### Side-by-Side Comparison
+
+| Capability | Stock `larpcity/larp` | **RAGE Workshop** |
+| :--- | :--- | :--- |
+| **8 GB VRAM Stability (Driving / Police)** | Prone to VRAM overcommit death-spirals (~7 FPS / 160 ms stalls) on 8 GB GPUs | **Zero-thrash VRAM engine** (`cardmem`, `heaps`, `texheap`, `ownedslab`, `pager`, `residency`) + VRAM-adaptive `--stream-budget` |
+| **CPU / GPU Submission Overhead** | Standard single-path descriptor & list submission | **Lock-free view/table fast-paths**, draw fast-path, state dedup, empty/untouched list skipping, tiled shadow cache, 4 MB inline upload path |
+| **Hybrid CPU Scheduling (P-cores + E-cores)** | Basic thread scheduling | **Hybrid-aware pinning**: simulation & GPU submit (`highest`) on P-cores; driver, low-prio & Compute PSO warm-up on E-cores |
+| **Shader & Visual Artifacts** | Black-square NaN/sky/volumetric glitches on specific shaders | **58 audited HLSL/DXIL shader replacements** + `larp-shader` compiler fixes eliminating black squares |
+| **First-Launch Shader Compilation** | Manual multi-step console launch + manual `larp pack-cache` | **Automatic First-Launch detection** + background blob-only Compute PSO trickle + **automatic `pack-cache` on exit** (safe-guarded against empty packs) |
+| **NVIDIA 2048 MiB Shader Heap Fix** | Manual Administrator terminal command | **1-click UAC setup** (`nv-profile --mb 2048`) directly inside the launcher |
+| **User Interface** | `.bat` scripts + manual `game-dir.txt` & `.ini` editing | **Native frameless desktop app** (no browser menus/selection), 3 themes, RU/EN i18n, hover tooltips on every option |
+| **Port Switching (`RAGE Workshop` ↔ `larp`)** | Manual folder juggling & cache conflicts | **Strictly 2 official ports** with **100% isolated `data\` & `cache\`**, auto `game-dir.txt`, `-FULL` / `-UPDATE` GitHub installs & 1-click complete uninstall |
+| **Mods (VISE & `.asi`/`.dll`)** | Manual zip extraction & `xinput1_4.dll` backups | **1-click VISE (`letilav0/VISE`) install/update/uninstall** + `.asi`/`.dll` manager with `.disabled` toggle & SHA-256 inspector |
+| **Saves & 100% Save** | Manual folder copying | **1-click 100% Story Save installer** + full `.zip` backup/restore with mandatory pre-overwrite safety backup |
+| **Updates** | Manual GitHub download & extraction | **Mandatory SHA-256 verified updates**, fast `-UPDATE.zip` patches, and `rage-workshop-launcher.exe` self-update (offline play allowed) |
+
+---
+
+### Deep Dive: Engine Improvements in `rage-workshop-port.exe`
+
+1. **Zero-Thrash 8 GB VRAM & Texture Streaming (`cardmem.rs`, `heaps.rs`, `texheap.rs`, `ownedslab.rs`, `pager.rs`, `residency.rs`, `mips.rs`)**
+   - Hardened physical VRAM residency budgets, mip clamping, and kept-RAM texture pooling (`LARP_KEPT_MAX_MB=512`) so fast high-speed driving and police chases no longer push 8 GB GPUs into PCIe paging death-spirals (`7 FPS / 160 ms`).
+   - Automatic GPU VRAM detection in the launcher picks safe `--stream-budget` ceilings per hardware tier (e.g. `3648 MB` native / `3520 MB` with Frame Gen on 8 GB cards; unrestricted on 12 GB+ GPUs).
+2. **CPU & DX12 Command Submission Fast-Paths (`host.rs`, `list.rs`, `shadow.rs`, `barriers.rs`, `sparse.rs`)**
+   - Enabled by default through the launcher:
+     - `LARP_OPT_FAST_TABLE_BUILD=1`, `LARP_OPT_FAST_MAKE_FROM=1`, `LARP_OPT_LOCKFREE_VIEWS=1`, `LARP_OPT_SPARSE_FAST_PENDING=1`
+     - `LARP_OPT_DRAW_FASTPATH=1`, `LARP_OPT_STATE_DEDUP=1`, `LARP_OPT_SKIP_EMPTY_LISTS=1`, `LARP_OPT_SKIP_UNTOUCHED_LISTS=1`
+     - `LARP_OPT_SHADOW_CACHE=1` (tiled shadow caching) and `LARP_INLINE_COPY_MAX_KB=4096`
+     - `LARP_CORES=fast`, `LARP_BG_ECORES=1`, `LARP_PIN_DRIVER_ECORES=1`, `LARP_LOWPRIO_ECORES=1`, `LARP_FRAME_PRIORITY=highest`, `LARP_SUBRENDER_WORKERS=5`
+3. **Background Compute PSO Warm-Up & Shader Fixes (`pipeline/created.rs`, `pipeline/make.rs`, `larp-shader`, `shaders/replace`)**
+   - `LARP_TRICKLE_COMPUTE=1` warms Compute PSOs in the background on E-cores without stalling 3D rendering frames.
+   - 58 audited HLSL/DXIL shader replacements and `larp-shader` bitcode/LDS fixes eliminate black-square sky and volumetric corruption while preserving 100% stock console visuals in `Native1080Stock`.
+4. **Curated Ready-to-Play Presets**
+   - **Native 1080p (Stock)** — 100% original console visuals, zero cuts, zero-thrash VRAM
+   - **DLSS Quality (No FG)** — crisp upscaling + Reflex (`+35–55%` base FPS headroom)
+   - **FSR 3.1 Turbo (Universal)** — smooth gameplay on NVIDIA, AMD, and Intel GPUs with Foveated VRS
+   - **Native 1080p Turbo** — sharp native TAA + Foveated VRS + Turbo scene pass profile
+   - **DLSS Quality + MFG 3×** / **DLSS Perf + MFG 4× Max** — Streamline Multi-Frame Generation + Reflex Boost for RTX 40/50
+   - **Xbox Series S / Xbox Series X** instant switcher in the top launch bar
+
+---
+
+## First-Launch Experience (Automatic Shader Compilation)
+
+When a new user launches GTA 6 for the first time with an empty cache:
+
+1. Open **`rage-workshop-launcher.exe`** and complete the 3-step Setup Wizard (pick your GTA 6 folder, download **RAGE Workshop (`-FULL.zip`)** in 1 click if not installed, and optionally choose a custom storage drive for saves & caches).
+2. *(NVIDIA GPUs)* Click **Configure 2048 MiB (Admin / UAC)** once in **Configs → Tools & Logs** to eliminate driver shader-heap `Device Lost` crashes.
+3. Click **Launch GTA 6**. The launcher detects that `shaders.pak` is not packed yet, enables **First-Launch Shader Compilation**, compiles all shaders/pipelines on the first run, and **automatically executes `pack-cache` when you exit the game** (packing loose files into fast `shaders.pak` and `blobs.pak` — safely skipping packing if the game closed before compiling).
+4. Every subsequent launch starts in seconds with zero manual terminal commands.
 
 ---
 
 ## Release Artifact Standard (`Mosno12/RAGE-WORKSHOP`)
 
-Every GitHub Release `vX.Y.Z` follows the unified **FULL / UPDATE** convention:
+Every official GitHub Release `vX.Y.Z` ships with verified checksums:
 
-1. `rage-workshop-launcher.exe` — standalone launcher & self-update target
-2. `rage-workshop-port-vX.Y.Z-windows-FULL.zip` — complete first-install port bundle (`bin/rage-workshop-port.exe`, `D3D12`, `dlss`, `fsr`, `shader-replace`, `controls.ini`)
-3. `rage-workshop-port-vX.Y.Z-windows-UPDATE.zip` — lightweight patch (`bin/rage-workshop-port.exe`, `shader-replace`)
-4. `SHA256SUMS.txt` — SHA-256 checksums verified automatically by the launcher
+- `rage-workshop-launcher.exe` — standalone launcher & automatic self-update target
+- `rage-workshop-port-vX.Y.Z-windows-FULL.zip` — complete first-install port bundle (`bin/rage-workshop-port.exe`, `D3D12`, `dlss`, `fsr`, `shader-replace`, `controls.ini`)
+- `rage-workshop-port-vX.Y.Z-windows-UPDATE.zip` — lightweight patch (`bin/rage-workshop-port.exe`, `shader-replace`) preserving user configs
+- `SHA256SUMS.txt` — SHA-256 digests verified automatically by the launcher
 
-Package a full release locally:
+Package locally:
 
 ```powershell
 .\scripts\package-release.ps1 -Version v1.0.0 -PortRoot D:\work\larp
 ```
 
-Pushing a Git tag `v*` automatically builds and publishes `rage-workshop-launcher.exe` via `.github/workflows/release.yml`.
+Pushing a tag `v*` automatically builds and publishes `rage-workshop-launcher.exe` via `.github/workflows/release.yml`.
 
-## Build from Source / Сборка из исходников
+## Build Launcher From Source
+
+- **Requirements**: Windows 10/11 (x64) with Edge WebView2 Runtime, Node.js 20+, Rust stable MSVC toolchain.
 
 ```bash
 npm install
@@ -54,6 +95,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 npx tauri build --no-bundle
 ```
 
-## License
+## Legal & License
 
-MIT — see [LICENSE](LICENSE).
+- **RAGE Workshop** does not distribute copyrighted game files or assets. You must own a legal copy of the game.
+- Released under the **MIT License** — see [LICENSE](LICENSE).

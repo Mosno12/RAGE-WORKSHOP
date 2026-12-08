@@ -18,7 +18,7 @@ use crate::config::{
 use crate::diagnostics::query_gpus;
 use crate::models::{
     CacheStatus, LaunchOptions, LauncherConfig, LogFileInfo, NvProfileStatus, PortProfile,
-    ProcessStatus,
+    ProcessStatus, TaskProgressEvent,
 };
 
 #[derive(Default)]
@@ -127,6 +127,7 @@ pub fn build_launch_spec(
     env.insert("LARP_OPT_SKIP_UNTOUCHED_LISTS".into(), "1".into());
     env.insert("LARP_OPT_STATE_DEDUP".into(), "1".into());
     env.insert("LARP_OPT_SHADOW_CACHE".into(), "1".into());
+    env.insert("LARP_OPT_DRAW_FASTPATH".into(), "1".into());
 
     if !opts.frame_priority.is_empty() {
         env.insert("LARP_FRAME_PRIORITY".into(), opts.frame_priority.clone());
@@ -334,11 +335,21 @@ pub fn launch_game(
         });
     }
 
-    // Watch child exit and optionally auto-pack cache after FirstLaunchCompile
-    let auto_pack =
-        cfg.launch_options.preset_id == "FirstLaunchCompile" && cfg.launch_options.auto_pack_after_compile;
+    // Watch child exit and automatically pack compiled shaders/pipelines on first launch
+    // (or whenever significant new loose shaders accumulated) — never packing an empty cache.
+    let pre_cache = get_cache_status(cfg);
+    let is_first_compile =
+        pre_cache.shaders_pak_bytes < 64 || cfg.launch_options.preset_id == "FirstLaunchCompile";
+    if is_first_compile {
+        let _ = app.emit(
+            "game-log",
+            "[RAGE Workshop] First-launch shader compilation active: shaders & pipelines will compile on this run and auto-pack into shaders.pak / blobs.pak on exit.".to_string(),
+        );
+    }
+    let auto_pack_enabled = is_first_compile || cfg.launch_options.auto_pack_after_compile;
     let exe_for_pack = port_exe.clone();
     let pack_env = storage_env_pairs(cfg);
+    let cfg_after = cfg.clone();
     let state_w = state.clone();
     let app_w = app.clone();
     thread::spawn(move || {
@@ -362,11 +373,71 @@ pub fn launch_game(
             };
             if let Some(code) = exited {
                 let _ = app_w.emit("game-exited", serde_json::json!({ "pid": pid, "code": code }));
-                if auto_pack {
-                    let _ = app_w.emit("game-log", "[RAGE Workshop] Running post-compile pack-cache...".to_string());
-                    if let Ok(out) = run_larp_subcommand(&exe_for_pack, &["pack-cache"], &pack_env) {
-                        for line in out.lines() {
-                            let _ = app_w.emit("game-log", line.to_string());
+                if auto_pack_enabled {
+                    let post_cache = get_cache_status(&cfg_after);
+                    let has_loose = post_cache.loose_shader_files > 0 || post_cache.loose_blob_files > 0;
+                    let enough_for_incremental =
+                        post_cache.loose_shader_files >= 50 || post_cache.loose_blob_files >= 50;
+                    if (is_first_compile && has_loose) || (!is_first_compile && enough_for_incremental) {
+                        let _ = app_w.emit(
+                            "game-log",
+                            format!(
+                                "[RAGE Workshop] Auto-packing compiled cache ({} shaders, {} blobs)...",
+                                post_cache.loose_shader_files, post_cache.loose_blob_files
+                            ),
+                        );
+                        let _ = app_w.emit(
+                            "task-progress",
+                            TaskProgressEvent {
+                                task_id: "pack-auto".into(),
+                                phase: "packing".into(),
+                                percent: 25.0,
+                                message: "Packing compiled shaders & pipelines into shaders.pak / blobs.pak...".into(),
+                                speed_mb_s: None,
+                                done: false,
+                                error: None,
+                            },
+                        );
+                        match run_larp_subcommand(&exe_for_pack, &["pack-cache"], &pack_env) {
+                            Ok(out) => {
+                                for line in out.lines() {
+                                    let _ = app_w.emit("game-log", line.to_string());
+                                }
+                                let _ = app_w.emit(
+                                    "task-progress",
+                                    TaskProgressEvent {
+                                        task_id: "pack-auto".into(),
+                                        phase: "done".into(),
+                                        percent: 100.0,
+                                        message: "Shader cache packed".into(),
+                                        speed_mb_s: None,
+                                        done: true,
+                                        error: None,
+                                    },
+                                );
+                                let _ = app_w.emit(
+                                    "cache-packed",
+                                    serde_json::json!({ "ok": true, "message": "Shader & pipeline cache packed into shaders.pak / blobs.pak" }),
+                                );
+                            }
+                            Err(err) => {
+                                let _ = app_w.emit(
+                                    "task-progress",
+                                    TaskProgressEvent {
+                                        task_id: "pack-auto".into(),
+                                        phase: "error".into(),
+                                        percent: 100.0,
+                                        message: err.clone(),
+                                        speed_mb_s: None,
+                                        done: true,
+                                        error: Some(err.clone()),
+                                    },
+                                );
+                                let _ = app_w.emit(
+                                    "cache-packed",
+                                    serde_json::json!({ "ok": false, "message": err }),
+                                );
+                            }
                         }
                     }
                 }

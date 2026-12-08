@@ -1,5 +1,6 @@
 import React from 'react';
 import type {
+  CacheStatus,
   ConsoleModel,
   GithubCheckResponse,
   LauncherConfig,
@@ -19,6 +20,7 @@ interface HeaderBarProps {
   config: LauncherConfig;
   activePort: PortProfile | undefined;
   activePortDisk: PortDiskStatus | undefined;
+  cacheStatus: CacheStatus | null;
   presets: LaunchPresetInfo[];
   processStatus: ProcessStatus;
   githubCheck: GithubCheckResponse | null;
@@ -40,6 +42,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   config,
   activePort,
   activePortDisk,
+  cacheStatus,
   presets,
   processStatus,
   githubCheck,
@@ -208,6 +211,26 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               <span>{ghLabel}</span>
             </button>
           </Tooltip>
+
+          {/* First-Launch Auto Shader Compile Indicator */}
+          {portInstalled && cacheStatus && cacheStatus.shadersPakBytes < 64 && (
+            <Tooltip
+              text={
+                lang === 'ru'
+                  ? 'Кэш шейдеров ещё не собран: при первом запуске GTA 6 скомпилирует все шейдеры и пайплайны под вашу GPU, а после выхода лаунчер автоматически упакует их в shaders.pak / blobs.pak для быстрых следующих стартов.'
+                  : 'Shader cache not packed yet: on your first launch GTA 6 will compile shaders & pipelines for your GPU, and RAGE Workshop will automatically run pack-cache on exit so subsequent launches start fast.'
+              }
+            >
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-secondary-container text-on-secondary-container border border-secondary/35 text-xs font-semibold">
+                <Icon name="auto_awesome" size={14} />
+                <span>
+                  {lang === 'ru'
+                    ? 'Первый запуск: авто-компиляция кэша'
+                    : 'First run: auto shader compile'}
+                </span>
+              </span>
+            </Tooltip>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">

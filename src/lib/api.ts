@@ -126,6 +126,8 @@ export const api = {
     listen<string>('game-log', (e) => cb(e.payload)),
   onGameExited: (cb: (payload: { pid: number; code: number }) => void): Promise<UnlistenFn> =>
     listen<{ pid: number; code: number }>('game-exited', (e) => cb(e.payload)),
+  onCachePacked: (cb: (payload: { ok: boolean; message: string }) => void): Promise<UnlistenFn> =>
+    listen<{ ok: boolean; message: string }>('cache-packed', (e) => cb(e.payload)),
 };
 
 export function formatBytes(bytes: number): string {

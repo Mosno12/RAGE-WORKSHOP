@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  CacheStatus,
   ConsoleModel,
   GithubCheckResponse,
   IntegrityReport,
@@ -31,6 +32,7 @@ import { GithubTab } from './views/GithubTab';
 export const App: React.FC = () => {
   const [config, setConfig] = useState<LauncherConfig | null>(null);
   const [portsDisk, setPortsDisk] = useState<PortDiskStatus[]>([]);
+  const [cacheStatus, setCacheStatus] = useState<CacheStatus | null>(null);
   const [presets, setPresets] = useState<LaunchPresetInfo[]>([]);
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
@@ -87,8 +89,9 @@ export const App: React.FC = () => {
 
   const refreshDiskStatus = useCallback(async () => {
     try {
-      const disk = await api.getPortsDiskStatus();
+      const [disk, cache] = await Promise.all([api.getPortsDiskStatus(), api.getCacheStatus()]);
       setPortsDisk(disk);
+      setCacheStatus(cache);
     } catch {
       // non-fatal
     }
@@ -122,17 +125,19 @@ export const App: React.FC = () => {
     let active = true;
     void (async () => {
       try {
-        const [cfg, pr, proc, disk] = await Promise.all([
+        const [cfg, pr, proc, disk, cache] = await Promise.all([
           api.getConfig(),
           api.getPresets(),
           api.getProcessStatus(),
           api.getPortsDiskStatus(),
+          api.getCacheStatus(),
         ]);
         if (!active) return;
         setConfig(cfg);
         setPresets(pr);
         setProcessStatus(proc);
         setPortsDisk(disk);
+        setCacheStatus(cache);
         setShowWizard(!cfg.onboardingCompleted);
 
         void loadDiagnostics();
@@ -171,14 +176,20 @@ export const App: React.FC = () => {
       const u3 = await api.onGameExited(({ pid, code }) => {
         setProcessStatus((prev) => ({ ...prev, running: false, pid: null }));
         notify('info', `GTA 6 (PID ${pid}) exited with code ${code}`);
+        void refreshDiskStatus();
+      });
+      const u4 = await api.onCachePacked(({ ok, message }) => {
+        notify(ok ? 'success' : 'warning', message);
+        void refreshDiskStatus();
       });
 
       if (cancelled) {
         u1();
         u2();
         u3();
+        u4();
       } else {
-        unlisteners.push(u1, u2, u3);
+        unlisteners.push(u1, u2, u3, u4);
       }
     })();
 
@@ -186,7 +197,7 @@ export const App: React.FC = () => {
       cancelled = true;
       for (const u of unlisteners) u();
     };
-  }, [notify]);
+  }, [notify, refreshDiskStatus]);
 
   const persistConfig = useCallback(
     async (next: LauncherConfig) => {
@@ -452,6 +463,7 @@ export const App: React.FC = () => {
               config={config}
               activePort={activePort}
               activePortDisk={activePortDisk}
+              cacheStatus={cacheStatus}
               presets={presets}
               processStatus={processStatus}
               githubCheck={githubCheck}
