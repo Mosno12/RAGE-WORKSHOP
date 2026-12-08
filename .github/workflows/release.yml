@@ -1,9 +1,6 @@
 name: Build & Publish RAGE Workshop Release
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -47,20 +44,20 @@ jobs:
       - name: Build Tauri release binary
         run: npx tauri build --no-bundle
 
-      - name: Stage release launcher & SHA256SUMS.txt
+      - name: Stage release launcher & launcher SHA-256
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path release-artifacts -Force | Out-Null
           Copy-Item "src-tauri/target/release/rage-workshop.exe" "release-artifacts/rage-workshop-launcher.exe" -Force
           $hash = (Get-FileHash "release-artifacts/rage-workshop-launcher.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  rage-workshop-launcher.exe`n" | Out-File -FilePath "release-artifacts/SHA256SUMS.txt" -Encoding utf8NoBOM -NoNewline
+          "$hash  rage-workshop-launcher.exe`n" | Out-File -FilePath "release-artifacts/rage-workshop-launcher.sha256" -Encoding utf8NoBOM -NoNewline
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          name: RAGE Workshop ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          tag_name: ${{ inputs.tag }}
+          name: RAGE Workshop ${{ inputs.tag }}
           generate_release_notes: true
           files: |
             release-artifacts/rage-workshop-launcher.exe
-            release-artifacts/SHA256SUMS.txt
+            release-artifacts/rage-workshop-launcher.sha256

@@ -79,20 +79,26 @@
 Локальная упаковка релиза:
 
 ```powershell
-.\scripts\package-release.ps1 -Version v1.0.0 -PortRoot D:\work\larp
+.\scripts\package-release.ps1 -Version v1.0.0
 ```
 
-При пуше тега `v*` GitHub Actions (`.github/workflows/release.yml`) автоматически собирает и публикует `rage-workshop-launcher.exe`.
+При необходимости `.github/workflows/release.yml` можно запустить вручную (`workflow_dispatch`) для облачной сборки `rage-workshop-launcher.exe`.
 
-## Сборка лаунчера из исходников
+## Сборка из исходников (лаунчер и порт)
+
+В этом репозитории находятся и исходники **лаунчера RAGE Workshop** (в корне), и полный исходный код **порта RAGE Workshop** (Rust + HLSL) в папке [`port/`](port/).
 
 - **Требования**: Windows 10/11 (x64) с Edge WebView2 Runtime, Node.js 20+, Rust stable (MSVC).
 
 ```bash
+# Сборка лаунчера
 npm install
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml
 npx tauri build --no-bundle
+
+# Сборка порта RAGE Workshop (rage-workshop-port.exe)
+cargo build --release --manifest-path port/Cargo.toml --bin rage-workshop-port
 ```
 
 ## Правовая информация и лицензия

@@ -79,20 +79,26 @@ Every official GitHub Release `vX.Y.Z` ships with verified checksums:
 Package locally:
 
 ```powershell
-.\scripts\package-release.ps1 -Version v1.0.0 -PortRoot D:\work\larp
+.\scripts\package-release.ps1 -Version v1.0.0
 ```
 
-Pushing a tag `v*` automatically builds and publishes `rage-workshop-launcher.exe` via `.github/workflows/release.yml`.
+You can also trigger `.github/workflows/release.yml` manually (`workflow_dispatch`) to build `rage-workshop-launcher.exe` in GitHub Actions.
 
-## Build Launcher From Source
+## Build From Source (Launcher & Port)
+
+This repository contains both the **RAGE Workshop Launcher** (repository root) and the full **RAGE Workshop Port** Rust/HLSL source code in [`port/`](port/).
 
 - **Requirements**: Windows 10/11 (x64) with Edge WebView2 Runtime, Node.js 20+, Rust stable MSVC toolchain.
 
 ```bash
+# Build launcher
 npm install
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml
 npx tauri build --no-bundle
+
+# Build RAGE Workshop port runtime (rage-workshop-port.exe)
+cargo build --release --manifest-path port/Cargo.toml --bin rage-workshop-port
 ```
 
 ## Legal & License

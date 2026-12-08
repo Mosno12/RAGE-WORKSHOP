@@ -1,0 +1,2 @@
+# Lifted lossless optimization of b8ca32a6899b87fb.pixel; preserves BYTES_IN_HEAP (HEAP_VIEW_SLOT) handling
+bytes-in-heap

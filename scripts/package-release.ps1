@@ -1,10 +1,19 @@
 param(
     [string]$Version = "v1.0.0",
-    [string]$PortRoot = "D:\work\larp",
+    [string]$PortRoot = "",
     [string]$OutDir = "D:\work\rage-workshop\dist-release"
 )
 
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($PortRoot)) {
+    $LocalPort = Join-Path (Split-Path -Parent $PSScriptRoot) "port"
+    if (Test-Path -LiteralPath (Join-Path $LocalPort "target\release\rage-workshop-port.exe")) {
+        $PortRoot = $LocalPort
+    } else {
+        $PortRoot = "D:\work\larp"
+    }
+}
 
 $LauncherExe = "D:\work\rage-workshop\src-tauri\target\release\rage-workshop.exe"
 $PortExe = Join-Path $PortRoot "target\release\rage-workshop-port.exe"

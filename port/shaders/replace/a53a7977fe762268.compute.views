@@ -1,0 +1,3 @@
+# Lifted lossless optimization of a53a7977fe762268.compute; preserves BYTES_IN_HEAP (HEAP_VIEW_SLOT) handling
+bytes-in-heap
+half-views

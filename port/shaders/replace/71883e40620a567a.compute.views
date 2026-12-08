@@ -1,0 +1,2 @@
+# Lifted lossless optimization of 71883e40620a567a.compute; preserves BYTES_IN_HEAP (HEAP_VIEW_SLOT) handling
+bytes-in-heap
