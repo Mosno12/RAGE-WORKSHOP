@@ -16,6 +16,7 @@ import type {
   ToastItem,
 } from './types';
 import { api, newTaskId } from './lib/api';
+import { adjustBudgetForConsole, applyPresetToOptions } from './lib/presets';
 import { t } from './i18n/translations';
 import { TitleBar } from './components/TitleBar';
 import { ToastContainer } from './components/ToastContainer';
@@ -28,6 +29,8 @@ import { PortsTab } from './views/PortsTab';
 import { ConfigsTab } from './views/ConfigsTab';
 import { SavesTab } from './views/SavesTab';
 import { GithubTab } from './views/GithubTab';
+
+export { adjustBudgetForConsole, applyPresetToOptions };
 
 export const App: React.FC = () => {
   const [config, setConfig] = useState<LauncherConfig | null>(null);
@@ -43,6 +46,7 @@ export const App: React.FC = () => {
     presetId: null,
     logFile: null,
     startedAt: null,
+    compileMode: false,
   });
 
   const [activeTab, setActiveTab] = useState<TabId>('mods');
@@ -57,15 +61,26 @@ export const App: React.FC = () => {
   const [checkingIntegrity, setCheckingIntegrity] = useState(false);
 
   const [globalTask, setGlobalTask] = useState<TaskProgressEvent | null>(null);
+  const [compileProgress, setCompileProgress] = useState<TaskProgressEvent | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<TaskProgressEvent | null>(null);
   const [scanProgress, setScanProgress] = useState<TaskProgressEvent | null>(null);
   const [modProgress, setModProgress] = useState<TaskProgressEvent | null>(null);
   const [viseProgress, setViseProgress] = useState<TaskProgressEvent | null>(null);
+  const [ruDubProgress, setRuDubProgress] = useState<TaskProgressEvent | null>(null);
   const [saveProgress, setSaveProgress] = useState<TaskProgressEvent | null>(null);
 
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const startupCheckedRef = useRef(false);
+  const pendingSaveRef = useRef<Promise<void>>(Promise.resolve());
+  const saveSeqRef = useRef(0);
+  const configRef = useRef<LauncherConfig | null>(null);
+  const flushLaunchDraftRef = useRef<(() => void) | null>(null);
+  const lastCompileDoneRef = useRef<{ at: number; message: string } | null>(null);
+
+  const registerFlushLaunchDraft = useCallback((fn: (() => void) | null) => {
+    flushLaunchDraftRef.current = fn;
+  }, []);
 
   const notify = useCallback((kind: ToastItem['kind'], message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -89,9 +104,14 @@ export const App: React.FC = () => {
 
   const refreshDiskStatus = useCallback(async () => {
     try {
-      const [disk, cache] = await Promise.all([api.getPortsDiskStatus(), api.getCacheStatus()]);
+      const [disk, cache, pr] = await Promise.all([
+        api.getPortsDiskStatus(),
+        api.getCacheStatus(),
+        api.getPresets(),
+      ]);
       setPortsDisk(disk);
       setCacheStatus(cache);
+      setPresets(pr);
     } catch {
       // non-fatal
     }
@@ -136,6 +156,7 @@ export const App: React.FC = () => {
           api.getCacheStatus(),
         ]);
         if (!active) return;
+        configRef.current = cfg;
         setConfig(cfg);
         setPresets(pr);
         setProcessStatus(proc);
@@ -163,11 +184,30 @@ export const App: React.FC = () => {
 
     void (async () => {
       const u1 = await api.onTaskProgress((ev) => {
+        if (ev.taskId === 'compile-all') {
+          setCompileProgress(ev);
+          if (ev.done) {
+            lastCompileDoneRef.current = {
+              at: Date.now(),
+              message: ev.error || ev.message,
+            };
+            void refreshDiskStatus();
+            if (ev.error) {
+              notify('error', ev.error);
+            } else if (ev.phase === 'done') {
+              notify('success', ev.message);
+            } else if (ev.phase === 'cancelled') {
+              notify('info', ev.message);
+            }
+          }
+          return;
+        }
         setGlobalTask(ev.done ? null : ev);
         if (ev.taskId.startsWith('gh-') || ev.taskId.startsWith('port-')) setDownloadProgress(ev);
         if (ev.taskId.startsWith('scan-')) setScanProgress(ev);
         if (ev.taskId.startsWith('mod-')) setModProgress(ev);
         if (ev.taskId.startsWith('vise-')) setViseProgress(ev);
+        if (ev.taskId.startsWith('rudub-')) setRuDubProgress(ev);
         if (ev.taskId.startsWith('save-')) setSaveProgress(ev);
       });
       const u2 = await api.onGameLog((line) => {
@@ -177,12 +217,18 @@ export const App: React.FC = () => {
         });
       });
       const u3 = await api.onGameExited(({ pid, code }) => {
-        setProcessStatus((prev) => ({ ...prev, running: false, pid: null }));
+        setProcessStatus((prev) => ({ ...prev, running: false, pid: null, compileMode: false }));
         notify('info', `GTA 6 (PID ${pid}) exited with code ${code}`);
         void refreshDiskStatus();
       });
       const u4 = await api.onCachePacked(({ ok, message }) => {
-        notify(ok ? 'success' : 'warning', message);
+        const recentCompile = lastCompileDoneRef.current;
+        const isDuplicateOfCompile =
+          recentCompile !== null &&
+          (Date.now() - recentCompile.at < 3000 || recentCompile.message === message);
+        if (!isDuplicateOfCompile) {
+          notify(ok ? 'success' : 'warning', message);
+        }
         void refreshDiskStatus();
       });
 
@@ -204,17 +250,28 @@ export const App: React.FC = () => {
 
   const persistConfig = useCallback(
     async (next: LauncherConfig) => {
+      configRef.current = next;
       setConfig(next);
-      try {
-        const saved = await api.saveConfig(next);
-        setConfig(saved);
-        if (saved.onboardingCompleted) {
-          setShowWizard(false);
-        }
-        await refreshDiskStatus();
-      } catch (err) {
-        notify('error', String(err));
-      }
+      const seq = ++saveSeqRef.current;
+      const run = pendingSaveRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            const saved = await api.saveConfig(next);
+            if (seq === saveSeqRef.current) {
+              configRef.current = saved;
+              setConfig(saved);
+              if (saved.onboardingCompleted) {
+                setShowWizard(false);
+              }
+              await refreshDiskStatus();
+            }
+          } catch (err) {
+            notify('error', String(err));
+          }
+        });
+      pendingSaveRef.current = run;
+      await run;
     },
     [notify, refreshDiskStatus]
   );
@@ -229,60 +286,163 @@ export const App: React.FC = () => {
     [portsDisk, activePort]
   );
 
+  const primaryGpuVramMib = diagnostics?.primaryGpu?.vramMib ?? 0;
+
   const handleToggleTheme = () => {
-    if (!config) return;
-    const nextTheme: ThemeMode = config.theme === 'dark' ? 'light' : 'dark';
+    const current = configRef.current ?? config;
+    if (!current) return;
+    const nextTheme: ThemeMode = current.theme === 'dark' ? 'light' : 'dark';
     const nextSkin: SkinId =
       nextTheme === 'dark'
         ? 'vice-night'
-        : config.skin === 'vice-night'
+        : current.skin === 'vice-night'
           ? 'vice-light'
-          : config.skin;
-    void persistConfig({ ...config, theme: nextTheme, skin: nextSkin });
+          : current.skin;
+    void persistConfig({ ...current, theme: nextTheme, skin: nextSkin });
   };
 
   const handleToggleLang = () => {
-    if (!config) return;
-    void persistConfig({ ...config, language: config.language === 'ru' ? 'en' : 'ru' });
+    const current = configRef.current ?? config;
+    if (!current) return;
+    void persistConfig({ ...current, language: current.language === 'ru' ? 'en' : 'ru' });
   };
 
   const handleChangeConsole = (consoleModel: ConsoleModel) => {
-    if (!config) return;
+    if (!configRef.current && !config) return;
+    flushLaunchDraftRef.current?.();
+    const latest = configRef.current ?? config;
+    if (!latest) return;
+    const nextBudget = adjustBudgetForConsole(
+      latest.launchOptions.streamBudgetMb,
+      consoleModel,
+      latest.launchOptions.frameGen,
+      latest.launchOptions.resolution,
+      primaryGpuVramMib
+    );
     void persistConfig({
-      ...config,
-      launchOptions: { ...config.launchOptions, console: consoleModel },
+      ...latest,
+      launchOptions: {
+        ...latest.launchOptions,
+        console: consoleModel,
+        streamBudgetMb: nextBudget,
+      },
     });
   };
 
   const handleSelectPreset = (presetId: string) => {
-    if (!config) return;
     const preset = presets.find((p) => p.id === presetId);
     if (!preset) return;
+    flushLaunchDraftRef.current?.();
+    const latest = configRef.current ?? config;
+    if (!latest) return;
+    const nextOptions = applyPresetToOptions(latest.launchOptions, preset, primaryGpuVramMib);
     void persistConfig({
-      ...config,
-      launchOptions: {
-        ...preset.options,
-        console: config.launchOptions.console,
-        controls: config.launchOptions.controls,
-      },
+      ...latest,
+      launchOptions: nextOptions,
     });
     notify(
       'info',
-      config.language === 'ru'
+      latest.language === 'ru'
         ? `Выбран пресет: ${preset.nameRu}`
         : `Selected preset: ${preset.nameEn}`
     );
   };
 
-  const handleLaunch = async () => {
-    if (!config) return;
+  const handleToggleDevLog = useCallback(
+    (forceValue?: boolean) => {
+      flushLaunchDraftRef.current?.();
+      const latest = configRef.current;
+      if (!latest) return;
+      const nextDevLog =
+        typeof forceValue === 'boolean' ? forceValue : !latest.launchOptions.devLog;
+      void persistConfig({
+        ...latest,
+        launchOptions: {
+          ...latest.launchOptions,
+          devLog: nextDevLog,
+        },
+      });
+      notify(
+        nextDevLog ? 'info' : 'success',
+        latest.language === 'ru'
+          ? nextDevLog
+            ? 'Dev Log включён — логи и телеметрия будут записываться при запуске'
+            : 'Dev Log выключен — 0 накладных расходов на логирование'
+          : nextDevLog
+            ? 'Dev Log enabled — logs and telemetry will be recorded on launch'
+            : 'Dev Log disabled — zero logging overhead'
+      );
+    },
+    [notify, persistConfig]
+  );
+
+  const handleCompileAllShaders = async () => {
+    const current = configRef.current ?? config;
+    if (!current) return;
     try {
+      flushLaunchDraftRef.current?.();
+      await pendingSaveRef.current;
+      const latest = configRef.current ?? current;
+      setLiveLogs([]);
+      setCompileProgress({
+        taskId: 'compile-all',
+        phase: 'compiling',
+        percent: 0,
+        message:
+          latest.language === 'ru'
+            ? 'Запуск компиляции шейдеров (Пакет 1)...'
+            : 'Starting shader compilation (Batch 1)...',
+        speedMbS: null,
+        done: false,
+        error: null,
+      });
+      const status = await api.compileAllShaders();
+      setProcessStatus(status);
+      notify(
+        'info',
+        latest.language === 'ru'
+          ? `Компиляция шейдеров запущена (PID ${status.pid})`
+          : `Shader compilation started (PID ${status.pid})`
+      );
+    } catch (err) {
+      setCompileProgress(null);
+      notify('error', String(err));
+    }
+  };
+
+  const handleCancelShaderCompile = async () => {
+    const current = configRef.current ?? config;
+    if (!current) return;
+    try {
+      const status = await api.cancelShaderCompile();
+      setProcessStatus(status);
+      notify(
+        'info',
+        current.language === 'ru' ? 'Компиляция шейдеров отменена' : 'Shader compilation cancelled'
+      );
+    } catch (err) {
+      notify('error', String(err));
+    }
+  };
+
+  const handleLaunch = async () => {
+    const current = configRef.current ?? config;
+    if (!current) return;
+    try {
+      flushLaunchDraftRef.current?.();
+      await pendingSaveRef.current;
+      const latest = configRef.current ?? current;
+      const activePreset = presets.find((p) => p.id === latest.launchOptions.presetId);
+      if (activePreset?.isCompileProfile) {
+        await handleCompileAllShaders();
+        return;
+      }
       setLiveLogs([]);
       const status = await api.launchGame();
       setProcessStatus(status);
       notify(
         'success',
-        config.language === 'ru'
+        latest.language === 'ru'
           ? `GTA 6 запущена (PID ${status.pid})`
           : `GTA 6 launched (PID ${status.pid})`
       );
@@ -292,11 +452,12 @@ export const App: React.FC = () => {
   };
 
   const handleStop = async () => {
-    if (!config) return;
+    const current = configRef.current ?? config;
+    if (!current) return;
     try {
       await api.stopGame();
-      setProcessStatus((prev) => ({ ...prev, running: false, pid: null }));
-      notify('info', config.language === 'ru' ? 'Процесс остановлен' : 'Process stopped');
+      setProcessStatus((prev) => ({ ...prev, running: false, pid: null, compileMode: false }));
+      notify('info', current.language === 'ru' ? 'Процесс остановлен' : 'Process stopped');
     } catch (err) {
       notify('error', String(err));
     }
@@ -320,6 +481,7 @@ export const App: React.FC = () => {
     setForcingUpdate(true);
     try {
       const updated = await api.installOrUpdatePort(portId, newTaskId('port'), targetTag);
+      configRef.current = updated;
       setConfig(updated);
       await refreshDiskStatus();
       await checkGithub();
@@ -350,6 +512,7 @@ export const App: React.FC = () => {
         { ...target, channel },
         portId === config.activePortId
       );
+      configRef.current = updated;
       setConfig(updated);
       if (portId === updated.activePortId) {
         await checkGithub(target.githubRepo, channel);
@@ -369,6 +532,7 @@ export const App: React.FC = () => {
     if (!config) return;
     try {
       const updated = await api.uninstallPort(portId);
+      configRef.current = updated;
       setConfig(updated);
       await refreshDiskStatus();
       await checkGithub();
@@ -411,6 +575,7 @@ export const App: React.FC = () => {
         taskId: newTaskId('gh'),
       });
       const fresh = await api.getConfig();
+      configRef.current = fresh;
       setConfig(fresh);
       await refreshDiskStatus();
       const shaText =
@@ -500,6 +665,7 @@ export const App: React.FC = () => {
               ghLoading={ghLoading}
               installingPortId={installingPortId}
               globalTask={globalTask}
+              compileProgress={compileProgress}
               activeTab={activeTab}
               checkingIntegrity={checkingIntegrity}
               onSelectTab={setActiveTab}
@@ -507,6 +673,10 @@ export const App: React.FC = () => {
               onSelectPreset={handleSelectPreset}
               onLaunch={() => void handleLaunch()}
               onStop={() => void handleStop()}
+              onCompileAllShaders={() => void handleCompileAllShaders()}
+              onCancelShaderCompile={() => void handleCancelShaderCompile()}
+              onDismissCompileProgress={() => setCompileProgress(null)}
+              onToggleDevLog={() => handleToggleDevLog()}
               onInstallActivePort={() =>
                 activePort ? void handleInstallOrUpdatePort(activePort.id) : undefined
               }
@@ -517,8 +687,12 @@ export const App: React.FC = () => {
               {activeTab === 'mods' && (
                 <ModsTab
                   lang={config.language}
+                  config={config}
                   installProgress={modProgress}
                   viseProgress={viseProgress}
+                  ruDubProgress={ruDubProgress}
+                  gameRunning={processStatus.running}
+                  onUpdateConfig={persistConfig}
                   onNotify={notify}
                 />
               )}
@@ -530,6 +704,7 @@ export const App: React.FC = () => {
                   installingPortId={installingPortId}
                   portTaskProgress={downloadProgress}
                   onConfigReplaced={(next) => {
+                    configRef.current = next;
                     setConfig(next);
                     void refreshDiskStatus();
                     void checkGithub();
@@ -546,9 +721,17 @@ export const App: React.FC = () => {
                   config={config}
                   presets={presets}
                   diagnostics={diagnostics}
+                  cacheStatus={cacheStatus}
+                  processStatus={processStatus}
+                  compileProgress={compileProgress}
                   liveLogs={liveLogs}
                   onClearLiveLogs={() => setLiveLogs([])}
                   onUpdateConfig={persistConfig}
+                  onCompileAllShaders={() => void handleCompileAllShaders()}
+                  onCancelShaderCompile={() => void handleCancelShaderCompile()}
+                  onDismissCompileProgress={() => setCompileProgress(null)}
+                  onToggleDevLog={(enabled) => handleToggleDevLog(enabled)}
+                  registerFlushLaunchDraft={registerFlushLaunchDraft}
                   onNotify={notify}
                 />
               )}

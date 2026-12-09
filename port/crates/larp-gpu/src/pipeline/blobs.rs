@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -77,6 +77,7 @@ pub(crate) struct WindowsIdentity {
     pub(crate) adapter: [u8; 32],
     pub(crate) driver: u64,
     pub(crate) pix: bool,
+    pub(crate) agility_sdk: u32,
 }
 
 static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
@@ -545,7 +546,15 @@ impl Store {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
                 let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+                let folder = if identity.agility_sdk > 0 {
+                    format!(
+                        "blobs-windows-v1-{adapter}-{:016x}-sdk{}-{mode}",
+                        identity.driver, identity.agility_sdk
+                    )
+                } else {
+                    format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)
+                };
+                Some(root.join(folder))
             }
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
@@ -571,6 +580,10 @@ impl Store {
         self.warmed_keys.read().unwrap_or_else(|e| e.into_inner()).contains(&k)
     }
 
+    fn warmed_count(&self) -> usize {
+        self.warmed_keys.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
@@ -589,6 +602,11 @@ impl Store {
 /// `blobs.pak` / loose file) already has a cached blob on disk.
 pub(crate) fn has_blob(key: &str) -> bool {
     store().is_some_and(|s| s.has_warmed_key(key) || s.on_disk(key))
+}
+
+/// Number of `Pending::key`s currently in `store.warmed_keys` (`0` if uninitialized).
+pub(crate) fn warmed_count() -> usize {
+    store().map_or(0, Store::warmed_count)
 }
 
 /// Records that `Pending::key` now has a valid blob for this build & driver,
@@ -1192,18 +1210,22 @@ fn pipeline_in<T>(
                     return Ok(pso);
                 }
                 Err(e) => {
-                    let first = {
+                    {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                        let first = refused.is_empty();
                         *refused.entry(e.code().0).or_default() += 1;
-                        first
-                    };
-                    if first {
+                    }
+                    static WARNED_REFUSAL: AtomicBool = AtomicBool::new(false);
+                    if !WARNED_REFUSAL.swap(true, Relaxed) {
+                        tracing::warn!(
+                            error = %e,
+                            "pipeline blobs: the host refused a cached blob (another driver, Agility SDK, adapter or \
+                             vkd3d-proton build, or a damaged blob), the pipeline is made without it and its entry \
+                             replaced; the counts line has them by code"
+                        );
+                    } else {
                         tracing::debug!(
                             error = %e,
-                            "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
-                             build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
-                             counts line has them by code"
+                            "pipeline blobs: the host refused a cached blob, rebuilding without it"
                         );
                     }
                     (format!("its blob refused: {e}"), true)
@@ -1686,7 +1708,7 @@ mod zero_copy_tests {
     #[test]
     fn warming_skips_compute_pipeline_already_on_disk() {
         let root = temp_dir("warm_compute");
-        let id = WindowsIdentity { adapter: [7u8; 32], driver: 42, pix: false };
+        let id = WindowsIdentity { adapter: [7u8; 32], driver: 42, pix: false, agility_sdk: 0 };
         let store = Store::new(&root, Scope::NativeWindows(Some(id)), RETAINED_MB_DEFAULT << 20);
         let key = "0123456789abcdef0123456789abcdef";
         let payload = b"compute-pso-blob-bytes";

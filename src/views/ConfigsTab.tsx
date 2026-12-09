@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CacheStatus,
   IniEntry,
@@ -7,62 +7,91 @@ import type {
   LaunchPresetInfo,
   LogFileInfo,
   NvProfileStatus,
+  ProcessStatus,
   SettingsIniDoc,
   SettingsXmlDoc,
   SystemDiagnostics,
+  TaskProgressEvent,
   XmlParam,
 } from '../types';
 import { api, formatBytes, formatDate } from '../lib/api';
+import {
+  adjustBudgetForConsole,
+  applyPresetToOptions,
+  getCompilePhaseLabel,
+  PRESET_CATEGORIES,
+} from '../lib/presets';
 import { t } from '../i18n/translations';
 import { Icon } from '../components/Icon';
+import { ProgressBar } from '../components/ProgressBar';
 import { Tooltip } from '../components/Tooltip';
 
 interface ConfigsTabProps {
   config: LauncherConfig;
   presets: LaunchPresetInfo[];
   diagnostics: SystemDiagnostics | null;
+  cacheStatus: CacheStatus | null;
+  processStatus: ProcessStatus;
+  compileProgress: TaskProgressEvent | null;
   liveLogs: string[];
   onClearLiveLogs: () => void;
   onUpdateConfig: (next: LauncherConfig) => Promise<void>;
+  onCompileAllShaders: () => void;
+  onCancelShaderCompile: () => void;
+  onDismissCompileProgress: () => void;
+  onToggleDevLog: (enabled: boolean) => void;
+  registerFlushLaunchDraft?: (fn: (() => void) | null) => void;
   onNotify: (kind: 'info' | 'success' | 'warning' | 'error', msg: string) => void;
 }
 
 type SubTab = 'launch' | 'xml' | 'ini' | 'tools';
 
+const RESOLUTION_OPTIONS: { value: string; label: string }[] = [
+  { value: '1280x720', label: '1280×720' },
+  { value: '1664x936', label: '1664×936' },
+  { value: '1920x1080', label: '1920×1080' },
+  { value: '2560x1440', label: '2560×1440' },
+  { value: '3440x1440', label: '3440×1440 (21:9 UW)' },
+  { value: '3840x2160', label: '3840×2160 (4K)' },
+  { value: '5120x1440', label: '5120×1440 (32:9 SUW)' },
+];
+
+const XML_PROFILES = ['stock', 'low', 'medium', 'high', 'ultra'] as const;
+
 const KEY_XML_KEYS = new Set([
-  'lodScale',
   'grassLod',
+  'smallCullThreshold',
   'rtDynamicShadows',
   'rtLODLightShadows',
-  'rtAmbientOcclusion',
-  'rtReflections',
-  'rayTracedReflections',
-  'asyncComputeEnabled',
-  'vrsEnabled',
+  'shadowLongShadows',
+  'shadowParticleShadows',
+  'ssroSampleCount',
+  'waterReflectionResX',
   'waterReflectionSSR',
-  'manualMipBias',
+  'directionalScreenSpaceShadowQuality',
+  'worldHeightShadowQuality',
+  'treeTessellationEnabled',
   'maxTexUpgradesPerFrame',
-  'trafficDensity',
-  'pedDensity',
+  'vehicleHDCount',
 ]);
 
 const XML_META: Record<string, { ru: string; en: string; tipRu: string; tipEn: string }> = {
-  lodScale: {
-    ru: 'Масштаб детализации (LOD)',
-    en: 'LOD Scale',
-    tipRu: 'Дальность прорисовки геометрии зданий и объектов. Снижение (0.6–0.85) уменьшает нагрузку на CPU и число вызовов отрисовки.',
-    tipEn: 'Geometry detail distance multiplier. Lowering (0.6–0.85) reduces CPU draw calls.',
-  },
   grassLod: {
     ru: 'Дальность травы (Grass LOD)',
     en: 'Grass LOD',
-    tipRu: 'Дальность и плотность растительности. Понижение ощутимо повышает FPS на природе и в парках.',
-    tipEn: 'Foliage distance & density. Lowering boosts FPS around vegetation.',
+    tipRu: 'Дальность и плотность растительности. Понижение (0.45–0.65) ощутимо повышает FPS на природе и в парках.',
+    tipEn: 'Foliage distance & density. Lowering (0.45–0.65) boosts FPS around vegetation.',
+  },
+  smallCullThreshold: {
+    ru: 'Отсечение мелких объектов (Small Cull)',
+    en: 'Small Cull Threshold',
+    tipRu: 'Порог отсечения мелкого декора на расстоянии. Более высокие значения (1.2–1.5) снижают число draw-вызовов CPU.',
+    tipEn: 'Distance culling threshold for tiny props. Higher values (1.2–1.5) cut CPU draw calls.',
   },
   rtDynamicShadows: {
     ru: 'RT динамические тени',
     en: 'RT Dynamic Shadows',
-    tipRu: 'Трассировка лучей для динамических теней. Отключение значительно снижает нагрузку на GPU и VRAM.',
+    tipRu: 'Трассировка лучей для динамических теней. Отключение заметно снижает нагрузку на GPU и VRAM.',
     tipEn: 'Ray-traced dynamic shadows. Disabling noticeably frees GPU & VRAM.',
   },
   rtLODLightShadows: {
@@ -71,11 +100,77 @@ const XML_META: Record<string, { ru: string; en: string; tipRu: string; tipEn: s
     tipRu: 'Тени с трассировкой лучей от удалённых фонарей и фар. Отключение ускоряет ночные сцены.',
     tipEn: 'Ray-traced shadows from distant lights. Disabling improves night FPS.',
   },
-  rtAmbientOcclusion: {
-    ru: 'RT фоновое затенение (RTAO)',
-    en: 'RT Ambient Occlusion',
-    tipRu: 'Реалистичные контактные тени с трассировкой лучей. Высокая стоимость для GPU.',
-    tipEn: 'Ray-traced contact ambient occlusion. Heavy GPU cost.',
+  shadowLongShadows: {
+    ru: 'Длинные тени (Long Shadows)',
+    en: 'Long Shadows',
+    tipRu: 'Протяжённые тени на закате и рассвете. Увеличивает стоимость прохода теней.',
+    tipEn: 'Extended shadows during sunrise/sunset. Adds shadow-pass GPU cost.',
+  },
+  shadowParticleShadows: {
+    ru: 'Тени от частиц (Particle Shadows)',
+    en: 'Particle Shadows',
+    tipRu: 'Отбрасывание теней от дыма и эффектов частиц. Отключение экономит GPU в экшн-сценах.',
+    tipEn: 'Shadows cast by smoke and particle effects. Disabling saves GPU in heavy effects.',
+  },
+  ssroSampleCount: {
+    ru: 'Сэмплы экранных отражений (SSRO)',
+    en: 'SSRO Sample Count',
+    tipRu: 'Число выборок трассировки экранных отражений (1 — быстрее, 3–4 — чище отражения).',
+    tipEn: 'Screen-space reflection sample count (1 for speed, 3–4 for cleaner reflections).',
+  },
+  waterReflectionResX: {
+    ru: 'Ширина буфера отражений воды',
+    en: 'Water Reflection Res X',
+    tipRu: 'Горизонтальное разрешение карты отражений воды (256 — Low, 512 — Stock/Med, 1024 — High/Ultra).',
+    tipEn: 'Horizontal water reflection buffer resolution (256 Low, 512 Stock/Med, 1024 High/Ultra).',
+  },
+  waterReflectionResY: {
+    ru: 'Высота буфера отражений воды',
+    en: 'Water Reflection Res Y',
+    tipRu: 'Вертикальное разрешение карты отражений воды (128 — Low, 256 — Stock/Med, 512 — High/Ultra).',
+    tipEn: 'Vertical water reflection buffer resolution (128 Low, 256 Stock/Med, 512 High/Ultra).',
+  },
+  waterReflectionSSR: {
+    ru: 'Отражения на воде (Water SSR)',
+    en: 'Water SSR Reflections',
+    tipRu: 'Экранные отражения на поверхности воды. Отключение экономит GPU в прибрежных зонах и у каналов.',
+    tipEn: 'Screen-space water reflections. Disabling helps near beaches and canals.',
+  },
+  directionalScreenSpaceShadowQuality: {
+    ru: 'Качество направленных SS-теней',
+    en: 'Directional SS Shadow Quality',
+    tipRu: 'Качество направленных контактных теней в экранном пространстве (0 — Stock, 1 — High, 2 — Ultra).',
+    tipEn: 'Directional screen-space contact shadow quality (0 Stock, 1 High, 2 Ultra).',
+  },
+  worldHeightShadowQuality: {
+    ru: 'Качество теней карты высот мира',
+    en: 'World Height Shadow Quality',
+    tipRu: 'Дальние тени рельефа и зданий по карте высот (0 — Stock, 1 — High, 2 — Ultra).',
+    tipEn: 'Distant terrain & skyline heightmap shadow quality (0 Stock, 1 High, 2 Ultra).',
+  },
+  treeTessellationEnabled: {
+    ru: 'Тесселяция деревьев',
+    en: 'Tree Tessellation',
+    tipRu: 'Детализация геометрии стволов и ветвей тесселяцией. Отключение экономит GPU в лесных зонах.',
+    tipEn: 'Geometric tessellation for tree trunks and branches. Disabling saves GPU in foliage.',
+  },
+  maxTexUpgradesPerFrame: {
+    ru: 'Макс. подгрузок текстур за кадр',
+    en: 'Max Texture Upgrades / Frame',
+    tipRu: 'Лимит стриминга новых текстур за 1 кадр (3–5 для плавного фреймтайма, 8–12 для быстрой подгрузки на 12+ ГБ GPU).',
+    tipEn: 'Texture streaming upload cap per frame (3–5 for smoother pacing, 8–12 on 12+ GB GPUs).',
+  },
+  vehicleHDCount: {
+    ru: 'Лимит HD-моделей транспорта',
+    en: 'HD Vehicle Count',
+    tipRu: 'Число ближайших машин с максимальной геометрией и интерьером (0 — сток Series S, 4–8 — High/Ultra).',
+    tipEn: 'Number of nearby vehicles rendered with full HD geometry (0 Series S stock, 4–8 High/Ultra).',
+  },
+  lodScale: {
+    ru: 'Масштаб детализации (LOD)',
+    en: 'LOD Scale',
+    tipRu: 'Дальность прорисовки геометрии зданий и объектов (управляется также через пресеты запуска).',
+    tipEn: 'Geometry detail distance multiplier (also controlled by launch presets).',
   },
   asyncComputeEnabled: {
     ru: 'Асинхронные вычисления (Async Compute)',
@@ -89,23 +184,35 @@ const XML_META: Record<string, { ru: string; en: string; tipRu: string; tipEn: s
     tipRu: 'Variable Rate Shading на уровне движка — ускоряет заливку периферийных пикселей.',
     tipEn: 'Engine-level Variable Rate Shading to save pixel shading bandwidth.',
   },
-  waterReflectionSSR: {
-    ru: 'Отражения на воде (SSR)',
-    en: 'Water SSR Reflections',
-    tipRu: 'Экранные отражения на поверхности воды. Снижение/отключение экономит GPU в прибрежных зонах.',
-    tipEn: 'Screen-space water reflections. Disabling helps near beaches and canals.',
-  },
   manualMipBias: {
     ru: 'Сдвиг Mip-уровней текстур',
     en: 'Manual Mip Bias',
     tipRu: 'Отрицательные значения (-0.5) делают текстуры резче, положительные (+0.5..+1.0) экономят VRAM.',
     tipEn: 'Negative values sharpen textures; positive values reduce VRAM pressure.',
   },
-  maxTexUpgradesPerFrame: {
-    ru: 'Макс. подгрузок текстур за кадр',
-    en: 'Max Texture Upgrades / Frame',
-    tipRu: 'Лимит стриминга новых текстур за 1 кадр. Уменьшение сглаживает микрофризы при быстрой езде.',
-    tipEn: 'Limits texture streaming uploads per frame. Lower values reduce driving stutters.',
+  decorationResolutionShift: {
+    ru: 'Сдвиг разрешения декораций',
+    en: 'Decoration Resolution Shift',
+    tipRu: 'Сдвиг мип-уровня декоративных элементов (2 — Low, 1 — Stock/Med, 0 — High/Ultra).',
+    tipEn: 'Resolution shift for decorative details (2 Low, 1 Stock/Med, 0 High/Ultra).',
+  },
+  lensFlaresScreenResDivExponent: {
+    ru: 'Делитель разрешения бликов (Lens Flares)',
+    en: 'Lens Flares Res Divisor',
+    tipRu: 'Степень уменьшения буфера бликов линзы (3 — Low, 2 — Stock/Med, 1 — High/Ultra).',
+    tipEn: 'Downsample exponent for lens flare buffer (3 Low, 2 Stock/Med, 1 High/Ultra).',
+  },
+  shadowAlphaTintedShadows: {
+    ru: 'Цветные тени через альфа-канал',
+    en: 'Alpha-Tinted Shadows',
+    tipRu: 'Окрашенные тени через полупрозрачные материалы (включается в профиле Ultra).',
+    tipEn: 'Colored shadows through translucent materials (enabled in Ultra profile).',
+  },
+  volumetricsRaymarchResolutionUnclamped: {
+    ru: 'Объёмный свет без лимита разрешения',
+    en: 'Unclamped Volumetric Raymarch',
+    tipRu: 'Снимает ограничение разрешения объёмного тумана и лучей света (профиль Ultra).',
+    tipEn: 'Removes resolution clamp on volumetric fog and godrays (Ultra profile).',
   },
 };
 
@@ -113,16 +220,27 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
   config,
   presets,
   diagnostics,
+  cacheStatus: propCacheStatus,
+  processStatus,
+  compileProgress,
   liveLogs,
   onClearLiveLogs,
   onUpdateConfig,
+  onCompileAllShaders,
+  onCancelShaderCompile,
+  onDismissCompileProgress,
+  onToggleDevLog,
+  registerFlushLaunchDraft,
   onNotify,
 }) => {
   const lang = config.language;
   const [subTab, setSubTab] = useState<SubTab>('launch');
 
   const [launchDraft, setLaunchDraft] = useState<LaunchOptions>(config.launchOptions);
-  const [savingLaunch, setSavingLaunch] = useState(false);
+  const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
+
+  const [presetCategory, setPresetCategory] = useState<string>('all');
+  const [applyRecommendedXml, setApplyRecommendedXml] = useState<boolean>(false);
 
   const [xmlDoc, setXmlDoc] = useState<SettingsXmlDoc | null>(null);
   const [xmlParams, setXmlParams] = useState<XmlParam[]>([]);
@@ -138,7 +256,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
   const [iniSaving, setIniSaving] = useState(false);
 
   const [defaultStorageDir, setDefaultStorageDir] = useState<string>('');
-  const [cacheStatus, setCacheStatus] = useState<CacheStatus | null>(null);
+  const [localCacheStatus, setLocalCacheStatus] = useState<CacheStatus | null>(propCacheStatus);
   const [nvStatus, setNvStatus] = useState<NvProfileStatus | null>(
     diagnostics?.nvShaderHeapStatus ?? null
   );
@@ -148,9 +266,92 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
   const [selectedLogPath, setSelectedLogPath] = useState<string>('__live__');
   const [fileLogContent, setFileLogContent] = useState<string>('');
 
+  const configRef = useRef(config);
+  configRef.current = config;
+  const onUpdateConfigRef = useRef(onUpdateConfig);
+  onUpdateConfigRef.current = onUpdateConfig;
+  const latestDraftRef = useRef<LaunchOptions>(config.launchOptions);
+  const dirtyRef = useRef(false);
+  const debounceTimerRef = useRef<number | null>(null);
+
+  const vramMib = diagnostics?.primaryGpu?.vramMib ?? 0;
+  const effectiveCacheStatus = localCacheStatus ?? propCacheStatus;
+  const isCompiling =
+    Boolean(processStatus.running && processStatus.compileMode) ||
+    Boolean(compileProgress && !compileProgress.done);
+
   useEffect(() => {
-    setLaunchDraft(config.launchOptions);
+    if (propCacheStatus) {
+      setLocalCacheStatus(propCacheStatus);
+    }
+  }, [propCacheStatus]);
+
+  useEffect(() => {
+    if (!dirtyRef.current) {
+      latestDraftRef.current = config.launchOptions;
+      setLaunchDraft(config.launchOptions);
+    }
   }, [config.launchOptions]);
+
+  const flushPendingDraft = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+    const nextToSave = latestDraftRef.current;
+    setSaveState('saving');
+    void onUpdateConfigRef
+      .current({ ...configRef.current, launchOptions: nextToSave })
+      .finally(() => {
+        if (!dirtyRef.current) {
+          setSaveState('saved');
+        }
+      });
+  }, []);
+
+  useEffect(() => {
+    registerFlushLaunchDraft?.(flushPendingDraft);
+    return () => {
+      flushPendingDraft();
+      registerFlushLaunchDraft?.(null);
+    };
+  }, [flushPendingDraft, registerFlushLaunchDraft]);
+
+  const commitLaunchDraft = useCallback((next: LaunchOptions, immediate = false) => {
+    latestDraftRef.current = next;
+    setLaunchDraft(next);
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    setSaveState('saving');
+    if (immediate) {
+      dirtyRef.current = false;
+      void onUpdateConfigRef
+        .current({ ...configRef.current, launchOptions: next })
+        .finally(() => {
+          if (!dirtyRef.current) {
+            setSaveState('saved');
+          }
+        });
+      return;
+    }
+    dirtyRef.current = true;
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      dirtyRef.current = false;
+      const snapshot = latestDraftRef.current;
+      void onUpdateConfigRef
+        .current({ ...configRef.current, launchOptions: snapshot })
+        .finally(() => {
+          if (!dirtyRef.current) {
+            setSaveState('saved');
+          }
+        });
+    }, 200);
+  }, []);
 
   const loadXml = useCallback(async () => {
     setXmlLoading(true);
@@ -186,7 +387,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
         api.checkNvProfile(),
         api.getDefaultStorageDir(),
       ]);
-      setCacheStatus(cache);
+      setLocalCacheStatus(cache);
       setRecentLogs(logs);
       setNvStatus(nv);
       setDefaultStorageDir(defStorage);
@@ -217,52 +418,35 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
     };
   }, [selectedLogPath]);
 
-  const adjustBudgetForConsole = (
-    budget: number | null,
-    consoleModel: 'series-s' | 'series-x',
-    frameGen: string,
-    resolution: string
-  ): number | null => {
-    if (budget === null) return null;
-    const heavy =
-      (frameGen && frameGen !== 'off') ||
-      resolution === '2560x1440' ||
-      resolution === '3840x2160';
-    if (consoleModel === 'series-x' && budget === 2816) {
-      return heavy ? 3328 : 3456;
-    }
-    if (consoleModel === 'series-s' && (budget === 3328 || budget === 3456)) {
-      return 2816;
-    }
-    return budget;
-  };
+  const handleSelectPresetCard = async (preset: LaunchPresetInfo) => {
+    const nextOptions = applyPresetToOptions(latestDraftRef.current, preset, vramMib);
+    commitLaunchDraft(nextOptions, true);
+    onNotify(
+      'info',
+      lang === 'ru'
+        ? `Пресет применён и сохранён: ${preset.nameRu}`
+        : `Preset applied & saved: ${preset.nameEn}`
+    );
 
-  const applyPresetToDraft = (preset: LaunchPresetInfo) => {
-    setLaunchDraft({
-      ...preset.options,
-      console: launchDraft.console,
-      controls: launchDraft.controls,
-      streamBudgetMb: adjustBudgetForConsole(
-        preset.options.streamBudgetMb,
-        launchDraft.console,
-        preset.options.frameGen,
-        preset.options.resolution
-      ),
-    });
-  };
-
-  const handleSaveLaunch = async () => {
-    setSavingLaunch(true);
-    try {
-      await onUpdateConfig({ ...config, launchOptions: launchDraft });
-      onNotify(
-        'success',
-        lang === 'ru' ? 'Параметры запуска сохранены' : 'Launch settings saved'
-      );
-    } catch (err) {
-      onNotify('error', String(err));
-    } finally {
-      setSavingLaunch(false);
+    if (applyRecommendedXml && preset.recommendedXmlProfile) {
+      try {
+        const updatedDoc = await api.applyXmlGraphicsProfile(preset.recommendedXmlProfile);
+        setXmlDoc(updatedDoc);
+        setXmlParams(updatedDoc.params);
+        onNotify(
+          'success',
+          lang === 'ru'
+            ? `settings.xml: применён профиль «${preset.recommendedXmlProfile}»`
+            : `settings.xml: applied "${preset.recommendedXmlProfile}" profile`
+        );
+      } catch (err) {
+        onNotify(
+          'warning',
+          lang === 'ru'
+            ? `Пресет сохранён, но профиль settings.xml не применён: ${String(err)}`
+            : `Preset saved, but settings.xml profile was skipped: ${String(err)}`
+        );
+      }
     }
   };
 
@@ -291,6 +475,25 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
     }
   };
 
+  const handleApplyXmlProfile = async (profile: string) => {
+    setXmlSaving(true);
+    try {
+      const saved = await api.applyXmlGraphicsProfile(profile);
+      setXmlDoc(saved);
+      setXmlParams(saved.params);
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? `Профиль settings.xml «${profile}» применён (.orig.bak сохранён)`
+          : `settings.xml profile "${profile}" applied (.orig.bak preserved)`
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setXmlSaving(false);
+    }
+  };
+
   const handleRestoreXmlBak = async () => {
     setXmlSaving(true);
     try {
@@ -300,6 +503,25 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
       onNotify(
         'info',
         lang === 'ru' ? 'settings.xml восстановлен из .bak' : 'settings.xml restored from .bak'
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setXmlSaving(false);
+    }
+  };
+
+  const handleRestoreXmlOriginal = async () => {
+    setXmlSaving(true);
+    try {
+      const restored = await api.restoreSettingsXmlOriginal();
+      setXmlDoc(restored);
+      setXmlParams(restored.params);
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? 'settings.xml восстановлен из оригинала (.orig.bak)'
+          : 'settings.xml restored from original (.orig.bak)'
       );
     } catch (err) {
       onNotify('error', String(err));
@@ -321,7 +543,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
             p.key.toLowerCase().includes(q) ||
             p.section.toLowerCase().includes(q) ||
             p.value.toLowerCase().includes(q) ||
-            (XML_META[p.key]?.ru.toLowerCase().includes(q) ?? false)
+            (XML_META[p.key]?.ru.toLowerCase().includes(q) ?? false) ||
+            (XML_META[p.key]?.en.toLowerCase().includes(q) ?? false)
         )
       : xmlParams;
 
@@ -453,6 +676,119 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
     await loadTools();
   };
 
+  const categoryCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of presets) {
+      map.set(p.category, (map.get(p.category) ?? 0) + 1);
+    }
+    return map;
+  }, [presets]);
+
+  const visiblePresets = useMemo(
+    () =>
+      presetCategory === 'all'
+        ? presets
+        : presets.filter((p) => p.category === presetCategory),
+    [presets, presetCategory]
+  );
+
+  const selectedPreset = useMemo(
+    () => presets.find((p) => p.id === launchDraft.presetId),
+    [presets, launchDraft.presetId]
+  );
+
+  const renderCompilePanel = (compact = false) => (
+    <div className="p-4 rounded-xl bg-surface-container-low border border-secondary/40 flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Icon name="bolt" size={18} className="text-secondary" />
+          <h4 className="font-headline text-sm font-semibold text-on-surface">
+            {t(lang, 'compileAllShaders')}
+          </h4>
+          {effectiveCacheStatus && (
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold tabular-nums ${
+                effectiveCacheStatus.isWarmed
+                  ? 'bg-success-container text-on-success-container'
+                  : 'bg-warning-container text-on-warning-container'
+              }`}
+            >
+              {effectiveCacheStatus.isWarmed ? t(lang, 'cacheWarmed') : t(lang, 'cacheNotWarmed')} (
+              {effectiveCacheStatus.packedShaderCount.toLocaleString(lang === 'ru' ? 'ru-RU' : 'en-US')}{' '}
+              sh /{' '}
+              {effectiveCacheStatus.packedBlobCount.toLocaleString(lang === 'ru' ? 'ru-RU' : 'en-US')}{' '}
+              pso)
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {isCompiling ? (
+            <button
+              type="button"
+              onClick={onCancelShaderCompile}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-error text-white text-xs font-semibold hover:opacity-90"
+            >
+              <Icon name="cancel" size={16} />
+              <span>{t(lang, 'cancelCompile')}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={processStatus.running}
+              onClick={onCompileAllShaders}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+            >
+              <Icon name="bolt" size={16} filled />
+              <span>{t(lang, 'compileAllShaders')}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {compileProgress && (
+        <div className="p-3 rounded-lg bg-surface-container-lowest border border-outline-variant flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-semibold text-[11px] shrink-0">
+                {getCompilePhaseLabel(compileProgress.phase, lang)}
+              </span>
+              <span className="font-mono text-on-surface truncate" title={compileProgress.message}>
+                {compileProgress.error || compileProgress.message}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="font-mono font-semibold tabular-nums text-on-surface">
+                {Math.round(compileProgress.percent)}%
+              </span>
+              {compileProgress.done && (
+                <button
+                  type="button"
+                  onClick={onDismissCompileProgress}
+                  className="p-0.5 rounded text-on-surface-variant hover:text-on-surface"
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              )}
+            </div>
+          </div>
+          <ProgressBar
+            percent={compileProgress.percent}
+            accent={compileProgress.phase === 'packing' ? 'primary' : 'secondary'}
+            compact
+          />
+        </div>
+      )}
+
+      {!compact && (
+        <div className="text-xs text-on-surface-variant leading-relaxed bg-surface-container-lowest/70 border border-outline-variant/60 rounded-lg p-3">
+          <div className="font-semibold text-on-surface mb-1">{t(lang, 'compileBatchNoteTitle')}</div>
+          <p>{t(lang, 'compileBatchNoteBody')}</p>
+        </div>
+      )}
+    </div>
+  );
+
   const renderXmlControl = (param: XmlParam) => {
     const meta = XML_META[param.key];
     const displayLabel = meta ? (lang === 'ru' ? meta.ru : meta.en) : param.key;
@@ -495,15 +831,18 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
       );
     }
 
+    const lowerKey = param.key.toLowerCase();
     if (
       isFloat &&
-      (param.key.toLowerCase().includes('lod') ||
-        param.key.toLowerCase().includes('density') ||
-        param.key.toLowerCase().includes('bias'))
+      (lowerKey.includes('lod') ||
+        lowerKey.includes('cullthreshold') ||
+        lowerKey.includes('shadowquality') ||
+        lowerKey.includes('bias'))
     ) {
       const num = Number.parseFloat(param.value);
-      const min = param.key.toLowerCase().includes('bias') ? -2 : 0;
+      const min = lowerKey.includes('bias') ? -2 : 0;
       const max = 2;
+      const step = lowerKey.includes('shadowquality') ? 1 : 0.05;
       return (
         <Tooltip key={`${param.section}.${param.key}`} className="block" text={tipText}>
           <div className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex flex-col gap-1.5 hover:border-primary/50 transition-colors">
@@ -515,7 +854,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
               type="range"
               min={min}
               max={max}
-              step={0.05}
+              step={step}
               value={Number.isFinite(num) ? num : 1}
               onChange={(e) =>
                 updateXmlParam(param.section, param.key, Number(e.target.value).toFixed(2))
@@ -551,15 +890,15 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
       id: 'launch',
       icon: 'rocket_launch',
       label: t(lang, 'subLaunch'),
-      tipRu: 'Пресеты FPS, разрешение, DLSS/FSR, генерация кадров, Reflex, VRS и управление',
-      tipEn: 'FPS presets, resolution, DLSS/FSR, Frame Gen, Reflex, VRS, and controls',
+      tipRu: 'Пресеты FPS, разрешение, DLSS/FSR, генерация кадров, Reflex, VRS, Dev Log и управление',
+      tipEn: 'FPS presets, resolution, DLSS/FSR, Frame Gen, Reflex, VRS, Dev Log, and controls',
     },
     {
       id: 'xml',
       icon: 'tune',
       label: t(lang, 'subXml'),
-      tipRu: 'Реальные графические параметры движка RAGE (LOD, RT-тени, текстуры) из settings.xml',
-      tipEn: 'Real RAGE engine graphics parameters (LOD, RT shadows, textures) from settings.xml',
+      tipRu: 'Реальные графические параметры движка RAGE (<advancedGraphics>) и профили Stock–Ultra в settings.xml',
+      tipEn: 'Real RAGE engine <advancedGraphics> parameters and Stock–Ultra profiles in settings.xml',
     },
     {
       id: 'ini',
@@ -572,12 +911,12 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
       id: 'tools',
       icon: 'build',
       label: t(lang, 'subTools'),
-      tipRu: 'Папка хранилища, упаковка кэша шейдеров (pack-cache), профиль NVIDIA Shader Heap и просмотр логов',
-      tipEn: 'Storage folder, shader cache packer (pack-cache), NVIDIA Shader Heap setup, and logs',
+      tipRu: 'Папка хранилища, компиляция и упаковка кэша шейдеров (pack-cache), профиль NVIDIA Shader Heap и логи',
+      tipEn: 'Storage folder, shader compile & cache packer (pack-cache), NVIDIA Shader Heap setup, and logs',
     },
   ];
 
-  const vramMib = diagnostics?.primaryGpu?.vramMib ?? 0;
+  const hasCustomResolution = !RESOLUTION_OPTIONS.some((r) => r.value === launchDraft.resolution);
 
   return (
     <div className="animate-panel-enter flex flex-col gap-4">
@@ -617,60 +956,180 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
       {subTab === 'launch' && (
         <div key="launch" className="animate-panel-enter flex flex-col gap-4">
           <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-5 flex flex-col gap-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-headline text-base font-semibold text-on-surface">
-                {t(lang, 'launchSettingsTitle')}
-              </h3>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <h3 className="font-headline text-base font-semibold text-on-surface">
+                  {t(lang, 'launchSettingsTitle')}
+                </h3>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                    saveState === 'saving'
+                      ? 'bg-surface-variant border-primary/40 text-primary'
+                      : 'bg-success-container/70 border-success/35 text-on-success-container'
+                  }`}
+                >
+                  <Icon name={saveState === 'saving' ? 'sync' : 'check_circle'} size={13} />
+                  <span>
+                    {saveState === 'saving'
+                      ? t(lang, 'autoSavingStatus')
+                      : t(lang, 'autoSavedStatus')}
+                  </span>
+                </span>
+              </div>
+
+              {/* Opt-in checkbox for recommended settings.xml profile */}
               <Tooltip
                 text={
                   lang === 'ru'
-                    ? 'Сохранить выбранные параметры запуска в launcher-config.json'
-                    : 'Save launch parameters to launcher-config.json'
+                    ? 'Если включено, выбор пресета также автоматически применит его рекомендованный профиль графики (Stock/Low/Medium/High/Ultra) в settings.xml (исходный файл сохранится в settings.xml.orig.bak).'
+                    : 'When enabled, clicking a preset will also apply its recommended settings.xml graphics profile (Stock/Low/Medium/High/Ultra), preserving settings.xml.orig.bak.'
                 }
               >
-                <button
-                  type="button"
-                  disabled={savingLaunch}
-                  onClick={() => void handleSaveLaunch()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-on-primary text-sm font-semibold hover:bg-primary-container disabled:opacity-50"
-                >
-                  <Icon name="save" size={17} />
-                  <span>{t(lang, 'saveLaunchSettings')}</span>
-                </button>
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-medium text-on-surface hover:border-primary/40 transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={applyRecommendedXml}
+                    onChange={(e) => setApplyRecommendedXml(e.target.checked)}
+                    className="accent-primary w-3.5 h-3.5 shrink-0"
+                  />
+                  <span>{t(lang, 'applyRecommendedXmlLabel')}</span>
+                </label>
               </Tooltip>
             </div>
 
+            {/* Category Filter Pills */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPresetCategory('all')}
+                className={`px-3 py-1 rounded-full text-xs font-semibold border transition-colors ${
+                  presetCategory === 'all'
+                    ? 'bg-primary text-on-primary border-primary'
+                    : 'bg-surface-container-low text-on-surface-variant border-outline-variant hover:text-on-surface'
+                }`}
+              >
+                {t(lang, 'filterAll')} ({presets.length})
+              </button>
+              {PRESET_CATEGORIES.map((cat) => {
+                const count = categoryCounts.get(cat.id) ?? 0;
+                if (count === 0) return null;
+                const active = presetCategory === cat.id;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setPresetCategory(cat.id)}
+                    className={`px-3 py-1 rounded-full text-xs font-semibold border transition-colors ${
+                      active
+                        ? 'bg-primary text-on-primary border-primary'
+                        : 'bg-surface-container-low text-on-surface-variant border-outline-variant hover:text-on-surface'
+                    }`}
+                  >
+                    {lang === 'ru' ? cat.pillRu : cat.pillEn} ({count})
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Categorized Preset Cards */}
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
-              {presets.map((p) => {
+              {visiblePresets.map((p) => {
                 const selected = launchDraft.presetId === p.id;
+                const gpuLabel = lang === 'ru' ? p.targetGpuRu : p.targetGpuEn;
+                const fpsLabel = lang === 'ru' ? p.expectedFpsRu : p.expectedFpsEn;
+                const vramWarn =
+                  p.minVramGb > 0 && vramMib > 0 && vramMib < p.minVramGb * 1024 - 512;
+
                 return (
                   <Tooltip key={p.id} className="block" text={lang === 'ru' ? p.descRu : p.descEn}>
-                    <button
-                      type="button"
-                      onClick={() => applyPresetToDraft(p)}
-                      className={`rw-card-hover w-full text-left p-3.5 rounded-xl border flex flex-col gap-1.5 ${
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => void handleSelectPresetCard(p)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void handleSelectPresetCard(p);
+                        }
+                      }}
+                      className={`rw-card-hover w-full h-full text-left p-3.5 rounded-xl border flex flex-col justify-between gap-2 cursor-pointer ${
                         selected
                           ? 'border-primary bg-surface-variant/30'
                           : 'border-outline-variant bg-surface-container-low hover:bg-surface-container'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-headline text-sm font-semibold text-on-surface">
-                          {lang === 'ru' ? p.nameRu : p.nameEn}
-                        </span>
-                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant text-secondary font-semibold shrink-0">
-                          {p.badge}
-                        </span>
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-headline text-sm font-semibold text-on-surface leading-tight">
+                            {lang === 'ru' ? p.nameRu : p.nameEn}
+                          </span>
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant text-secondary font-semibold shrink-0">
+                            {p.badge}
+                          </span>
+                        </div>
+                        <p className="text-xs text-on-surface-variant leading-snug">
+                          {lang === 'ru' ? p.descRu : p.descEn}
+                        </p>
                       </div>
-                      <p className="text-xs text-on-surface-variant leading-snug">
-                        {lang === 'ru' ? p.descRu : p.descEn}
-                      </p>
-                    </button>
+
+                      <div className="flex flex-col gap-2 pt-1">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                          {gpuLabel && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded border ${
+                                vramWarn
+                                  ? 'bg-warning-container/70 border-warning/40 text-on-warning-container'
+                                  : 'bg-surface-container-lowest border-outline-variant text-on-surface-variant'
+                              }`}
+                            >
+                              {gpuLabel}
+                            </span>
+                          )}
+                          {fpsLabel && (
+                            <span className="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant text-primary font-semibold">
+                              {fpsLabel}
+                            </span>
+                          )}
+                          {p.preferredConsole && (
+                            <span className="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface-variant">
+                              {p.preferredConsole === 'series-x' ? 'Series X' : 'Series S'}
+                            </span>
+                          )}
+                          {p.recommendedXmlProfile && (
+                            <span className="px-1.5 py-0.5 rounded bg-secondary-container/60 border border-secondary/30 text-on-secondary-container font-semibold">
+                              XML: {p.recommendedXmlProfile}
+                            </span>
+                          )}
+                        </div>
+
+                        {p.isCompileProfile && (
+                          <button
+                            type="button"
+                            disabled={processStatus.running || isCompiling}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onCompileAllShaders();
+                            }}
+                            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+                          >
+                            <Icon name="bolt" size={15} filled />
+                            <span>{t(lang, 'compileAllShaders')}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </Tooltip>
                 );
               })}
             </div>
 
+            {/* Shader Compile Utility Panel (shown on maintenance filter, compile preset, or active progress) */}
+            {(presetCategory === 'maintenance' ||
+              selectedPreset?.isCompileProfile ||
+              compileProgress !== null) &&
+              renderCompilePanel(false)}
+
+            {/* Launch Parameters Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-3 border-t border-outline-variant">
               <Tooltip
                 className="block"
@@ -686,14 +1145,15 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     value={launchDraft.console}
                     onChange={(e) => {
                       const nextConsole = e.target.value as 'series-s' | 'series-x';
-                      setLaunchDraft({
+                      commitLaunchDraft({
                         ...launchDraft,
                         console: nextConsole,
                         streamBudgetMb: adjustBudgetForConsole(
                           launchDraft.streamBudgetMb,
                           nextConsole,
                           launchDraft.frameGen,
-                          launchDraft.resolution
+                          launchDraft.resolution,
+                          vramMib
                         ),
                       });
                     }}
@@ -709,22 +1169,27 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Итоговое разрешение окна игры (LARP_RESOLUTION). Для 8 ГБ видеокарт рекомендуется 1920×1080.'
-                    : 'Final output resolution (LARP_RESOLUTION). 1920×1080 is recommended for 8 GB GPUs.'
+                    ? 'Итоговое разрешение окна игры (LARP_RESOLUTION). Поддерживаются 16:9 (1280×720, 1664×936, 1920×1080, 2560×1440, 3840×2160) и ультраширокие 3440×1440 / 5120×1440.'
+                    : 'Final output resolution (LARP_RESOLUTION). Supports 16:9 (1280×720, 1664×936, 1920×1080, 2560×1440, 3840×2160) and ultrawide 3440×1440 / 5120×1440.'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
                   <span>{t(lang, 'resolution')}</span>
                   <select
                     value={launchDraft.resolution}
-                    onChange={(e) => setLaunchDraft({ ...launchDraft, resolution: e.target.value })}
+                    onChange={(e) =>
+                      commitLaunchDraft({ ...launchDraft, resolution: e.target.value })
+                    }
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low font-mono text-sm text-on-surface"
                   >
-                    <option value="1280x720">1280×720</option>
-                    <option value="1600x900">1600×900</option>
-                    <option value="1920x1080">1920×1080</option>
-                    <option value="2560x1440">2560×1440</option>
-                    <option value="3840x2160">3840×2160</option>
+                    {hasCustomResolution && (
+                      <option value={launchDraft.resolution}>{launchDraft.resolution}</option>
+                    )}
+                    {RESOLUTION_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </label>
               </Tooltip>
@@ -745,7 +1210,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                         type="checkbox"
                         checked={launchDraft.streamBudgetMb === null}
                         onChange={(e) =>
-                          setLaunchDraft({
+                          commitLaunchDraft({
                             ...launchDraft,
                             streamBudgetMb: e.target.checked
                               ? null
@@ -753,7 +1218,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                                   2816,
                                   launchDraft.console,
                                   launchDraft.frameGen,
-                                  launchDraft.resolution
+                                  launchDraft.resolution,
+                                  vramMib
                                 ),
                           })
                         }
@@ -771,7 +1237,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     value={launchDraft.streamBudgetMb ?? ''}
                     placeholder={lang === 'ru' ? 'Авто по VRAM' : 'Auto VRAM'}
                     onChange={(e) =>
-                      setLaunchDraft({
+                      commitLaunchDraft({
                         ...launchDraft,
                         streamBudgetMb: e.target.value ? Number(e.target.value) : null,
                       })
@@ -796,13 +1262,13 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     onChange={(e) => {
                       const nextUpscaler = e.target.value;
                       if (nextUpscaler === 'off' && launchDraft.frameGen !== 'off') {
-                        setLaunchDraft({
+                        commitLaunchDraft({
                           ...launchDraft,
                           upscaler: 'off',
                           frameGen: 'off',
                         });
                       } else {
-                        setLaunchDraft({ ...launchDraft, upscaler: nextUpscaler });
+                        commitLaunchDraft({ ...launchDraft, upscaler: nextUpscaler });
                       }
                     }}
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
@@ -829,7 +1295,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     value={launchDraft.upscalerScale}
                     disabled={launchDraft.upscaler === 'off'}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, upscalerScale: e.target.value })
+                      commitLaunchDraft({ ...launchDraft, upscalerScale: e.target.value })
                     }
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface disabled:opacity-50"
                   >
@@ -857,7 +1323,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     value={launchDraft.dlssPreset}
                     disabled={launchDraft.upscaler !== 'dlss'}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, dlssPreset: e.target.value })
+                      commitLaunchDraft({ ...launchDraft, dlssPreset: e.target.value })
                     }
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface disabled:opacity-50"
                   >
@@ -873,8 +1339,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Генерация промежуточных кадров (LARP_FRAME_GENERATION): 2× для RTX 40+/FSR/Ditto, 3×–6× Multi-Frame Gen для RTX 50 Blackwell или MVFG. Если апскейлер был выключен, автоматически включит DLSS Native (DLAA), чтобы FG не простаивал с 0 кадров.'
-                    : 'Frame Generation multiplier (LARP_FRAME_GENERATION): 2× for RTX 40+/FSR/Ditto, 3×–6× MFG for RTX 50 Blackwell or MVFG. Auto-enables DLSS Native (DLAA) if upscaler was Off so FG never generates 0 frames.'
+                    ? 'Генерация промежуточных кадров (LARP_FRAME_GENERATION): 2× для RTX 40+/FSR/Ditto, 3×–6× Multi-Frame Gen для RTX 50 Blackwell или RTX 40 с MFG Unlocker / MVFG.'
+                    : 'Frame Generation multiplier (LARP_FRAME_GENERATION): 2× for RTX 40+/FSR/Ditto, 3×–6× MFG for RTX 50 Blackwell or RTX 40 with MFG Unlocker / MVFG.'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
@@ -884,14 +1350,21 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     onChange={(e) => {
                       const nextFg = e.target.value;
                       if (nextFg !== 'off' && launchDraft.upscaler === 'off') {
-                        setLaunchDraft({
+                        const autoUpscaler =
+                          launchDraft.frameGenerator === 'fsr' ||
+                          launchDraft.frameGenerator === 'mvfg'
+                            ? 'fsr'
+                            : launchDraft.frameGenerator === 'ditto'
+                              ? 'dittosr'
+                              : 'dlss';
+                        commitLaunchDraft({
                           ...launchDraft,
                           frameGen: nextFg,
-                          upscaler: 'dlss',
+                          upscaler: autoUpscaler,
                           upscalerScale: 'native',
                         });
                       } else {
-                        setLaunchDraft({ ...launchDraft, frameGen: nextFg });
+                        commitLaunchDraft({ ...launchDraft, frameGen: nextFg });
                       }
                     }}
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
@@ -918,7 +1391,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                   <span>{t(lang, 'reflex')}</span>
                   <select
                     value={launchDraft.reflex}
-                    onChange={(e) => setLaunchDraft({ ...launchDraft, reflex: e.target.value })}
+                    onChange={(e) => commitLaunchDraft({ ...launchDraft, reflex: e.target.value })}
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="off">Off</option>
@@ -940,7 +1413,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                   <span>{t(lang, 'vrs')}</span>
                   <select
                     value={launchDraft.vrs}
-                    onChange={(e) => setLaunchDraft({ ...launchDraft, vrs: e.target.value })}
+                    onChange={(e) => commitLaunchDraft({ ...launchDraft, vrs: e.target.value })}
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="off">Off</option>
@@ -963,7 +1436,9 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                   <span>{t(lang, 'titleProfile')}</span>
                   <select
                     value={launchDraft.titleProfile}
-                    onChange={(e) => setLaunchDraft({ ...launchDraft, titleProfile: e.target.value })}
+                    onChange={(e) =>
+                      commitLaunchDraft({ ...launchDraft, titleProfile: e.target.value })
+                    }
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="off">Off (100% Stock)</option>
@@ -977,20 +1452,26 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Удержание дальности детализации мира (LARP_LOD_SCALE): 0.75 снижает число HD-объектов и экономит CPU/VRAM. При активном профиле Balanced/Turbo рекомендуется оставить Default во избежание двойного снижения (< 0.35).'
-                    : 'World object detail distance hold (LARP_LOD_SCALE): 0.75 cuts HD drawables to save CPU/VRAM. Leave at Default when Scene Profile is Balanced/Turbo to avoid compounding below 0.35.'
+                    ? 'Удержание дальности детализации мира (LARP_LOD_SCALE): 0.75 снижает число HD-объектов и экономит CPU/VRAM. При активном профиле Balanced/Turbo рекомендуется оставить Default во избежание двойного снижения.'
+                    : 'World object detail distance hold (LARP_LOD_SCALE): 0.75 cuts HD drawables to save CPU/VRAM. Leave at Default when Scene Profile is Balanced/Turbo.'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
                   <span>{t(lang, 'lodScale')}</span>
                   <select
                     value={launchDraft.lodScale}
-                    onChange={(e) => setLaunchDraft({ ...launchDraft, lodScale: e.target.value })}
+                    onChange={(e) =>
+                      commitLaunchDraft({ ...launchDraft, lodScale: e.target.value })
+                    }
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
-                    <option value="default">Default ({lang === 'ru' ? 'По профилю' : 'Title / Profile'})</option>
+                    <option value="default">
+                      Default ({lang === 'ru' ? 'По профилю' : 'Title / Profile'})
+                    </option>
                     <option value="0.5">0.5× ({lang === 'ru' ? 'Макс. FPS' : 'Max FPS'})</option>
-                    <option value="0.75">0.75× ({lang === 'ru' ? 'Оптимум 8 ГБ' : '8 GB Balanced'})</option>
+                    <option value="0.75">
+                      0.75× ({lang === 'ru' ? 'Оптимум 8 ГБ' : '8 GB Balanced'})
+                    </option>
                     <option value="1">1.0× ({lang === 'ru' ? 'Сток консоли' : 'Stock Console'})</option>
                     <option value="1.5">1.5× ({lang === 'ru' ? 'Дальше' : 'Extended'})</option>
                     <option value="2">2.0× ({lang === 'ru' ? 'Максимум' : 'Ultra'})</option>
@@ -1011,7 +1492,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                   <select
                     value={launchDraft.textureDetail}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, textureDetail: e.target.value })
+                      commitLaunchDraft({ ...launchDraft, textureDetail: e.target.value })
                     }
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
@@ -1034,7 +1515,9 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                   <span>{t(lang, 'controlsMode')}</span>
                   <select
                     value={launchDraft.controls}
-                    onChange={(e) => setLaunchDraft({ ...launchDraft, controls: e.target.value })}
+                    onChange={(e) =>
+                      commitLaunchDraft({ ...launchDraft, controls: e.target.value })
+                    }
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="">{t(lang, 'controlsAuto')}</option>
@@ -1057,13 +1540,39 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                   <select
                     value={launchDraft.framePriority}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, framePriority: e.target.value })
+                      commitLaunchDraft({ ...launchDraft, framePriority: e.target.value })
                     }
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="normal">Normal</option>
                     <option value="above_normal">Above Normal</option>
                     <option value="highest">Highest (Recommended)</option>
+                  </select>
+                </label>
+              </Tooltip>
+
+              <Tooltip
+                className="block"
+                text={
+                  lang === 'ru'
+                    ? 'Интенсивность потоков CPU при предкомпиляции шейдеров (LARP_PRELOAD_THREADS): auto подбирает оптимальное число потоков, low/medium снижают нагрев CPU, max задействует все ядра.'
+                    : 'CPU thread concurrency for shader pre-compilation (LARP_PRELOAD_THREADS): auto picks a balanced count, low/medium reduce CPU heat, max uses all cores.'
+                }
+              >
+                <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
+                  <span>{t(lang, 'preloadThreads')}</span>
+                  <select
+                    value={launchDraft.preloadThreads || 'auto'}
+                    onChange={(e) =>
+                      commitLaunchDraft({ ...launchDraft, preloadThreads: e.target.value })
+                    }
+                    className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="max">Max</option>
                   </select>
                 </label>
               </Tooltip>
@@ -1084,7 +1593,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     max={16}
                     value={launchDraft.subrenderWorkers}
                     onChange={(e) =>
-                      setLaunchDraft({
+                      commitLaunchDraft({
                         ...launchDraft,
                         subrenderWorkers: Math.max(1, Number(e.target.value) || 5),
                       })
@@ -1111,7 +1620,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     step={64}
                     value={launchDraft.keptMaxMb}
                     onChange={(e) =>
-                      setLaunchDraft({
+                      commitLaunchDraft({
                         ...launchDraft,
                         keptMaxMb: Math.max(128, Number(e.target.value) || 512),
                       })
@@ -1125,8 +1634,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Движок генерации кадров (LARP_FRAME_GENERATOR: DLSS / FSR / MVFG / Ditto) и бэкенд Streamline / NGX (передаётся через LARP_FG_BACKEND только для DLSS FG).'
-                    : 'Frame generator engine (LARP_FRAME_GENERATOR: DLSS / FSR / MVFG / Ditto) and Streamline / NGX backend (emitted via LARP_FG_BACKEND for DLSS FG only).'
+                    ? 'Движок генерации кадров (LARP_FRAME_GENERATOR: DLSS / FSR / MVFG / Ditto) и бэкенд NGX / Streamline (NGX рекомендуется по умолчанию для DLSS FG; при включённом MFG Unlocker автоматически используется Streamline).'
+                    : 'Frame generator engine (LARP_FRAME_GENERATOR: DLSS / FSR / MVFG / Ditto) and NGX / Streamline backend (NGX is recommended default for DLSS FG; Streamline is used automatically when MFG Unlocker is enabled).'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
@@ -1136,7 +1645,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                       value={launchDraft.frameGenerator}
                       disabled={launchDraft.frameGen === 'off'}
                       onChange={(e) =>
-                        setLaunchDraft({ ...launchDraft, frameGenerator: e.target.value })
+                        commitLaunchDraft({ ...launchDraft, frameGenerator: e.target.value })
                       }
                       className="px-2 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-xs text-on-surface disabled:opacity-50"
                     >
@@ -1150,18 +1659,76 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                       disabled={
                         launchDraft.frameGen === 'off' || launchDraft.frameGenerator !== 'dlss'
                       }
-                      onChange={(e) => setLaunchDraft({ ...launchDraft, fgBackend: e.target.value })}
+                      onChange={(e) =>
+                        commitLaunchDraft({ ...launchDraft, fgBackend: e.target.value })
+                      }
                       className="px-2 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-xs text-on-surface disabled:opacity-50"
                     >
-                      <option value="streamline">Streamline</option>
                       <option value="ngx">NGX (Native)</option>
+                      <option value="streamline">Streamline</option>
                     </select>
                   </div>
                 </label>
               </Tooltip>
             </div>
 
+            {/* Runtime Feature Toggles */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2">
+              <Tooltip
+                className="block"
+                text={
+                  lang === 'ru'
+                    ? 'Включает LARP_MFG_UNLOCKER=1: разблокирует Multi-Frame Generation (3×/4×) на видеокартах NVIDIA RTX 40 Ada и автоматически переключает бэкенд DLSS FG на Streamline.'
+                    : 'Sets LARP_MFG_UNLOCKER=1: unlocks 3×/4× Multi-Frame Generation on NVIDIA RTX 40 Ada GPUs and automatically switches the DLSS FG backend to Streamline.'
+                }
+              >
+                <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2 text-xs">
+                  <span className="text-on-surface font-medium">{t(lang, 'mfgUnlocker')}</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(launchDraft.mfgUnlocker)}
+                    onChange={(e) =>
+                      commitLaunchDraft({ ...launchDraft, mfgUnlocker: e.target.checked })
+                    }
+                    className="accent-primary w-4 h-4 shrink-0"
+                  />
+                </label>
+              </Tooltip>
+
+              <Tooltip
+                className="block"
+                text={
+                  lang === 'ru'
+                    ? 'Когда включено, лаунчер не передаёт жёсткие переменные среды графики/апскейлера, чтобы меню F10 и settings.ini управлялись напрямую в игре.'
+                    : 'When enabled, the launcher omits locked graphics/upscaler environment overrides so the in-game F10 menu and settings.ini take full effect live.'
+                }
+              >
+                <label
+                  className={`p-3 rounded-lg border flex items-center justify-between gap-2 text-xs transition-colors ${
+                    launchDraft.customF10Mode
+                      ? 'bg-surface-variant/35 border-primary/50'
+                      : 'bg-surface-container-low border-outline-variant'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-on-surface font-medium">{t(lang, 'customF10Mode')}</span>
+                    {launchDraft.customF10Mode && (
+                      <span className="px-1.5 py-0.5 rounded bg-primary text-on-primary font-mono text-[10px] font-semibold shrink-0">
+                        F10 LIVE
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(launchDraft.customF10Mode)}
+                    onChange={(e) =>
+                      commitLaunchDraft({ ...launchDraft, customF10Mode: e.target.checked })
+                    }
+                    className="accent-primary w-4 h-4 shrink-0"
+                  />
+                </label>
+              </Tooltip>
+
               <Tooltip
                 className="block"
                 text={
@@ -1176,7 +1743,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     type="checkbox"
                     checked={launchDraft.trickleCompute}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, trickleCompute: e.target.checked })
+                      commitLaunchDraft({ ...launchDraft, trickleCompute: e.target.checked })
                     }
                     className="accent-primary w-4 h-4 shrink-0"
                   />
@@ -1197,7 +1764,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     type="checkbox"
                     checked={launchDraft.tricklePause3d}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, tricklePause3d: e.target.checked })
+                      commitLaunchDraft({ ...launchDraft, tricklePause3d: e.target.checked })
                     }
                     className="accent-primary w-4 h-4 shrink-0"
                   />
@@ -1208,27 +1775,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Логирование фризов [SPIKE] (> 65 мс) уже включено всегда с 0% потери FPS. Эта галочка включает LARP_CPU_PROFILE=1 (подетальный QPC-профилировщик каждого draw-вызова: ~3–5 мс/кадр нагрузки на CPU — включайте только для глубокой диагностики CPU).'
-                    : '[SPIKE] freeze logging (> 65 ms) is already enabled by default at 0% FPS cost. This toggle enables LARP_CPU_PROFILE=1 (per-draw QPC profiling: ~3–5 ms/frame CPU overhead — enable only for deep CPU profiling).'
-                }
-              >
-                <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2 text-xs">
-                  <span className="text-on-surface font-medium">{t(lang, 'cpuProfile')}</span>
-                  <input
-                    type="checkbox"
-                    checked={launchDraft.cpuProfile}
-                    onChange={(e) => setLaunchDraft({ ...launchDraft, cpuProfile: e.target.checked })}
-                    className="accent-primary w-4 h-4 shrink-0"
-                  />
-                </label>
-              </Tooltip>
-
-              <Tooltip
-                className="block"
-                text={
-                  lang === 'ru'
-                    ? 'После завершения пресета FirstLaunchCompile автоматически упаковывает разрозненные шейдеры в быстрые shaders.pak / blobs.pak.'
-                    : 'Automatically runs pack-cache after FirstLaunchCompile exits to merge loose shaders into fast .pak archives.'
+                    ? 'После завершения предкомпиляции шейдеров автоматически упаковывает разрозненные файлы в быстрые shaders.pak / blobs.pak.'
+                    : 'Automatically runs pack-cache after shader compilation exits to merge loose files into fast .pak archives.'
                 }
               >
                 <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2 text-xs">
@@ -1237,7 +1785,10 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     type="checkbox"
                     checked={launchDraft.autoPackAfterCompile}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, autoPackAfterCompile: e.target.checked })
+                      commitLaunchDraft({
+                        ...launchDraft,
+                        autoPackAfterCompile: e.target.checked,
+                      })
                     }
                     className="accent-primary w-4 h-4 shrink-0"
                   />
@@ -1258,7 +1809,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     type="checkbox"
                     checked={launchDraft.dspReverb}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, dspReverb: e.target.checked })
+                      commitLaunchDraft({ ...launchDraft, dspReverb: e.target.checked })
                     }
                     className="accent-primary w-4 h-4 shrink-0"
                   />
@@ -1279,7 +1830,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     type="checkbox"
                     checked={launchDraft.noTearing}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, noTearing: e.target.checked })
+                      commitLaunchDraft({ ...launchDraft, noTearing: e.target.checked })
                     }
                     className="accent-primary w-4 h-4 shrink-0"
                   />
@@ -1295,17 +1846,136 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 }
               >
                 <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2 text-xs">
-                  <span className="text-on-surface font-medium">{t(lang, 'fastReplaceShaders')}</span>
+                  <span className="text-on-surface font-medium">
+                    {t(lang, 'fastReplaceShaders')}
+                  </span>
                   <input
                     type="checkbox"
                     checked={launchDraft.fastReplaceShaders}
                     onChange={(e) =>
-                      setLaunchDraft({ ...launchDraft, fastReplaceShaders: e.target.checked })
+                      commitLaunchDraft({
+                        ...launchDraft,
+                        fastReplaceShaders: e.target.checked,
+                      })
                     }
                     className="accent-primary w-4 h-4 shrink-0"
                   />
                 </label>
               </Tooltip>
+            </div>
+          </div>
+
+          {/* Dedicated Dev Log & Diagnostics Section */}
+          <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-5 flex flex-col gap-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Icon name="terminal" size={18} className="text-primary" />
+                <h3 className="font-headline text-sm font-semibold text-on-surface">
+                  {t(lang, 'devLogSectionTitle')}
+                </h3>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold ${
+                  launchDraft.devLog
+                    ? 'bg-surface-variant text-primary border border-primary/40'
+                    : 'bg-surface-container-low text-on-surface-variant border border-outline-variant'
+                }`}
+              >
+                {launchDraft.devLog ? t(lang, 'devLogOn') : t(lang, 'devLogOff')}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5">
+              {/* Dev Log Master Toggle */}
+              <label
+                className={`p-3.5 rounded-xl border flex items-start justify-between gap-4 transition-colors ${
+                  launchDraft.devLog
+                    ? 'bg-surface-variant/30 border-primary/50'
+                    : 'bg-surface-container-low border-outline-variant'
+                }`}
+              >
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-semibold text-on-surface">
+                    {t(lang, 'devLogToggleTitle')}
+                  </span>
+                  <span className="text-xs text-on-surface-variant leading-snug">
+                    {t(lang, 'devLogToggleDesc')}
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(launchDraft.devLog)}
+                  onChange={(e) =>
+                    commitLaunchDraft({ ...launchDraft, devLog: e.target.checked }, true)
+                  }
+                  className="accent-primary w-4 h-4 mt-0.5 shrink-0"
+                />
+              </label>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {/* Hi-Res Sleep Toggle */}
+                <Tooltip
+                  className="block"
+                  text={t(lang, 'hiresSleepDesc')}
+                >
+                  <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-start justify-between gap-3 text-xs h-full">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-on-surface font-semibold">
+                        {t(lang, 'hiresSleepTitle')}
+                      </span>
+                      <span className="text-[11px] text-on-surface-variant leading-snug">
+                        {lang === 'ru'
+                          ? 'По умолчанию ВКЛ. Выключайте только для A/B-замеров системного времени CPU.'
+                          : 'ON by default. Disable only for A/B CPU kernel-time testing.'}
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={launchDraft.hiresSleep !== false}
+                      onChange={(e) =>
+                        commitLaunchDraft({ ...launchDraft, hiresSleep: e.target.checked })
+                      }
+                      className="accent-primary w-4 h-4 mt-0.5 shrink-0"
+                    />
+                  </label>
+                </Tooltip>
+
+                {/* CPU Profile Toggle (gated by Dev Log) */}
+                <Tooltip
+                  className="block"
+                  text={
+                    lang === 'ru'
+                      ? 'Включает LARP_CPU_PROFILE=1 (подетальный QPC-профилировщик каждого draw-вызова: ~3–5 мс/кадр нагрузки на CPU). Работает только при включённом Dev Log.'
+                      : 'Enables LARP_CPU_PROFILE=1 (per-draw QPC profiling: ~3–5 ms/frame CPU overhead). Active only when Dev Log is enabled.'
+                  }
+                >
+                  <label
+                    className={`p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-start justify-between gap-3 text-xs h-full transition-opacity ${
+                      !launchDraft.devLog ? 'opacity-50' : ''
+                    }`}
+                  >
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-on-surface font-semibold">{t(lang, 'cpuProfile')}</span>
+                      <span className="text-[11px] text-on-surface-variant leading-snug">
+                        {!launchDraft.devLog
+                          ? t(lang, 'cpuProfileNeedsDevLog')
+                          : lang === 'ru'
+                            ? 'Включайте только для глубокой диагностики CPU (~3–5 мс/кадр).'
+                            : 'Enable only for deep CPU profiling (~3–5 ms/frame cost).'}
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      disabled={!launchDraft.devLog}
+                      checked={Boolean(launchDraft.cpuProfile)}
+                      onChange={(e) =>
+                        commitLaunchDraft({ ...launchDraft, cpuProfile: e.target.checked })
+                      }
+                      className="accent-primary w-4 h-4 mt-0.5 shrink-0"
+                    />
+                  </label>
+                </Tooltip>
+              </div>
             </div>
           </div>
         </div>
@@ -1322,6 +1992,11 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 <span className="font-mono text-xs text-on-surface break-all">
                   {xmlDoc?.path || 'settings.xml'}
                 </span>
+                {xmlDoc?.originalBackupExists && (
+                  <span className="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container text-[11px] font-semibold">
+                    {t(lang, 'xmlOrigReady')}
+                  </span>
+                )}
                 {xmlDoc?.backupExists && (
                   <span className="px-2 py-0.5 rounded-full bg-success-container text-on-success-container text-[11px] font-semibold">
                     {t(lang, 'xmlBakReady')}
@@ -1338,26 +2013,48 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {xmlDoc?.originalBackupExists && (
+                <Tooltip
+                  text={
+                    lang === 'ru'
+                      ? 'Восстановить исходный оригинальный settings.xml из settings.xml.orig.bak'
+                      : 'Restore the original untouched settings.xml from settings.xml.orig.bak'
+                  }
+                >
+                  <button
+                    type="button"
+                    disabled={xmlSaving}
+                    onClick={() => void handleRestoreXmlOriginal()}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-secondary/50 bg-secondary-container/40 text-xs font-semibold text-on-secondary-container hover:bg-secondary hover:text-on-secondary transition-colors disabled:opacity-50"
+                  >
+                    <Icon name="history" size={15} />
+                    <span>{t(lang, 'xmlRestoreOrig')}</span>
+                  </button>
+                </Tooltip>
+              )}
+
               {xmlDoc?.backupExists && (
                 <Tooltip
                   text={
                     lang === 'ru'
-                      ? 'Восстановить предыдущую рабочую версию файла из settings.xml.bak'
-                      : 'Restore previous settings.xml from settings.xml.bak backup'
+                      ? 'Отменить последнее изменение — восстановить settings.xml.bak'
+                      : 'Undo last edit — restore settings.xml from settings.xml.bak'
                   }
                 >
                   <button
                     type="button"
                     disabled={xmlSaving}
                     onClick={() => void handleRestoreXmlBak()}
-                    className="px-3 py-1.5 rounded-lg border border-outline-variant text-xs font-semibold text-on-surface hover:bg-surface-container-low"
+                    className="px-3 py-1.5 rounded-lg border border-outline-variant text-xs font-semibold text-on-surface hover:bg-surface-container-low disabled:opacity-50"
                   >
                     {t(lang, 'xmlRestoreBak')}
                   </button>
                 </Tooltip>
               )}
 
-              <Tooltip text={lang === 'ru' ? 'Перечитать settings.xml с диска' : 'Reload settings.xml from disk'}>
+              <Tooltip
+                text={lang === 'ru' ? 'Перечитать settings.xml с диска' : 'Reload settings.xml from disk'}
+              >
                 <button
                   type="button"
                   disabled={xmlLoading}
@@ -1371,8 +2068,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
               <Tooltip
                 text={
                   lang === 'ru'
-                    ? 'Сохранить изменения в settings.xml (автоматически обновляет settings.xml.bak)'
-                    : 'Save changes to settings.xml (automatically updates settings.xml.bak)'
+                    ? 'Сохранить изменения в settings.xml (автоматически обновляет settings.xml.bak и сохраняет .orig.bak)'
+                    : 'Save changes to settings.xml (automatically updates .bak and preserves .orig.bak)'
                 }
               >
                 <button
@@ -1398,6 +2095,42 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
             </div>
           ) : (
             <div className="flex flex-col gap-4">
+              {/* Standalone Graphics Profile Bar */}
+              <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-col gap-0.5">
+                  <span className="font-headline text-sm font-semibold text-on-surface">
+                    {t(lang, 'xmlProfilesTitle')}
+                  </span>
+                  <span className="text-xs text-on-surface-variant">
+                    {lang === 'ru'
+                      ? 'Меняет только проверенные ключи <advancedGraphics> (не затрагивает видеорежим, HDR, аудио и Async Compute).'
+                      : 'Modifies only verified <advancedGraphics> keys (never touches display mode, HDR, audio, or Async Compute).'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {XML_PROFILES.map((profile) => {
+                    const labelMap: Record<(typeof XML_PROFILES)[number], string> = {
+                      stock: t(lang, 'xmlProfileStock'),
+                      low: t(lang, 'xmlProfileLow'),
+                      medium: t(lang, 'xmlProfileMedium'),
+                      high: t(lang, 'xmlProfileHigh'),
+                      ultra: t(lang, 'xmlProfileUltra'),
+                    };
+                    return (
+                      <button
+                        key={profile}
+                        type="button"
+                        disabled={xmlSaving}
+                        onClick={() => void handleApplyXmlProfile(profile)}
+                        className="px-3.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-semibold text-on-surface hover:border-primary hover:bg-surface-variant/40 hover:text-primary transition-colors disabled:opacity-50"
+                      >
+                        {labelMap[profile]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-5 flex flex-col gap-3">
                 <h3 className="font-headline text-sm font-semibold text-on-surface">
                   {t(lang, 'xmlKeyParams')}
@@ -1485,7 +2218,9 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
               )}
             </div>
             <div className="flex items-center gap-2">
-              <Tooltip text={lang === 'ru' ? 'Перечитать settings.ini с диска' : 'Reload settings.ini from disk'}>
+              <Tooltip
+                text={lang === 'ru' ? 'Перечитать settings.ini с диска' : 'Reload settings.ini from disk'}
+              >
                 <button
                   type="button"
                   onClick={() => void loadIni()}
@@ -1662,62 +2397,162 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
               </div>
             </div>
 
-            {/* Cache Status */}
+            {/* Cache Status & Shader Compilation Tools */}
             <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <h3 className="font-headline text-sm font-semibold text-on-surface">
-                  {t(lang, 'toolsCacheTitle')}
-                </h3>
-                {cacheStatus?.cacheDir && (
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="font-headline text-sm font-semibold text-on-surface">
+                    {t(lang, 'toolsCacheTitle')}
+                  </h3>
+                  {effectiveCacheStatus && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold ${
+                        effectiveCacheStatus.isWarmed
+                          ? 'bg-success-container text-on-success-container'
+                          : 'bg-warning-container text-on-warning-container'
+                      }`}
+                    >
+                      {effectiveCacheStatus.isWarmed
+                        ? t(lang, 'cacheWarmed')
+                        : t(lang, 'cacheNotWarmed')}
+                    </span>
+                  )}
+                </div>
+                {effectiveCacheStatus?.cacheDir && (
                   <button
                     type="button"
-                    onClick={() => void api.openFolder(cacheStatus.cacheDir)}
+                    onClick={() => void api.openFolder(effectiveCacheStatus.cacheDir)}
                     className="text-xs font-semibold text-primary hover:underline"
                   >
                     {lang === 'ru' ? 'Открыть' : 'Open'}
                   </button>
                 )}
               </div>
-              {cacheStatus && (
+
+              {effectiveCacheStatus && (
                 <div className="grid grid-cols-2 gap-2 text-xs font-mono tabular-nums">
                   <div className="p-2 rounded-lg bg-surface-container-low border border-outline-variant">
                     <div className="text-[11px] text-on-surface-variant">shaders.pak</div>
-                    <div className="text-on-surface">{formatBytes(cacheStatus.shadersPakBytes)}</div>
+                    <div className="text-on-surface">
+                      {formatBytes(effectiveCacheStatus.shadersPakBytes)}
+                    </div>
+                    <div className="text-[10px] text-secondary">
+                      {effectiveCacheStatus.packedShaderCount.toLocaleString(
+                        lang === 'ru' ? 'ru-RU' : 'en-US'
+                      )}{' '}
+                      {lang === 'ru' ? 'шейдеров' : 'shaders'}
+                    </div>
                   </div>
                   <div className="p-2 rounded-lg bg-surface-container-low border border-outline-variant">
                     <div className="text-[11px] text-on-surface-variant">blobs.pak</div>
-                    <div className="text-on-surface">{formatBytes(cacheStatus.blobsPakBytes)}</div>
+                    <div className="text-on-surface">
+                      {formatBytes(effectiveCacheStatus.blobsPakBytes)}
+                    </div>
+                    <div className="text-[10px] text-secondary">
+                      {effectiveCacheStatus.packedBlobCount.toLocaleString(
+                        lang === 'ru' ? 'ru-RU' : 'en-US'
+                      )}{' '}
+                      PSO
+                    </div>
                   </div>
                   <div className="p-2 rounded-lg bg-surface-container-low border border-outline-variant">
                     <div className="text-[11px] text-on-surface-variant">Loose files</div>
                     <div className="text-on-surface">
-                      {cacheStatus.looseShaderFiles} sh / {cacheStatus.looseBlobFiles} bl
+                      {effectiveCacheStatus.looseShaderFiles} sh /{' '}
+                      {effectiveCacheStatus.looseBlobFiles} bl
                     </div>
                   </div>
                   <div className="p-2 rounded-lg bg-surface-container-low border border-outline-variant">
                     <div className="text-[11px] text-on-surface-variant">Total cache</div>
-                    <div className="text-on-surface">{formatBytes(cacheStatus.totalCacheBytes)}</div>
+                    <div className="text-on-surface">
+                      {formatBytes(effectiveCacheStatus.totalCacheBytes)}
+                    </div>
                   </div>
                 </div>
               )}
-              <Tooltip
-                className="block"
-                text={
-                  lang === 'ru'
-                    ? 'Собрать сотни отдельных файлов шейдеров и пайплайнов в быстрые архивы shaders.pak и blobs.pak — сильно ускоряет запуск GTA 6'
-                    : 'Merge loose shader & pipeline files into shaders.pak and blobs.pak for much faster GTA 6 startup'
-                }
-              >
-                <button
-                  type="button"
-                  disabled={toolBusy !== null}
-                  onClick={() => void handleRunPackCache()}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+
+              {effectiveCacheStatus?.activeBlobDir && (
+                <div className="text-[10px] font-mono text-on-surface-variant break-all px-2 py-1 rounded bg-surface-container-low border border-outline-variant/60">
+                  {effectiveCacheStatus.activeBlobDir}
+                </div>
+              )}
+
+              {/* Live Compile Progress & Action inside Tools */}
+              {compileProgress && (
+                <div className="p-2.5 rounded-lg bg-surface-container-low border border-secondary/40 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-secondary">
+                      {getCompilePhaseLabel(compileProgress.phase, lang)}
+                    </span>
+                    <span className="font-mono tabular-nums text-on-surface">
+                      {Math.round(compileProgress.percent)}%
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-on-surface-variant break-words">
+                    {compileProgress.error || compileProgress.message}
+                  </div>
+                  <ProgressBar
+                    percent={compileProgress.percent}
+                    accent={compileProgress.phase === 'packing' ? 'primary' : 'secondary'}
+                    compact
+                  />
+                </div>
+              )}
+
+              <div className="flex flex-col gap-2">
+                {isCompiling ? (
+                  <button
+                    type="button"
+                    onClick={onCancelShaderCompile}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-error text-white text-xs font-semibold hover:opacity-90"
+                  >
+                    <Icon name="cancel" size={16} />
+                    <span>{t(lang, 'cancelCompile')}</span>
+                  </button>
+                ) : (
+                  <Tooltip
+                    className="block"
+                    text={
+                      lang === 'ru'
+                        ? 'Предкомпилировать все стартовые шейдеры (Пакет 1 ~60k PSO) и автоматически упаковать в shaders.pak / blobs.pak'
+                        : 'Pre-compile all startup shaders (Batch 1 ~60k PSOs) and automatically pack shaders.pak / blobs.pak'
+                    }
+                  >
+                    <button
+                      type="button"
+                      disabled={toolBusy !== null || processStatus.running}
+                      onClick={onCompileAllShaders}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-primary text-on-primary text-xs font-semibold hover:bg-primary-container disabled:opacity-50"
+                    >
+                      <Icon name="bolt" size={16} filled />
+                      <span>{t(lang, 'compileAllShaders')}</span>
+                    </button>
+                  </Tooltip>
+                )}
+
+                <Tooltip
+                  className="block"
+                  text={
+                    lang === 'ru'
+                      ? 'Собрать сотни отдельных файлов шейдеров и пайплайнов в быстрые архивы shaders.pak и blobs.pak — сильно ускоряет запуск GTA 6'
+                      : 'Merge loose shader & pipeline files into shaders.pak and blobs.pak for much faster GTA 6 startup'
+                  }
                 >
-                  <Icon name="inventory_2" size={16} />
-                  <span>{toolBusy === 'pack-cache' ? '...' : t(lang, 'packCacheBtn')}</span>
-                </button>
-              </Tooltip>
+                  <button
+                    type="button"
+                    disabled={toolBusy !== null || isCompiling}
+                    onClick={() => void handleRunPackCache()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+                  >
+                    <Icon name="inventory_2" size={16} />
+                    <span>{toolBusy === 'pack-cache' ? '...' : t(lang, 'packCacheBtn')}</span>
+                  </button>
+                </Tooltip>
+              </div>
+
+              <p className="text-[11px] text-on-surface-variant leading-snug">
+                {t(lang, 'compileBatchNoteBody')}
+              </p>
             </div>
 
             {/* NVIDIA Shader Heap */}
@@ -1863,9 +2698,21 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
           {/* Right 7-col: Log Viewer */}
           <div className="col-span-12 lg:col-span-7 bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-headline text-sm font-semibold text-on-surface">
-                {t(lang, 'liveLogTitle')}
-              </h3>
+              <div className="flex items-center gap-2">
+                <h3 className="font-headline text-sm font-semibold text-on-surface">
+                  {t(lang, 'liveLogTitle')}
+                </h3>
+                {config.launchOptions.devLog && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleDevLog(false)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-variant border border-primary/40 text-primary text-[11px] font-semibold hover:opacity-85"
+                  >
+                    <span>{t(lang, 'devLogOn')}</span>
+                  </button>
+                )}
+              </div>
+
               <div className="flex items-center gap-2">
                 <select
                   value={selectedLogPath}
@@ -1888,7 +2735,13 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     {lang === 'ru' ? 'Очистить' : 'Clear'}
                   </button>
                 )}
-                <Tooltip text={lang === 'ru' ? 'Скопировать текущий лог в буфер обмена' : 'Copy current log to clipboard'}>
+                <Tooltip
+                  text={
+                    lang === 'ru'
+                      ? 'Скопировать текущий лог в буфер обмена'
+                      : 'Copy current log to clipboard'
+                  }
+                >
                   <button
                     type="button"
                     onClick={() => {
@@ -1913,13 +2766,46 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
               </div>
             </div>
 
+            {/* Informational Banner when Dev Log is disabled */}
+            {!config.launchOptions.devLog && (
+              <div className="p-3.5 rounded-xl bg-surface-container-low border border-outline-variant flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <Icon
+                    name="visibility_off"
+                    size={18}
+                    className="text-on-surface-variant mt-0.5 shrink-0"
+                  />
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-xs font-semibold text-on-surface">
+                      {t(lang, 'devLogDisabledBannerTitle')}
+                    </span>
+                    <span className="text-xs text-on-surface-variant leading-snug">
+                      {t(lang, 'devLogDisabledBannerBody')}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onToggleDevLog(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-primary text-on-primary text-xs font-semibold hover:bg-primary-container shrink-0"
+                >
+                  <Icon name="terminal" size={15} />
+                  <span>{t(lang, 'enableDevLogBtn')}</span>
+                </button>
+              </div>
+            )}
+
             <pre className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant font-mono text-[11px] text-on-surface leading-relaxed h-[460px] overflow-auto whitespace-pre-wrap break-all">
               {selectedLogPath === '__live__'
                 ? liveLogs.length > 0
                   ? liveLogs.join('\n')
-                  : lang === 'ru'
-                    ? 'Живой вывод rage-workshop-port.exe появится здесь после запуска GTA 6.'
-                    : 'Live rage-workshop-port.exe output will stream here once GTA 6 is launched.'
+                  : !config.launchOptions.devLog
+                    ? lang === 'ru'
+                      ? 'Dev Log выключен: живой поток логов не собирается (0 накладных расходов). Нажмите «Включить Dev Log» выше перед следующим запуском.'
+                      : 'Dev Log is disabled: live process log streaming is off (0 overhead). Click "Enable Dev Log" above before your next launch.'
+                    : lang === 'ru'
+                      ? 'Живой вывод rage-workshop-port.exe появится здесь после запуска GTA 6.'
+                      : 'Live rage-workshop-port.exe output will stream here once GTA 6 is launched.'
                 : fileLogContent || '...'}
             </pre>
           </div>

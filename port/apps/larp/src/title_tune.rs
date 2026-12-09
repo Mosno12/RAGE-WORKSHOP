@@ -808,10 +808,11 @@ impl TitleTune {
 }
 
 /// Identifies an active `#1937` world LOD scale override from `LARP_LOD_SCALE`
-/// or `settings.ini` (`object_detail_distance` / renamed `lod_scale`).
+/// or `settings.ini` (`object_detail_distance` or legacy `lod_scale`).
 fn external_lod_override_in(
     env_val: Option<&str>,
     settings_val: Option<&str>,
+    legacy_lod_val: Option<&str>,
 ) -> Option<String> {
     fn parse_active(raw: Option<&str>) -> Option<&str> {
         let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
@@ -832,15 +833,30 @@ fn external_lod_override_in(
     if let Some(v) = parse_active(settings_val) {
         return Some(format!("settings.ini object_detail_distance={v}"));
     }
+    if let Some(v) = parse_active(legacy_lod_val) {
+        return Some(format!("settings.ini lod_scale={v}"));
+    }
     None
+}
+
+fn external_lod_override_for_path(
+    env_val: Option<&str>,
+    settings_path: &std::path::Path,
+) -> Option<String> {
+    let settings_val =
+        larp_hle::settings::layer_value(settings_path, "object_detail_distance");
+    let legacy_lod_val = larp_hle::settings::layer_value(settings_path, "lod_scale");
+    external_lod_override_in(
+        env_val,
+        settings_val.as_deref(),
+        legacy_lod_val.as_deref(),
+    )
 }
 
 fn external_lod_override() -> Option<String> {
     let env_val = std::env::var("LARP_LOD_SCALE").ok();
     let settings_path = larp_hle::runtime::title().settings_file();
-    let settings_val =
-        larp_hle::settings::layer_value(&settings_path, "object_detail_distance");
-    external_lod_override_in(env_val.as_deref(), settings_val.as_deref())
+    external_lod_override_for_path(env_val.as_deref(), &settings_path)
 }
 
 fn apply_opt<T>(
@@ -1187,7 +1203,7 @@ mod tests {
         assert!(warnings.is_empty());
         assert!(tune.build_ops().iter().any(|op| op.rva == LOD_SCALE_MUL_RVA));
 
-        let active = external_lod_override_in(Some("0.75"), None);
+        let active = external_lod_override_in(Some("0.75"), None, None);
         assert_eq!(active.as_deref(), Some("LARP_LOD_SCALE=0.75"));
         assert_eq!(
             tune.apply_external_lod_guard(active.as_deref()),
@@ -1204,23 +1220,74 @@ mod tests {
 
     #[test]
     fn external_lod_override_handles_default_and_settings_ini() {
-        assert_eq!(external_lod_override_in(None, None), None);
-        assert_eq!(external_lod_override_in(Some("default"), Some("default")), None);
-        assert_eq!(external_lod_override_in(Some("off"), Some("stock")), None);
-        assert_eq!(external_lod_override_in(Some("0"), Some("NaN")), None);
+        assert_eq!(external_lod_override_in(None, None, None), None);
         assert_eq!(
-            external_lod_override_in(None, Some("0.5")),
+            external_lod_override_in(Some("default"), Some("default"), Some("default")),
+            None
+        );
+        assert_eq!(
+            external_lod_override_in(Some("off"), Some("stock"), Some("none")),
+            None
+        );
+        assert_eq!(
+            external_lod_override_in(Some("0"), Some("NaN"), Some("-1")),
+            None
+        );
+        assert_eq!(
+            external_lod_override_in(None, Some("0.5"), None),
             Some("settings.ini object_detail_distance=0.5".to_owned())
         );
         assert_eq!(
-            external_lod_override_in(Some(" 0.75 "), Some("0.5")),
+            external_lod_override_in(None, None, Some("0.75")),
+            Some("settings.ini lod_scale=0.75".to_owned())
+        );
+        assert_eq!(
+            external_lod_override_in(None, Some("default"), Some("0.75")),
+            Some("settings.ini lod_scale=0.75".to_owned())
+        );
+        assert_eq!(
+            external_lod_override_in(Some(" 0.75 "), Some("0.5"), Some("0.25")),
             Some("LARP_LOD_SCALE=0.75".to_owned())
         );
         // Invalid/default env falls through to an explicit settings.ini value.
         assert_eq!(
-            external_lod_override_in(Some("default"), Some("0.75")),
+            external_lod_override_in(Some("default"), Some("0.75"), None),
             Some("settings.ini object_detail_distance=0.75".to_owned())
         );
+
+        // Real `settings.ini` files with either `object_detail_distance` or legacy `lod_scale`
+        // both trigger the guard and skip `LOD_SCALE_MUL_RVA`.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-title-tune-lod-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let new_key_ini = dir.join("settings_new.ini");
+        std::fs::write(&new_key_ini, "[untested]\nobject_detail_distance = 0.5\n").unwrap();
+        let active_new = external_lod_override_for_path(None, &new_key_ini);
+        assert!(active_new.is_some(), "object_detail_distance must be detected");
+        let (mut tune_new, _, _) = lookup_from(&[("LARP_TITLE_PROFILE", "turbo")]);
+        assert!(tune_new.apply_external_lod_guard(active_new.as_deref()).is_some());
+        assert!(tune_new.build_ops().iter().all(|op| op.rva != LOD_SCALE_MUL_RVA));
+
+        let legacy_key_ini = dir.join("settings_legacy.ini");
+        std::fs::write(&legacy_key_ini, "[untested]\nlod_scale = 0.75\n").unwrap();
+        let active_legacy = external_lod_override_for_path(None, &legacy_key_ini);
+        assert!(active_legacy.is_some(), "legacy lod_scale must be detected");
+        let (mut tune_legacy, _, _) = lookup_from(&[("LARP_TITLE_PROFILE", "turbo")]);
+        assert!(tune_legacy.apply_external_lod_guard(active_legacy.as_deref()).is_some());
+        assert!(tune_legacy.build_ops().iter().all(|op| op.rva != LOD_SCALE_MUL_RVA));
+
+        let default_ini = dir.join("settings_default.ini");
+        std::fs::write(&default_ini, "[untested]\nlod_scale = default\n").unwrap();
+        assert_eq!(external_lod_override_for_path(None, &default_ini), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

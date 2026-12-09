@@ -328,17 +328,26 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
 
 /// A title's wide path: the host path when it is on a virtual drive, else
 /// the title's own pointer.
-struct Wide(*const u16, Option<SmallWide>);
+struct Wide(*const u16, usize, Option<SmallWide>);
 
 impl Wide {
     fn ptr(&self) -> *const u16 {
-        self.1.as_ref().map_or(self.0, SmallWide::as_ptr)
+        self.2.as_ref().map_or(self.0, SmallWide::as_ptr)
+    }
+
+    fn original(&self) -> &[u16] {
+        if self.0.is_null() {
+            &[]
+        } else {
+            // SAFETY: `self.0` was scanned up to its NUL terminator for `self.1` units in `wide()`.
+            unsafe { std::slice::from_raw_parts(self.0, self.1) }
+        }
     }
 }
 
 fn wide(path: *const u16) -> Wide {
     if path.is_null() {
-        return Wide(path, None);
+        return Wide(path, 0, None);
     }
     // SAFETY: the title passes a NUL-terminated path.
     let path_slice = unsafe {
@@ -347,7 +356,7 @@ fn wide(path: *const u16) -> Wide {
     };
     let host = translate_small(path_slice);
     trace(path_slice, host.as_ref().map(SmallWide::as_slice));
-    Wide(path, host)
+    Wide(path, path_slice.len(), host)
 }
 
 /// Every title path at trace level, with the host path if rewritten.
@@ -422,6 +431,61 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
+const FILE_READ_DATA_ACCESS: u32 = 0x0001;
+const WRITE_ACCESS_BITS: u32 = 0x4000_0000 // GENERIC_WRITE
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x0002 // FILE_WRITE_DATA
+    | 0x0004 // FILE_APPEND_DATA
+    | 0x0010 // FILE_WRITE_EA
+    | 0x0100; // FILE_WRITE_ATTRIBUTES
+
+fn is_game_drive_wide(path: &[u16]) -> bool {
+    let rest = path.strip_prefix(&VERBATIM[..]).unwrap_or(path);
+    matches!(
+        rest,
+        [letter, colon, sep, ..]
+            if (*letter == u16::from(b'G') || *letter == u16::from(b'g'))
+                && *colon == u16::from(b':')
+                && SEPARATORS.contains(sep)
+    )
+}
+
+fn ends_with_rpf_wide(path: &[u16]) -> bool {
+    let Some(tail) = path.get(path.len().saturating_sub(4)..) else {
+        return false;
+    };
+    tail.len() == 4
+        && tail[0] == u16::from(b'.')
+        && (tail[1] == u16::from(b'r') || tail[1] == u16::from(b'R'))
+        && (tail[2] == u16::from(b'p') || tail[2] == u16::from(b'P'))
+        && (tail[3] == u16::from(b'f') || tail[3] == u16::from(b'F'))
+}
+
+/// For read-only opens of `.rpf` archives or files under the `G:\` game dir,
+/// strips `FILE_FLAG_NO_BUFFERING` (`0x2000_0000`) and sets
+/// `FILE_FLAG_RANDOM_ACCESS` (`0x1000_0000`) so Windows File Cache keeps
+/// repeated RPF reads in RAM without sequential read-ahead waste.
+fn tune_create_file_flags(path: &[u16], desired_access: u32, flags: u32) -> u32 {
+    if (desired_access & WRITE_ACCESS_BITS) != 0
+        || (desired_access & (GENERIC_READ_ACCESS | FILE_READ_DATA_ACCESS)) == 0
+        || (flags & FILE_FLAG_BACKUP_SEMANTICS) != 0
+    {
+        return flags;
+    }
+    if is_game_drive_wide(path) || ends_with_rpf_wide(path) {
+        (flags & !FILE_FLAG_NO_BUFFERING) | FILE_FLAG_RANDOM_ACCESS
+    } else {
+        flags
+    }
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -432,6 +496,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = tune_create_file_flags(p.original(), access, flags);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -591,7 +656,7 @@ pub extern "system" fn GetDiskFreeSpaceW(
     clusters: *mut u32,
 ) -> i32 {
     let mut p = wide(root);
-    if let Some(host) = &mut p.1 {
+    if let Some(host) = &mut p.2 {
         let slice = host.as_slice();
         let slice = slice.strip_prefix(&VERBATIM[..]).unwrap_or(slice);
         if let [letter, colon, sep, ..] = *slice
@@ -1206,6 +1271,58 @@ mod tests {
             old_unmounted_a.as_secs_f64() * 1e3,
             new_unmounted_a.as_secs_f64() * 1e3,
             old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
+        );
+    }
+
+    #[test]
+    fn read_only_rpf_and_game_dir_opens_strip_no_buffering_and_set_random_access() {
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        let u16s = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+
+        // Read-only G:\ .rpf strips NO_BUFFERING, adds RANDOM_ACCESS, preserves OVERLAPPED.
+        let in_flags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED;
+        assert_eq!(
+            tune_create_file_flags(&u16s(r"G:\x64a.rpf"), GENERIC_READ_ACCESS, in_flags),
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS
+        );
+        // Any read-only file under G:\ (including verbatim and forward-slash) gets tuned.
+        assert_eq!(
+            tune_create_file_flags(&u16s(r"\\?\g:/data/common.bin"), FILE_GENERIC_READ, FILE_FLAG_NO_BUFFERING),
+            FILE_FLAG_RANDOM_ACCESS
+        );
+        // Read-only .rpf outside G:\ (case-insensitive) also gets tuned.
+        assert_eq!(
+            tune_create_file_flags(&u16s(r"D:\mods\update.RPF"), GENERIC_READ_ACCESS, FILE_FLAG_NO_BUFFERING),
+            FILE_FLAG_RANDOM_ACCESS
+        );
+        // Writable opens stay untouched.
+        assert_eq!(
+            tune_create_file_flags(&u16s(r"G:\x64a.rpf"), GENERIC_READ_ACCESS | GENERIC_WRITE, in_flags),
+            in_flags
+        );
+        assert_eq!(
+            tune_create_file_flags(&u16s(r"G:\x64a.rpf"), 0x0002, in_flags),
+            in_flags
+        );
+        // Directory opens (FILE_FLAG_BACKUP_SEMANTICS) and metadata-only (access=0) stay untouched.
+        assert_eq!(
+            tune_create_file_flags(&u16s(r"G:\x64"), GENERIC_READ_ACCESS, FILE_FLAG_BACKUP_SEMANTICS),
+            FILE_FLAG_BACKUP_SEMANTICS
+        );
+        assert_eq!(
+            tune_create_file_flags(&u16s(r"G:\x64a.rpf"), 0, FILE_FLAG_NO_BUFFERING),
+            FILE_FLAG_NO_BUFFERING
+        );
+        // Non-game, non-.rpf paths stay untouched.
+        assert_eq!(
+            tune_create_file_flags(&u16s(r"T:\scratch.tmp"), GENERIC_READ_ACCESS, in_flags),
+            in_flags
+        );
+        assert_eq!(
+            tune_create_file_flags(&u16s(r"C:\Users\save.dat"), GENERIC_READ_ACCESS, in_flags),
+            in_flags
         );
     }
 }

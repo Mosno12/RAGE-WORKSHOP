@@ -42,8 +42,20 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// requiring a post-present transition back to `COPY_DEST`.
 const HUDLESS_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
+/// Whether the title is currently presenting separate hardware UI overlay planes
+/// (`!over.is_empty()` in `host` / `dlssfg`). When active, the main presented
+/// texture is already HUD-less, so per-draw composite scanning can be skipped.
+static DUAL_PLANE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Updates whether the title is currently presenting separate hardware UI planes.
+#[inline]
+pub(crate) fn set_dual_plane(active: bool) {
+    DUAL_PLANE_ACTIVE.store(active, Ordering::Relaxed);
+}
+
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg` or Streamline `crate::slfg`),
+/// separate hardware UI planes are not active,
 /// and the capture has not been switched off with `LARP_FG_HUDLESS=0` (the
 /// escape hatch if the composite detection ever misbehaves on a machine:
 /// frame generation then works exactly as it did before this capture existed).
@@ -62,6 +74,7 @@ pub(crate) fn wanted() -> bool {
         }
     }
     !OFF.load(Ordering::Relaxed)
+        && !DUAL_PLANE_ACTIVE.load(Ordering::Relaxed)
         && (crate::dlssfg::generated_each() != 0
             || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
 }

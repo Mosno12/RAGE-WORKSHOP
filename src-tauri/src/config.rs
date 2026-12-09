@@ -341,7 +341,24 @@ pub fn detect_local_game_dirs() -> Vec<String> {
     found
 }
 
-pub fn builtin_presets() -> Vec<LaunchPresetInfo> {
+pub fn port_has_dittosr(port: &PortProfile) -> bool {
+    let exe_trimmed = port.exe_path.trim();
+    if !exe_trimmed.is_empty() {
+        if let Some(exe_dir) = Path::new(exe_trimmed).parent() {
+            if exe_dir.join("dittosr").is_dir() {
+                return true;
+            }
+        }
+    }
+    if let Some(root) = resolve_port_root_dir(port) {
+        if root.join("dittosr").is_dir() || root.join("bin").join("dittosr").is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInfo> {
     let stock_base = LaunchOptions {
         preset_id: "Native1080Stock".into(),
         console: ConsoleModel::SeriesS,
@@ -351,7 +368,7 @@ pub fn builtin_presets() -> Vec<LaunchPresetInfo> {
         upscaler_scale: "quality".into(),
         frame_gen: "off".into(),
         frame_generator: "dlss".into(),
-        fg_backend: "streamline".into(),
+        fg_backend: "ngx".into(),
         reflex: "off".into(),
         vrs: "off".into(),
         title_profile: "off".into(),
@@ -369,25 +386,152 @@ pub fn builtin_presets() -> Vec<LaunchPresetInfo> {
         dsp_reverb: true,
         no_tearing: false,
         fast_replace_shaders: false,
+        mfg_unlocker: false,
+        preload_threads: "auto".into(),
+        custom_f10_mode: false,
+        hires_sleep: true,
+        dev_log: false,
     };
 
-    vec![
+    let mut presets = vec![
+        // ======================== STOCK ========================
         LaunchPresetInfo {
             id: "Native1080Stock".into(),
             name_ru: "Нативный 1080p (Сток)".into(),
             name_en: "Native 1080p (Stock)".into(),
-            desc_ru: "100% оригинальная графика консоли (1920×1080, без DLSS/VRS, полные текстуры, адаптивный бюджет VRAM)".into(),
+            desc_ru: "100% оригинальная графика консоли (1920×1080, без DLSS/VRS, полные текстуры, авто-бюджет VRAM)".into(),
             desc_en: "100% stock console visuals (1920×1080, no DLSS/VRS, full textures, VRAM-adaptive stream budget)".into(),
             badge: "STOCK".into(),
+            category: "stock".into(),
+            preferred_console: None,
+            target_gpu_ru: "Любой DX12 GPU (8+ ГБ VRAM)".into(),
+            target_gpu_en: "Any DX12 GPU (8+ GB VRAM)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "25–35 FPS (базовый)".into(),
+            expected_fps_en: "25–35 FPS (base)".into(),
+            recommended_xml_profile: Some("stock".into()),
+            is_compile_profile: false,
             options: stock_base.clone(),
         },
         LaunchPresetInfo {
+            id: "Native1080Turbo".into(),
+            name_ru: "Нативный 1080p Turbo (Без апскейлера)".into(),
+            name_en: "Native 1080p Turbo (No Upscaler)".into(),
+            desc_ru: "Чистый нативный рендер 1080p без DLSS/FSR с Foveated VRS, профилем Turbo и быстрыми шейдерами".into(),
+            desc_en: "Clean native 1080p TAA render without external upscaler, using Foveated VRS, Turbo profile, and fast shaders".into(),
+            badge: "TURBO".into(),
+            category: "stock".into(),
+            preferred_console: None,
+            target_gpu_ru: "Любой DX12 GPU (8+ ГБ VRAM)".into(),
+            target_gpu_en: "Any DX12 GPU (8+ GB VRAM)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "35–50 FPS (натив)".into(),
+            expected_fps_en: "35–50 FPS (native)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "Native1080Turbo".into(),
+                vrs: "foveated".into(),
+                title_profile: "turbo".into(),
+                texture_detail: "1 level down".into(),
+                fast_replace_shaders: true,
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "CustomF10".into(),
+            name_ru: "Свободный режим F10 / settings.ini".into(),
+            name_en: "Custom F10 / settings.ini Mode".into(),
+            desc_ru: "Не блокирует графические LARP_* переменные — меню F10 в игре и settings.ini работают в реальном времени".into(),
+            desc_en: "Omits locked graphics LARP_* overrides so in-game F10 overlay and settings.ini have full live control".into(),
+            badge: "F10 / INI".into(),
+            category: "stock".into(),
+            preferred_console: None,
+            target_gpu_ru: "Любой GPU (ручная настройка через F10 / settings.ini)".into(),
+            target_gpu_en: "Any GPU (live tuning via F10 menu / settings.ini)".into(),
+            min_vram_gb: 6,
+            expected_fps_ru: "Зависит от настроек F10".into(),
+            expected_fps_en: "Depends on F10 settings".into(),
+            recommended_xml_profile: None,
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "CustomF10".into(),
+                custom_f10_mode: true,
+                ..stock_base.clone()
+            },
+        },
+        // ======================== FPS ========================
+        LaunchPresetInfo {
+            id: "BalancedFPS".into(),
+            name_ru: "Сбалансированный FPS (FSR Quality)".into(),
+            name_en: "Balanced FPS (FSR Quality)".into(),
+            desc_ru: "Универсальный баланс чёткости и плавности: FSR Quality + Foveated VRS + Balanced + полные текстуры".into(),
+            desc_en: "All-around clarity and smoothness: FSR Quality + Foveated VRS + Balanced title tune + full textures".into(),
+            badge: "BALANCED".into(),
+            category: "fps".into(),
+            preferred_console: None,
+            target_gpu_ru: "Любой DX12 GPU (NVIDIA / AMD / Intel 8+ ГБ)".into(),
+            target_gpu_en: "Any DX12 GPU (NVIDIA / AMD / Intel 8+ GB)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "35–48 FPS (базовый)".into(),
+            expected_fps_en: "35–48 FPS (base)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "BalancedFPS".into(),
+                upscaler: "fsr".into(),
+                upscaler_scale: "quality".into(),
+                vrs: "foveated".into(),
+                title_profile: "balanced".into(),
+                texture_detail: "full".into(),
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "UltraFPS1080".into(),
+            name_ru: "Максимум базового FPS (1080p)".into(),
+            name_en: "Max Base FPS (1080p)".into(),
+            desc_ru: "Максимальный реальный FPS без генерации кадров: FSR Performance + VRS 2×2 + Turbo + быстрые шейдеры + без DSP Reverb".into(),
+            desc_en: "Maximum native base FPS without frame gen: FSR Performance + VRS 2×2 + Turbo + fast shaders + DSP Reverb off".into(),
+            badge: "MAX FPS".into(),
+            category: "fps".into(),
+            preferred_console: None,
+            target_gpu_ru: "Любой DX12 GPU (упор на максимум базового FPS)".into(),
+            target_gpu_en: "Any DX12 GPU (maximum base FPS focus)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "45–60+ FPS (базовый)".into(),
+            expected_fps_en: "45–60+ FPS (base)".into(),
+            recommended_xml_profile: Some("low".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "UltraFPS1080".into(),
+                upscaler: "fsr".into(),
+                upscaler_scale: "performance".into(),
+                vrs: "2x2".into(),
+                title_profile: "turbo".into(),
+                texture_detail: "1 level down".into(),
+                fast_replace_shaders: true,
+                dsp_reverb: false,
+                ..stock_base.clone()
+            },
+        },
+        // ======================== DLSS ========================
+        LaunchPresetInfo {
             id: "QualityVisual".into(),
-            name_ru: "Качество DLSS (Без FG)".into(),
+            name_ru: "DLSS Quality (Чёткость без FG)".into(),
             name_en: "DLSS Quality (No FG)".into(),
-            desc_ru: "Максимальная чёткость с DLSS Quality, полными текстурами и повышенным базовым FPS (+35..55%)".into(),
-            desc_en: "High visual clarity with DLSS Quality, full textures, and +35..55% base FPS headroom".into(),
-            badge: "DLSS".into(),
+            desc_ru: "Максимальная чёткость на RTX с DLSS Quality, Reflex On и полными текстурами без генерации кадров".into(),
+            desc_en: "Crisp RTX visual quality with DLSS Quality, Reflex On, full textures, and zero FG latency overhead".into(),
+            badge: "DLSS Q".into(),
+            category: "dlss".into(),
+            preferred_console: None,
+            target_gpu_ru: "NVIDIA RTX 20 / 30 / 40 / 50 (8+ ГБ)".into(),
+            target_gpu_en: "NVIDIA RTX 20 / 30 / 40 / 50 (8+ GB)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "35–50 FPS (высокая чёткость)".into(),
+            expected_fps_en: "35–50 FPS (high clarity)".into(),
+            recommended_xml_profile: Some("stock".into()),
+            is_compile_profile: false,
             options: LaunchOptions {
                 preset_id: "QualityVisual".into(),
                 upscaler: "dlss".into(),
@@ -397,97 +541,373 @@ pub fn builtin_presets() -> Vec<LaunchPresetInfo> {
             },
         },
         LaunchPresetInfo {
-            id: "FSR1080Turbo".into(),
-            name_ru: "FSR 3.1 Turbo (AMD / Универсальный)".into(),
-            name_en: "FSR 3.1 Turbo (Universal)".into(),
-            desc_ru: "Стабильные 30+ FPS на любых GPU: FSR 3.1 Quality + Foveated VRS + профиль Turbo".into(),
-            desc_en: "Smooth 30+ base FPS on any GPU: FSR 3.1 Quality + Foveated VRS + Turbo profile".into(),
-            badge: "FSR 3.1".into(),
+            id: "DLSSBalanced2x".into(),
+            name_ru: "DLSS Balanced + FG 2× (NGX)".into(),
+            name_en: "DLSS Balanced + FG 2× (NGX)".into(),
+            desc_ru: "Плавные 65–90 FPS на RTX 40/50 через стабильный NGX бэкенд, Reflex Boost, Foveated VRS и полные текстуры".into(),
+            desc_en: "Smooth 65–90 FPS on RTX 40/50 via rock-solid NGX FG 2×, Reflex Boost, Foveated VRS, and full textures".into(),
+            badge: "DLSS 2x".into(),
+            category: "dlss".into(),
+            preferred_console: None,
+            target_gpu_ru: "NVIDIA RTX 40 / 50 (8+ ГБ VRAM)".into(),
+            target_gpu_en: "NVIDIA RTX 40 / 50 (8+ GB VRAM)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "65–90 FPS (FG 2× NGX)".into(),
+            expected_fps_en: "65–90 FPS (FG 2× NGX)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
             options: LaunchOptions {
-                preset_id: "FSR1080Turbo".into(),
-                stream_budget_mb: Some(2816),
-                upscaler: "fsr".into(),
-                upscaler_scale: "quality".into(),
+                preset_id: "DLSSBalanced2x".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "balanced".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "ngx".into(),
+                reflex: "boost".into(),
                 vrs: "foveated".into(),
-                title_profile: "turbo".into(),
-                texture_detail: "1 level down".into(),
-                ..stock_base.clone()
-            },
-        },
-        LaunchPresetInfo {
-            id: "Native1080Turbo".into(),
-            name_ru: "Нативный 1080p Turbo (Без DLSS)".into(),
-            name_en: "Native 1080p Turbo (No DLSS)".into(),
-            desc_ru: "Чистый нативный рендер без апскейлера с Foveated VRS и оптимизацией сцены Turbo".into(),
-            desc_en: "Native TAA render without external upscaler, using Foveated VRS and Turbo profile".into(),
-            badge: "TURBO".into(),
-            options: LaunchOptions {
-                preset_id: "Native1080Turbo".into(),
-                stream_budget_mb: Some(2816),
-                vrs: "foveated".into(),
-                title_profile: "turbo".into(),
-                texture_detail: "1 level down".into(),
+                title_profile: "balanced".into(),
+                texture_detail: "full".into(),
                 ..stock_base.clone()
             },
         },
         LaunchPresetInfo {
             id: "DLSS3x".into(),
-            name_ru: "DLSS Quality + MFG 3×".into(),
-            name_en: "DLSS Quality + MFG 3×".into(),
-            desc_ru: "80–100+ итоговых FPS на RTX 40/50: DLSS Quality + Streamline MFG 3× + Reflex Boost".into(),
-            desc_en: "80–100+ output FPS on RTX 40/50: DLSS Quality + Streamline MFG 3× + Reflex Boost".into(),
-            badge: "MFG 3×".into(),
+            name_ru: "DLSS Quality + MFG 3× (NGX)".into(),
+            name_en: "DLSS Quality + MFG 3× (NGX)".into(),
+            desc_ru: "90–125 FPS на RTX 50 (и RTX 40 с MFG Unlocker): DLSS Quality + NGX MFG 3× + Reflex Boost + Turbo".into(),
+            desc_en: "90–125 output FPS on RTX 50 (or RTX 40 with MFG Unlocker): DLSS Quality + NGX MFG 3× + Reflex Boost + Turbo".into(),
+            badge: "MFG 3x".into(),
+            category: "dlss".into(),
+            preferred_console: None,
+            target_gpu_ru: "NVIDIA RTX 50 (RTX 40 с MFG Unlocker)".into(),
+            target_gpu_en: "NVIDIA RTX 50 (RTX 40 w/ MFG Unlocker)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "90–125 FPS (MFG 3× NGX)".into(),
+            expected_fps_en: "90–125 FPS (MFG 3× NGX)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
             options: LaunchOptions {
                 preset_id: "DLSS3x".into(),
-                stream_budget_mb: Some(2816),
                 upscaler: "dlss".into(),
                 upscaler_scale: "quality".into(),
                 frame_gen: "3x".into(),
                 frame_generator: "dlss".into(),
-                fg_backend: "streamline".into(),
+                fg_backend: "ngx".into(),
                 reflex: "boost".into(),
                 vrs: "foveated".into(),
                 title_profile: "turbo".into(),
                 texture_detail: "1 level down".into(),
+                fast_replace_shaders: true,
                 ..stock_base.clone()
             },
         },
         LaunchPresetInfo {
             id: "DLSS4xMax".into(),
-            name_ru: "DLSS Perf + MFG 4× Max".into(),
-            name_en: "DLSS Perf + MFG 4× Max".into(),
-            desc_ru: "Максимальный потолок FPS с DLSS Performance + MFG 4× + Reflex Boost".into(),
-            desc_en: "Maximum output FPS ceiling with DLSS Performance + MFG 4× + Reflex Boost".into(),
-            badge: "MFG 4×".into(),
+            name_ru: "DLSS Perf + MFG 4× Max (NGX)".into(),
+            name_en: "DLSS Perf + MFG 4× Max (NGX)".into(),
+            desc_ru: "Максимальный потолок FPS: DLSS Performance + NGX MFG 4× + Reflex Boost + быстрые шейдеры + без DSP Reverb".into(),
+            desc_en: "Maximum output FPS ceiling: DLSS Performance + NGX MFG 4× + Reflex Boost + fast shaders + DSP Reverb off".into(),
+            badge: "MFG 4x".into(),
+            category: "dlss".into(),
+            preferred_console: None,
+            target_gpu_ru: "NVIDIA RTX 50 (RTX 40 с MFG Unlocker)".into(),
+            target_gpu_en: "NVIDIA RTX 50 (RTX 40 w/ MFG Unlocker)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "120–165+ FPS (MFG 4× NGX)".into(),
+            expected_fps_en: "120–165+ FPS (MFG 4× NGX)".into(),
+            recommended_xml_profile: Some("low".into()),
+            is_compile_profile: false,
             options: LaunchOptions {
                 preset_id: "DLSS4xMax".into(),
-                stream_budget_mb: Some(2816),
                 upscaler: "dlss".into(),
                 upscaler_scale: "performance".into(),
                 frame_gen: "4x".into(),
                 frame_generator: "dlss".into(),
-                fg_backend: "streamline".into(),
+                fg_backend: "ngx".into(),
                 reflex: "boost".into(),
                 vrs: "foveated".into(),
                 title_profile: "turbo".into(),
+                texture_detail: "1 level down".into(),
+                fast_replace_shaders: true,
+                dsp_reverb: false,
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "DLSS6xBlackwell".into(),
+            name_ru: "DLSS Balanced + MFG 6× (Blackwell)".into(),
+            name_en: "DLSS Balanced + MFG 6× (Blackwell)".into(),
+            desc_ru: "Эксклюзив для RTX 50 и мониторов 180–240+ Гц: DLSS Balanced + NGX MFG 6× + Reflex Boost + Turbo".into(),
+            desc_en: "RTX 50 Blackwell high-refresh profile (180–240+ Hz): DLSS Balanced + NGX MFG 6× + Reflex Boost + Turbo".into(),
+            badge: "MFG 6x".into(),
+            category: "dlss".into(),
+            preferred_console: None,
+            target_gpu_ru: "NVIDIA RTX 50 Blackwell (монитор 180–240+ Гц)".into(),
+            target_gpu_en: "NVIDIA RTX 50 Blackwell (180–240+ Hz monitor)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "180–240+ FPS (MFG 6× NGX)".into(),
+            expected_fps_en: "180–240+ FPS (MFG 6× NGX)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "DLSS6xBlackwell".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "balanced".into(),
+                frame_gen: "6x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "ngx".into(),
+                reflex: "boost".into(),
+                vrs: "foveated".into(),
+                title_profile: "turbo".into(),
+                texture_detail: "1 level down".into(),
+                fast_replace_shaders: true,
+                ..stock_base.clone()
+            },
+        },
+        // ======================== FSR / UNIVERSAL ========================
+        LaunchPresetInfo {
+            id: "FSR1080Turbo".into(),
+            name_ru: "FSR 3.1 Turbo (AMD / Универсальный)".into(),
+            name_en: "FSR 3.1 Turbo (Universal)".into(),
+            desc_ru: "Стабильные 38–52 базовых FPS на любых GPU: FSR 3.1 Quality + Foveated VRS + Turbo + быстрые шейдеры".into(),
+            desc_en: "Smooth 38–52 base FPS on any GPU: FSR 3.1 Quality + Foveated VRS + Turbo + fast shaders".into(),
+            badge: "FSR 3.1".into(),
+            category: "fsr".into(),
+            preferred_console: None,
+            target_gpu_ru: "AMD Radeon / Intel Arc / NVIDIA GTX-RTX".into(),
+            target_gpu_en: "AMD Radeon / Intel Arc / NVIDIA GTX-RTX".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "38–52 FPS (FSR 3.1)".into(),
+            expected_fps_en: "38–52 FPS (FSR 3.1)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "FSR1080Turbo".into(),
+                upscaler: "fsr".into(),
+                upscaler_scale: "quality".into(),
+                vrs: "foveated".into(),
+                title_profile: "turbo".into(),
+                texture_detail: "1 level down".into(),
+                fast_replace_shaders: true,
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "FSR31FG2x".into(),
+            name_ru: "FSR 3.1 Balanced + FSR FG 2×".into(),
+            name_en: "FSR 3.1 Balanced + FSR FG 2×".into(),
+            desc_ru: "Кросс-вендорная генерация кадров FSR 3.1 FG 2× для AMD, Intel Arc и NVIDIA RTX 20/30".into(),
+            desc_en: "Cross-vendor FSR 3.1 Frame Generation 2× for AMD Radeon, Intel Arc, and NVIDIA RTX 20/30+".into(),
+            badge: "FSR FG".into(),
+            category: "fsr".into(),
+            preferred_console: None,
+            target_gpu_ru: "AMD Radeon / Intel Arc / RTX 20–50 (8+ ГБ)".into(),
+            target_gpu_en: "AMD Radeon / Intel Arc / RTX 20–50 (8+ GB)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "65–95 FPS (FSR FG 2×)".into(),
+            expected_fps_en: "65–95 FPS (FSR FG 2×)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "FSR31FG2x".into(),
+                upscaler: "fsr".into(),
+                upscaler_scale: "balanced".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "fsr".into(),
+                fg_backend: "ngx".into(),
+                reflex: "on".into(),
+                vrs: "foveated".into(),
+                title_profile: "balanced".into(),
                 texture_detail: "1 level down".into(),
                 ..stock_base.clone()
             },
         },
         LaunchPresetInfo {
-            id: "FirstLaunchCompile".into(),
-            name_ru: "Первый запуск (Компиляция + pack-cache)".into(),
-            name_en: "First Launch (Compile + pack-cache)".into(),
-            desc_ru: "Прогрев всех шейдеров и пайплайнов с автоматической упаковкой в shaders.pak / blobs.pak после выхода".into(),
-            desc_en: "Warms shader & pipeline caches and automatically packs shaders.pak / blobs.pak on exit".into(),
-            badge: "INIT".into(),
+            id: "UniversalMVFG3x".into(),
+            name_ru: "Универсальный MVFG 3× (AMD / Intel / RTX)".into(),
+            name_en: "Universal MVFG 3× (Any DX12 GPU)".into(),
+            desc_ru: "Трёхкратная генерация кадров по векторам движения на любой DX12 видеокарте + FSR Quality".into(),
+            desc_en: "Motion-vector 3× frame generation on any DX12 GPU paired with FSR Quality and Foveated VRS".into(),
+            badge: "MVFG 3x".into(),
+            category: "fsr".into(),
+            preferred_console: None,
+            target_gpu_ru: "Любой DX12 GPU (AMD / Intel / RTX 20–30)".into(),
+            target_gpu_en: "Any DX12 GPU (AMD / Intel / RTX 20–30)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "85–115 FPS (MVFG 3×)".into(),
+            expected_fps_en: "85–115 FPS (MVFG 3×)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
             options: LaunchOptions {
-                preset_id: "FirstLaunchCompile".into(),
+                preset_id: "UniversalMVFG3x".into(),
+                upscaler: "fsr".into(),
+                upscaler_scale: "quality".into(),
+                frame_gen: "3x".into(),
+                frame_generator: "mvfg".into(),
+                fg_backend: "ngx".into(),
+                reflex: "off".into(),
+                vrs: "foveated".into(),
+                title_profile: "balanced".into(),
+                texture_detail: "1 level down".into(),
+                ..stock_base.clone()
+            },
+        },
+    ];
+
+    if has_dittosr {
+        presets.push(LaunchPresetInfo {
+            id: "DittoSRBalanced".into(),
+            name_ru: "DittoSR Quality + Ditto FG 2×".into(),
+            name_en: "DittoSR Quality + Ditto FG 2×".into(),
+            desc_ru: "Альтернативный нейро-апскейлер DittoSR Quality + генерация кадров Ditto 2× (активен при наличии dittosr/)".into(),
+            desc_en: "Alternative DittoSR Quality upscaler + Ditto 2× frame generation (available when dittosr/ is installed)".into(),
+            badge: "DITTO".into(),
+            category: "fsr".into(),
+            preferred_console: None,
+            target_gpu_ru: "Любой DX12 GPU (требуется папка dittosr)".into(),
+            target_gpu_en: "Any DX12 GPU (requires dittosr bundle)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "60–85 FPS (DittoSR + FG 2×)".into(),
+            expected_fps_en: "60–85 FPS (DittoSR + FG 2×)".into(),
+            recommended_xml_profile: Some("stock".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "DittoSRBalanced".into(),
+                upscaler: "dittosr".into(),
+                upscaler_scale: "quality".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "ditto".into(),
+                fg_backend: "ngx".into(),
+                vrs: "foveated".into(),
+                title_profile: "balanced".into(),
+                texture_detail: "full".into(),
+                ..stock_base.clone()
+            },
+        });
+    }
+
+    // ======================== VISUAL / 1440p ========================
+    presets.extend([
+        LaunchPresetInfo {
+            id: "Visual1440pDLSS".into(),
+            name_ru: "1440p Качество (Series X + DLSS Q)".into(),
+            name_en: "1440p Quality (Series X + DLSS Q)".into(),
+            desc_ru: "Профиль Xbox Series X в 2560×1440 с DLSS Quality, полными текстурами и без VRS/title_tune".into(),
+            desc_en: "Xbox Series X profile at 2560×1440 with DLSS Quality, full textures, and untouched console fidelity".into(),
+            badge: "1440p Q".into(),
+            category: "visual".into(),
+            preferred_console: Some(ConsoleModel::SeriesX),
+            target_gpu_ru: "NVIDIA RTX 3080 / 4070+ (12+ ГБ VRAM)".into(),
+            target_gpu_en: "NVIDIA RTX 3080 / 4070+ (12+ GB VRAM)".into(),
+            min_vram_gb: 12,
+            expected_fps_ru: "32–48 FPS (чёткий 1440p)".into(),
+            expected_fps_en: "32–48 FPS (crisp 1440p)".into(),
+            recommended_xml_profile: Some("high".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "Visual1440pDLSS".into(),
+                console: ConsoleModel::SeriesX,
+                resolution: "2560x1440".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "quality".into(),
+                reflex: "on".into(),
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "SeriesXUltra1440".into(),
+            name_ru: "Series X Ultra 1440p + DLSS FG 2×".into(),
+            name_en: "Series X Ultra 1440p + DLSS FG 2×".into(),
+            desc_ru: "Максимальная детализация 2560×1440 (Series X, LOD 1.5×, полные текстуры, DLSS Q + NGX FG 2×)".into(),
+            desc_en: "Maximum 2560×1440 fidelity (Series X, 1.5× LOD distance, full textures, DLSS Q + NGX FG 2×)".into(),
+            badge: "SERIES X".into(),
+            category: "visual".into(),
+            preferred_console: Some(ConsoleModel::SeriesX),
+            target_gpu_ru: "NVIDIA RTX 4080 / 5070 Ti / 5080 / 5090 (16+ ГБ)".into(),
+            target_gpu_en: "NVIDIA RTX 4080 / 5070 Ti / 5080 / 5090 (16+ GB)".into(),
+            min_vram_gb: 16,
+            expected_fps_ru: "65–100 FPS (1440p Ultra + FG 2×)".into(),
+            expected_fps_en: "65–100 FPS (1440p Ultra + FG 2×)".into(),
+            recommended_xml_profile: Some("ultra".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "SeriesXUltra1440".into(),
+                console: ConsoleModel::SeriesX,
+                resolution: "2560x1440".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "quality".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "ngx".into(),
+                reflex: "boost".into(),
+                lod_scale: "1.5".into(),
+                ..stock_base.clone()
+            },
+        },
+        // ======================== LOW VRAM ========================
+        LaunchPresetInfo {
+            id: "LowVramPotato".into(),
+            name_ru: "Минимум VRAM 6–8 ГБ (936p + FSR Perf)".into(),
+            name_en: "Low VRAM 6–8 GB (936p + FSR Perf)".into(),
+            desc_ru: "Безопасный профиль для 6–8 ГБ GPU: 1664×936, FSR Performance, VRS 2×2, текстуры −2 уровня, бюджет 2560 МБ".into(),
+            desc_en: "VRAM-safe profile for 6–8 GB GPUs: 1664×936, FSR Performance, VRS 2×2, textures −2 levels, 2560 MB budget".into(),
+            badge: "LOW VRAM".into(),
+            category: "low_vram".into(),
+            preferred_console: Some(ConsoleModel::SeriesS),
+            target_gpu_ru: "GPU 6–8 ГБ VRAM (RTX 2060 / 3060 Laptop / RX 6600)".into(),
+            target_gpu_en: "6–8 GB VRAM GPUs (RTX 2060 / 3060 Laptop / RX 6600)".into(),
+            min_vram_gb: 6,
+            expected_fps_ru: "40–60 FPS (минимум VRAM)".into(),
+            expected_fps_en: "40–60 FPS (minimal VRAM)".into(),
+            recommended_xml_profile: Some("low".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "LowVramPotato".into(),
+                console: ConsoleModel::SeriesS,
+                resolution: "1664x936".into(),
+                stream_budget_mb: Some(2560),
+                upscaler: "fsr".into(),
+                upscaler_scale: "performance".into(),
+                vrs: "2x2".into(),
+                title_profile: "turbo".into(),
+                texture_detail: "2 levels down".into(),
+                lod_scale: "default".into(),
+                fast_replace_shaders: true,
+                dsp_reverb: false,
+                kept_max_mb: 1536,
+                ..stock_base.clone()
+            },
+        },
+        // ======================== MAINTENANCE ========================
+        LaunchPresetInfo {
+            id: "CompileAllShaders".into(),
+            name_ru: "Скомпилировать все шейдеры (Офлайн + pack-cache)".into(),
+            name_en: "Compile All Shaders (Offline + pack-cache)".into(),
+            desc_ru: "Полная офлайн-компиляция всех шейдеров и пайплайнов (LARP_PRELOAD=1) с авто-упаковкой в shaders.pak / blobs.pak".into(),
+            desc_en: "Full unattended shader & pipeline compilation (LARP_PRELOAD=1) with automatic pack-cache into shaders.pak / blobs.pak".into(),
+            badge: "COMPILE".into(),
+            category: "maintenance".into(),
+            preferred_console: None,
+            target_gpu_ru: "Любой GPU (прогрев кэша до игры или после обновления драйвера)".into(),
+            target_gpu_en: "Any GPU (cache warm-up before play or after driver update)".into(),
+            min_vram_gb: 6,
+            expected_fps_ru: "Прогрев кэша (авто-выход)".into(),
+            expected_fps_en: "Cache warm-up (auto-exit)".into(),
+            recommended_xml_profile: None,
+            is_compile_profile: true,
+            options: LaunchOptions {
+                preset_id: "CompileAllShaders".into(),
                 auto_pack_after_compile: true,
                 ..stock_base
             },
         },
-    ]
+    ]);
+
+    presets
+}
+
+pub fn builtin_presets() -> Vec<LaunchPresetInfo> {
+    builtin_launch_presets_for_port(false)
 }
 
 /// Computes the recommended stream budget (in MB) based on real physical VRAM
@@ -501,11 +921,19 @@ pub fn resolve_auto_stream_budget(
     if vram_mib == 0 {
         return 0;
     }
-    // < 7.5 GiB or >= 9.5 GiB: let port manage budget automatically (0 = omitted).
-    if vram_mib < 7_600 || vram_mib >= 9_800 {
+    // 6 GB class GPU (5_000..7_600 MiB): explicit safe floor above 2048 MiB TileHeap boot crash threshold.
+    if (5_000..7_600).contains(&vram_mib) {
+        return if fg_enabled { 2432 } else { 2560 };
+    }
+    // < 5 GiB or >= 9.5 GiB: let port manage budget automatically (0 = omitted).
+    if vram_mib < 5_000 || vram_mib >= 9_800 {
         return 0;
     }
-    let heavy_output = fg_enabled || resolution == "2560x1440" || resolution == "3840x2160";
+    let heavy_output = fg_enabled
+        || matches!(
+            resolution,
+            "2560x1440" | "3440x1440" | "3840x2160" | "5120x1440"
+        );
     // 8 GB class GPU (e.g. RTX 5060 / 4060 / 3070)
     match console {
         ConsoleModel::SeriesX => {
@@ -531,8 +959,11 @@ pub fn resolve_auto_stream_budget(
 /// (1080p) so the title's streamer avoids tight refusal loops on P-cores.
 pub fn resolve_effective_stream_budget(opts: &LaunchOptions, vram_mib: u64) -> u32 {
     let fg_enabled = !opts.frame_gen.is_empty() && opts.frame_gen != "off";
-    let heavy_output =
-        fg_enabled || opts.resolution == "2560x1440" || opts.resolution == "3840x2160";
+    let heavy_output = fg_enabled
+        || matches!(
+            opts.resolution.as_str(),
+            "2560x1440" | "3440x1440" | "3840x2160" | "5120x1440"
+        );
     match opts.stream_budget_mb {
         None => resolve_auto_stream_budget(vram_mib, &opts.console, fg_enabled, &opts.resolution),
         Some(2816)
@@ -625,6 +1056,7 @@ pub fn default_config() -> LauncherConfig {
         skin: SkinId::ViceLight,
         game_dir,
         storage_dir: String::new(),
+        ru_dub_backup_dir: String::new(),
         active_port_id: "my-port".into(),
         auto_check_updates: true,
         auto_backup: true,
@@ -769,14 +1201,30 @@ pub fn normalize_ports(cfg: &mut LauncherConfig) {
         }
         cfg.version = 4;
     }
+    // Always migrate legacy preset id `FirstLaunchCompile` -> `CompileAllShaders`
+    // and ensure `preload_threads` carries a valid default.
+    if cfg.launch_options.preset_id == "FirstLaunchCompile" {
+        cfg.launch_options.preset_id = "CompileAllShaders".into();
+    }
+    if cfg.launch_options.preload_threads.trim().is_empty() {
+        cfg.launch_options.preload_threads = "auto".into();
+    }
+    if cfg.launch_options.resolution == "1600x900" {
+        cfg.launch_options.resolution = "1664x936".into();
+    }
 }
 
 pub fn load_config_from(path: &Path) -> LauncherConfig {
     if let Ok(text) = fs::read_to_string(path) {
         if let Ok(mut cfg) = serde_json::from_str::<LauncherConfig>(&text) {
             let prev_ver = cfg.version;
+            let prev_preset = cfg.launch_options.preset_id.clone();
+            let prev_res = cfg.launch_options.resolution.clone();
             normalize_ports(&mut cfg);
-            if cfg.version != prev_ver {
+            if cfg.version != prev_ver
+                || cfg.launch_options.preset_id != prev_preset
+                || cfg.launch_options.resolution != prev_res
+            {
                 let _ = save_config_to(path, &cfg);
             }
             return cfg;
@@ -829,10 +1277,29 @@ mod tests {
 
     #[test]
     fn auto_stream_budget_respects_vram_tiers() {
+        // Unknown GPU VRAM -> 0 (omit flag, let port decide)
         assert_eq!(
-            resolve_auto_stream_budget(6144, &ConsoleModel::SeriesS, false, "1920x1080"),
+            resolve_auto_stream_budget(0, &ConsoleModel::SeriesS, false, "1920x1080"),
             0
         );
+        // 6 GB class GPU (5_000..7_600 MiB): safe floor above 2048 MiB TileHeap crash threshold
+        assert_eq!(
+            resolve_auto_stream_budget(6144, &ConsoleModel::SeriesS, false, "1920x1080"),
+            2560
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(6144, &ConsoleModel::SeriesS, true, "1920x1080"),
+            2432
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(5600, &ConsoleModel::SeriesX, false, "1920x1080"),
+            2560
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(5600, &ConsoleModel::SeriesX, true, "2560x1440"),
+            2432
+        );
+        // 8 GB class GPU: 1080p vs heavy outputs (FG, 1440p, 3440x1440, 3840x2160, 5120x1440)
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, false, "1920x1080"),
             3648
@@ -846,6 +1313,14 @@ mod tests {
             3520
         );
         assert_eq!(
+            resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, false, "3440x1440"),
+            3520
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, false, "5120x1440"),
+            3520
+        );
+        assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesX, false, "1920x1080"),
             3584
         );
@@ -854,22 +1329,176 @@ mod tests {
             3456
         );
         assert_eq!(
+            resolve_auto_stream_budget(7895, &ConsoleModel::SeriesX, false, "3440x1440"),
+            3456
+        );
+        assert_eq!(
+            resolve_auto_stream_budget(7895, &ConsoleModel::SeriesX, false, "5120x1440"),
+            3456
+        );
+        // >= 10 GB GPU -> 0 (let port auto-scale)
+        assert_eq!(
             resolve_auto_stream_budget(12288, &ConsoleModel::SeriesX, false, "1920x1080"),
             0
         );
 
+        // DLSS3x now uses Auto (None) stream budget -> 3520 SeriesS+FG / 3456 SeriesX+FG on 8GB, 0 on 12GB.
         let mut opts = builtin_presets()
             .into_iter()
             .find(|p| p.id == "DLSS3x")
             .unwrap()
             .options;
-        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 2816);
+        assert_eq!(opts.stream_budget_mb, None);
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3520);
+        assert_eq!(resolve_effective_stream_budget(&opts, 12288), 0);
         opts.console = ConsoleModel::SeriesX;
-        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3328);
-        opts.frame_gen = "off".into();
         assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3456);
+        opts.frame_gen = "off".into();
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3584);
+
+        // Explicit 2816 on Series X + 8GB still lifts to 3328 (heavy) / 3456 (1080p)
+        opts.stream_budget_mb = Some(2816);
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3456);
+        opts.resolution = "3440x1440".into();
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3328);
         opts.stream_budget_mb = Some(3072);
         assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3072);
+
+        // LowVramPotato carries explicit 2560 MiB + 1536 kept_max_mb
+        let low_vram = builtin_presets()
+            .into_iter()
+            .find(|p| p.id == "LowVramPotato")
+            .unwrap()
+            .options;
+        assert_eq!(low_vram.resolution, "1664x936");
+        assert_eq!(low_vram.stream_budget_mb, Some(2560));
+        assert_eq!(low_vram.kept_max_mb, 1536);
+        assert_eq!(resolve_effective_stream_budget(&low_vram, 6144), 2560);
+    }
+
+    #[test]
+    fn builtin_preset_catalog_has_all_17_plus_1_dittosr_and_invariants() {
+        let base = builtin_launch_presets_for_port(false);
+        let with_ditto = builtin_launch_presets_for_port(true);
+        assert_eq!(base.len(), 17, "17 shipped presets without dittosr");
+        assert_eq!(with_ditto.len(), 18, "18 presets with conditional DittoSRBalanced");
+        assert!(!base.iter().any(|p| p.id == "DittoSRBalanced"));
+        assert!(with_ditto.iter().any(|p| p.id == "DittoSRBalanced"));
+
+        let expected_ids = [
+            "Native1080Stock",
+            "Native1080Turbo",
+            "CustomF10",
+            "BalancedFPS",
+            "UltraFPS1080",
+            "QualityVisual",
+            "DLSSBalanced2x",
+            "DLSS3x",
+            "DLSS4xMax",
+            "DLSS6xBlackwell",
+            "FSR1080Turbo",
+            "FSR31FG2x",
+            "UniversalMVFG3x",
+            "DittoSRBalanced",
+            "Visual1440pDLSS",
+            "SeriesXUltra1440",
+            "LowVramPotato",
+            "CompileAllShaders",
+        ];
+        for id in expected_ids {
+            assert!(
+                with_ditto.iter().any(|p| p.id == id),
+                "missing preset {id}"
+            );
+        }
+
+        // Check universal invariants across every preset
+        for p in &with_ditto {
+            assert_eq!(p.id, p.options.preset_id);
+            assert!(!p.options.dev_log, "dev_log must default OFF in {}", p.id);
+            assert!(p.options.hires_sleep, "hires_sleep must default ON in {}", p.id);
+            assert_eq!(p.options.preload_threads, "auto");
+            assert_eq!(
+                p.options.fg_backend, "ngx",
+                "all presets must default to ngx backend ({})",
+                p.id
+            );
+            assert!(!p.target_gpu_ru.is_empty() && !p.target_gpu_en.is_empty());
+            assert!(!p.expected_fps_ru.is_empty() && !p.expected_fps_en.is_empty());
+            assert!(p.min_vram_gb >= 6);
+            if p.options.title_profile != "off" {
+                assert_eq!(
+                    p.options.lod_scale, "default",
+                    "preset {} must not compound title_profile with lod_scale",
+                    p.id
+                );
+            }
+            if p.id == "CompileAllShaders" {
+                assert!(p.is_compile_profile);
+                assert_eq!(p.category, "maintenance");
+                assert_eq!(p.preferred_console, None);
+            } else {
+                assert!(!p.is_compile_profile);
+            }
+            if p.id == "CustomF10" {
+                assert!(p.options.custom_f10_mode);
+            } else {
+                assert!(!p.options.custom_f10_mode);
+            }
+        }
+
+        // Verify Series X visual presets and Series S low-VRAM preset preferred_console
+        let find = |id: &str| with_ditto.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(find("Visual1440pDLSS").preferred_console, Some(ConsoleModel::SeriesX));
+        assert_eq!(find("SeriesXUltra1440").preferred_console, Some(ConsoleModel::SeriesX));
+        assert_eq!(find("SeriesXUltra1440").options.lod_scale, "1.5");
+        assert_eq!(find("LowVramPotato").preferred_console, Some(ConsoleModel::SeriesS));
+
+        // Verify port_has_dittosr detects dittosr beside exe
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("rage-workshop-port.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        let mut port = default_config().ports.remove(0);
+        port.exe_path = exe.to_string_lossy().to_string();
+        assert!(!port_has_dittosr(&port));
+        fs::create_dir_all(bin.join("dittosr")).unwrap();
+        assert!(port_has_dittosr(&port));
+    }
+
+    #[test]
+    fn migrates_legacy_first_launch_compile_and_backcompat_serde_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("launcher-config.json");
+
+        let mut base = default_config();
+        base.launch_options.preset_id = "FirstLaunchCompile".into();
+        base.launch_options.resolution = "1600x900".into();
+
+        // Strip all 5 new fields to simulate an existing v4 config from disk
+        let mut val = serde_json::to_value(&base).unwrap();
+        let lo = val.get_mut("launchOptions").unwrap().as_object_mut().unwrap();
+        lo.remove("mfgUnlocker");
+        lo.remove("preloadThreads");
+        lo.remove("customF10Mode");
+        lo.remove("hiresSleep");
+        lo.remove("devLog");
+        fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+
+        let loaded = load_config_from(&path);
+        assert_eq!(loaded.launch_options.preset_id, "CompileAllShaders");
+        assert_eq!(loaded.launch_options.resolution, "1664x936");
+        assert!(!loaded.launch_options.mfg_unlocker);
+        assert_eq!(loaded.launch_options.preload_threads, "auto");
+        assert!(!loaded.launch_options.custom_f10_mode);
+        assert!(loaded.launch_options.hires_sleep);
+        assert!(!loaded.launch_options.dev_log);
+
+        // Migration persisted cleanly to disk
+        let persisted: LauncherConfig =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted.launch_options.preset_id, "CompileAllShaders");
     }
 
     #[test]

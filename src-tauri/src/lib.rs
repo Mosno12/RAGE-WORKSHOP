@@ -4,6 +4,7 @@ mod diagnostics;
 mod github;
 mod models;
 mod mods;
+mod ru_dub;
 mod runner;
 mod saves;
 mod vise;
@@ -16,14 +17,15 @@ use tauri::{AppHandle, Manager, State};
 use crate::models::{
     CacheStatus, GithubCheckResponse, GithubInstallResult, IniEntry, IntegrityReport,
     LaunchPresetInfo, LauncherConfig, LogFileInfo, ModEntry, ModInstallResult, NvProfileStatus,
-    PortDiskStatus, PortProfile, ProcessStatus, SavesOverview, ScanResult, SettingsIniDoc,
-    SettingsXmlDoc, SystemDiagnostics, ViseStatus, XmlParam,
+    PortDiskStatus, PortProfile, ProcessStatus, RuDubStatus, SavesOverview, ScanResult,
+    SettingsIniDoc, SettingsXmlDoc, SystemDiagnostics, ViseStatus, XmlParam,
 };
 use crate::runner::RunningGame;
 
 pub struct AppState {
     pub config: Mutex<LauncherConfig>,
     pub game: Arc<Mutex<RunningGame>>,
+    pub ru_dub: Arc<ru_dub::RuDubControl>,
 }
 
 #[tauri::command]
@@ -46,9 +48,26 @@ fn save_config_cmd(
     Ok(new_config)
 }
 
+fn presets_for_active_port(state: &State<'_, AppState>) -> Result<Vec<LaunchPresetInfo>, String> {
+    let has_dittosr = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard
+            .ports
+            .iter()
+            .find(|p| p.id == guard.active_port_id)
+            .is_some_and(config::port_has_dittosr)
+    };
+    Ok(config::builtin_launch_presets_for_port(has_dittosr))
+}
+
 #[tauri::command]
-fn get_presets() -> Vec<LaunchPresetInfo> {
-    config::builtin_presets()
+fn get_presets(state: State<'_, AppState>) -> Result<Vec<LaunchPresetInfo>, String> {
+    presets_for_active_port(&state)
+}
+
+#[tauri::command]
+fn get_launch_presets_cmd(state: State<'_, AppState>) -> Result<Vec<LaunchPresetInfo>, String> {
+    presets_for_active_port(&state)
 }
 
 #[tauri::command]
@@ -398,6 +417,29 @@ fn restore_settings_xml_backup_cmd(state: State<'_, AppState>) -> Result<Setting
 }
 
 #[tauri::command]
+fn apply_xml_graphics_profile_cmd(
+    state: State<'_, AppState>,
+    profile: String,
+) -> Result<SettingsXmlDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    configs::apply_xml_graphics_profile(&cfg, &profile)
+}
+
+#[tauri::command]
+fn restore_settings_xml_original_cmd(
+    state: State<'_, AppState>,
+) -> Result<SettingsXmlDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    configs::restore_settings_xml_original(&cfg)
+}
+
+#[tauri::command]
 fn load_settings_ini_cmd(state: State<'_, AppState>) -> Result<SettingsIniDoc, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
@@ -585,6 +627,23 @@ fn launch_game_cmd(
 }
 
 #[tauri::command]
+fn compile_all_shaders_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ProcessStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    runner::launch_shader_compile(app, state.game.clone(), &cfg)
+}
+
+#[tauri::command]
+fn cancel_shader_compile_cmd(state: State<'_, AppState>) -> Result<ProcessStatus, String> {
+    runner::cancel_shader_compile(state.game.clone())
+}
+
+#[tauri::command]
 fn stop_game_cmd(state: State<'_, AppState>) -> Result<(), String> {
     runner::stop_game(state.game.clone())
 }
@@ -745,6 +804,101 @@ fn read_log_tail_cmd(path: String, max_lines: Option<usize>) -> Result<String, S
     runner::read_log_tail(&path, max_lines.unwrap_or(200))
 }
 
+#[tauri::command]
+fn get_ru_dub_status_cmd(state: State<'_, AppState>) -> Result<RuDubStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    Ok(ru_dub::get_ru_dub_status(&cfg, &state.ru_dub))
+}
+
+#[tauri::command]
+async fn backup_ru_dub_game_files_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<RuDubStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let control = Arc::clone(&state.ru_dub);
+    let game = Arc::clone(&state.game);
+    tauri::async_runtime::spawn_blocking(move || {
+        ru_dub::backup_game_files(Some(&app), control, game, &cfg, &task_id)
+    })
+    .await
+    .map_err(|e| format!("RU dub backup task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_ru_dub_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_mode: String,
+    local_path: Option<String>,
+    auto_backup: bool,
+    cleanup_temp: bool,
+    task_id: String,
+) -> Result<RuDubStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let control = Arc::clone(&state.ru_dub);
+    let game = Arc::clone(&state.game);
+    ru_dub::install_ru_dub(
+        Some(&app),
+        control,
+        game,
+        &cfg,
+        &source_mode,
+        local_path.as_deref(),
+        auto_backup,
+        cleanup_temp,
+        &task_id,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn uninstall_ru_dub_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<RuDubStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let control = Arc::clone(&state.ru_dub);
+    let game = Arc::clone(&state.game);
+    tauri::async_runtime::spawn_blocking(move || {
+        ru_dub::uninstall_ru_dub(Some(&app), control, game, &cfg, &task_id)
+    })
+    .await
+    .map_err(|e| format!("RU dub uninstall task failed: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_ru_dub_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    ru_dub::cancel_ru_dub(&state.ru_dub);
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_ru_dub_backup_cmd(state: State<'_, AppState>) -> Result<RuDubStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    let control = Arc::clone(&state.ru_dub);
+    tauri::async_runtime::spawn_blocking(move || ru_dub::delete_ru_dub_backup(control, &cfg))
+        .await
+        .map_err(|e| format!("RU dub delete backup task failed: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_cfg = config::load_config();
@@ -770,11 +924,13 @@ pub fn run() {
         .manage(AppState {
             config: Mutex::new(initial_cfg),
             game: Arc::new(Mutex::new(RunningGame::default())),
+            ru_dub: Arc::new(ru_dub::RuDubControl::default()),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config_cmd,
             get_presets,
+            get_launch_presets_cmd,
             get_default_storage_dir_cmd,
             run_diagnostics_cmd,
             scan_for_game_cmd,
@@ -797,6 +953,8 @@ pub fn run() {
             save_settings_xml_params_cmd,
             save_settings_xml_raw_cmd,
             restore_settings_xml_backup_cmd,
+            apply_xml_graphics_profile_cmd,
+            restore_settings_xml_original_cmd,
             load_settings_ini_cmd,
             save_settings_ini_cmd,
             get_saves_overview_cmd,
@@ -806,6 +964,8 @@ pub fn run() {
             check_github_updates_cmd,
             install_github_release_cmd,
             launch_game_cmd,
+            compile_all_shaders_cmd,
+            cancel_shader_compile_cmd,
             stop_game_cmd,
             get_process_status_cmd,
             get_cache_status_cmd,
@@ -815,6 +975,12 @@ pub fn run() {
             apply_nv_profile_uac_cmd,
             list_recent_logs_cmd,
             read_log_tail_cmd,
+            get_ru_dub_status_cmd,
+            backup_ru_dub_game_files_cmd,
+            install_ru_dub_cmd,
+            uninstall_ru_dub_cmd,
+            cancel_ru_dub_cmd,
+            delete_ru_dub_backup_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RAGE Workshop");

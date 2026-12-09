@@ -101,6 +101,7 @@ pub mod query;
 pub mod queue;
 mod queue_behind;
 mod queues;
+mod record_stats;
 pub mod reflex;
 pub mod regions;
 mod residency;

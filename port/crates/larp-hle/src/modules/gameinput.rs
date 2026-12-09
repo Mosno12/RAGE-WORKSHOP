@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -207,7 +207,27 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+const DEFAULT_POLL_MS: u64 = 4;
+const MIN_POLL_MS: u64 = 1;
+const MAX_POLL_MS: u64 = 16;
+
+/// Parses `LARP_INPUT_POLL_MS` (clamped to `1..=16 ms`, default `4 ms`).
+fn parse_poll_ms(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(MIN_POLL_MS, MAX_POLL_MS))
+        .unwrap_or(DEFAULT_POLL_MS);
+    Duration::from_millis(ms)
+}
+
+fn poll_interval() -> Duration {
+    static INTERVAL: OnceLock<Duration> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let interval = parse_poll_ms(std::env::var("LARP_INPUT_POLL_MS").ok().as_deref());
+        tracing::debug!(poll_ms = interval.as_millis() as u64, "gameinput: poll interval");
+        interval
+    })
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -892,11 +912,12 @@ impl Hub {
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
+        let poll = poll_interval();
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(poll);
                 hub.poll();
             }
         });
@@ -904,7 +925,7 @@ impl Hub {
             larp_tracy::thread_name("gameinput: rumble");
             larp_core::cpu::pin_background_thread_normal("gameinput-rumble");
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(poll);
                 hub.rumble();
             }
         });
@@ -1989,5 +2010,25 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::parse_poll_ms;
+    use std::time::Duration;
+
+    #[test]
+    fn input_poll_interval_defaults_to_4ms_and_clamps_1_to_16ms() {
+        assert_eq!(parse_poll_ms(None), Duration::from_millis(4));
+        assert_eq!(parse_poll_ms(Some("")), Duration::from_millis(4));
+        assert_eq!(parse_poll_ms(Some("bogus")), Duration::from_millis(4));
+        assert_eq!(parse_poll_ms(Some("-2")), Duration::from_millis(4));
+        assert_eq!(parse_poll_ms(Some("0")), Duration::from_millis(1));
+        assert_eq!(parse_poll_ms(Some("1")), Duration::from_millis(1));
+        assert_eq!(parse_poll_ms(Some(" 4 ")), Duration::from_millis(4));
+        assert_eq!(parse_poll_ms(Some("8")), Duration::from_millis(8));
+        assert_eq!(parse_poll_ms(Some("16")), Duration::from_millis(16));
+        assert_eq!(parse_poll_ms(Some("100")), Duration::from_millis(16));
     }
 }

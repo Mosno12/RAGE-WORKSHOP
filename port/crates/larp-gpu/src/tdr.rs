@@ -25,6 +25,13 @@ pub(crate) struct Tdr {
     pub(crate) ddi_delay: Option<u32>,
 }
 
+/// VRAM threshold below which a short `TdrDelay` (< 10 s, or Windows' 2 s
+/// default) risks spurious `DXGI_ERROR_DEVICE_HUNG` resets during heavy
+/// shader compilation / VRAM paging bursts.
+const LOW_VRAM_THRESHOLD: u64 = 10 << 30;
+/// Recommended minimum `TdrDelay` (in seconds) on `< 10 GiB` GPUs.
+const MIN_RECOMMENDED_DELAY_S: u32 = 10;
+
 impl Tdr {
     pub(crate) fn read() -> Self {
         Tdr {
@@ -50,6 +57,33 @@ impl Tdr {
             ),
             _ => None,
         }
+    }
+
+    /// Non-intrusive advisory warning when `TdrDelay` is at Windows' 2 s
+    /// default or under 10 s on a `< 10 GiB` GPU (never modifies the registry).
+    pub(crate) fn low_vram_delay_warning(&self, adapter_memory: u64) -> Option<String> {
+        if adapter_memory == 0 || adapter_memory >= LOW_VRAM_THRESHOLD {
+            return None;
+        }
+        // Only warn when TDR recovery is active (level unset, 2, or 3).
+        if matches!(self.level, Some(0) | Some(1)) {
+            return None;
+        }
+        let effective = self.delay.unwrap_or(2);
+        if effective >= MIN_RECOMMENDED_DELAY_S {
+            return None;
+        }
+        let configured = match self.delay {
+            None => "default (2 s)".to_owned(),
+            Some(s) => format!("{s} s"),
+        };
+        Some(format!(
+            "TdrDelay is {configured} on a {} MiB GPU (< 10 GiB): heavy VRAM paging or shader \
+             compilation spikes can trigger a DXGI_ERROR_DEVICE_HUNG reset after {effective} s; \
+             consider raising HKLM\\{KEY}\\TdrDelay (DWORD) to at least {MIN_RECOMMENDED_DELAY_S} s \
+             (larp does not modify the registry)",
+            adapter_memory >> 20,
+        ))
     }
 }
 
@@ -83,9 +117,11 @@ fn shown(value: Option<u32>) -> String {
     value.map_or_else(|| "default".to_owned(), |v| v.to_string())
 }
 
-/// Logs the values, and warns when a GPU hang would freeze the PC or stop
-/// it with a blue screen.
-pub(crate) fn log() {
+/// Logs the values, warns when a GPU hang would freeze the PC or stop it
+/// with a blue screen, and advises raising `TdrDelay` when it is at Windows'
+/// 2 s default or under 10 s on a `< 10 GiB` GPU (read-only; never touches
+/// the registry).
+pub(crate) fn log(adapter_memory: u64) {
     let tdr = Tdr::read();
     tracing::info!(
         level = %shown(tdr.level),
@@ -94,6 +130,9 @@ pub(crate) fn log() {
         "GPU timeout detection (TdrLevel, TdrDelay, TdrDdiDelay)"
     );
     if let Some(warning) = tdr.warning() {
+        tracing::warn!("{warning}");
+    }
+    if let Some(warning) = tdr.low_vram_delay_warning(adapter_memory) {
         tracing::warn!("{warning}");
     }
 }
@@ -141,5 +180,18 @@ mod tests {
     fn shown_names_the_default() {
         assert_eq!(shown(None), "default");
         assert_eq!(shown(Some(60)), "60");
+    }
+
+    #[test]
+    fn low_vram_short_tdr_delay_warns_without_touching_registry() {
+        let vram_8g = 8 << 30;
+        let vram_12g = 12 << 30;
+        let default_tdr = Tdr::default();
+        assert!(default_tdr.low_vram_delay_warning(vram_8g).is_some());
+        assert_eq!(default_tdr.low_vram_delay_warning(vram_12g), None);
+        assert_eq!(default_tdr.low_vram_delay_warning(0), None);
+        assert!(Tdr { level: Some(3), delay: Some(5), ddi_delay: None }.low_vram_delay_warning(vram_8g).is_some());
+        assert_eq!(Tdr { level: Some(3), delay: Some(10), ddi_delay: None }.low_vram_delay_warning(vram_8g), None);
+        assert_eq!(Tdr { level: Some(0), delay: None, ddi_delay: None }.low_vram_delay_warning(vram_8g), None);
     }
 }

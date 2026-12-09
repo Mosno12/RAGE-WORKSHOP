@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local, Utc};
 use tauri::{AppHandle, Emitter};
@@ -27,39 +27,228 @@ use crate::models::{
 pub struct RunningGame {
     pub child: Option<Child>,
     pub pid: Option<u32>,
+    pub exit_code: Option<i32>,
     pub port_id: Option<String>,
     pub preset_id: Option<String>,
     pub log_file: Option<String>,
     pub started_at: Option<String>,
+    pub compile_mode: bool,
+    pub cancel_requested: Arc<AtomicBool>,
 }
 
 impl RunningGame {
     pub fn status(&mut self) -> ProcessStatus {
-        if let Some(ref mut ch) = self.child {
-            if let Ok(Some(_)) = ch.try_wait() {
-                self.child = None;
-                self.pid = None;
+        if self.exit_code.is_none() {
+            if let Some(ref mut ch) = self.child {
+                if let Ok(Some(st)) = ch.try_wait() {
+                    self.exit_code = Some(st.code().unwrap_or(-1));
+                    self.child = None;
+                }
             }
         }
+        let running = self.pid.is_some() && self.exit_code.is_none();
         ProcessStatus {
-            running: self.pid.is_some(),
-            pid: self.pid,
+            running,
+            pid: if running { self.pid } else { None },
             port_id: self.port_id.clone(),
             preset_id: self.preset_id.clone(),
             log_file: self.log_file.clone(),
             started_at: self.started_at.clone(),
+            compile_mode: running && self.compile_mode,
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompileLogEvent {
+    Progress {
+        made: u64,
+        total: u64,
+        compiled: u64,
+        loaded: u64,
+        blobs_queued: u64,
+    },
+    Flushing,
+    PreloadDone {
+        made: Option<u64>,
+    },
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if ('@'..='~').contains(&nc) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
+    let needle = format!("{key}=");
+    let mut rest = line;
+    while let Some(idx) = rest.find(&needle) {
+        let valid_boundary = idx == 0
+            || rest[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || c == ',' || c == ':' || c == '{');
+        let after = &rest[idx + needle.len()..];
+        if valid_boundary {
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                return Some(v);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+pub fn parse_compile_log_line(raw: &str) -> Option<CompileLogEvent> {
+    let clean = strip_ansi(raw);
+    if clean.contains("pipelines: progress") {
+        let made = extract_u64_field(&clean, "made")?;
+        let total = extract_u64_field(&clean, "total")?;
+        let compiled = extract_u64_field(&clean, "compiled").unwrap_or(0);
+        let loaded = extract_u64_field(&clean, "loaded").unwrap_or(0);
+        let blobs_queued = extract_u64_field(&clean, "blobs_queued").unwrap_or(0);
+        return Some(CompileLogEvent::Progress {
+            made,
+            total,
+            compiled,
+            loaded,
+            blobs_queued,
+        });
+    }
+    if clean.contains("pipelines: every queued one is made") {
+        return Some(CompileLogEvent::Flushing);
+    }
+    if clean.contains("pipelines: preload done") {
+        let made = extract_u64_field(&clean, "made");
+        return Some(CompileLogEvent::PreloadDone { made });
+    }
+    None
+}
+
+fn format_eta_secs(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn emit_compile_event(
+    app: &AppHandle,
+    ev: CompileLogEvent,
+    started_at: Instant,
+    saw_structured: &AtomicBool,
+) {
+    saw_structured.store(true, Ordering::Release);
+    match ev {
+        CompileLogEvent::Progress {
+            made,
+            total,
+            compiled,
+            loaded,
+            blobs_queued,
+        } => {
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.5);
+            let rate = (made as f64) / elapsed;
+            let pct = if total > 0 {
+                ((made as f64 / total as f64) * 92.0).clamp(1.0, 92.0)
+            } else {
+                5.0
+            };
+            let eta_str = if total > made && rate > 1.0 {
+                let rem = ((total - made) as f64 / rate).round() as u64;
+                format!(", ETA {}", format_eta_secs(rem))
+            } else {
+                String::new()
+            };
+            let msg = format!(
+                "{made} / {total} PSO ({rate:.0} PSO/s{eta_str}) | compiled={compiled} loaded={loaded} queued={blobs_queued}"
+            );
+            let _ = app.emit(
+                "task-progress",
+                TaskProgressEvent {
+                    task_id: "compile-all".into(),
+                    phase: "compiling".into(),
+                    percent: pct,
+                    message: msg,
+                    speed_mb_s: None,
+                    done: false,
+                    error: None,
+                },
+            );
+        }
+        CompileLogEvent::Flushing => {
+            let _ = app.emit(
+                "task-progress",
+                TaskProgressEvent {
+                    task_id: "compile-all".into(),
+                    phase: "flushing".into(),
+                    percent: 93.0,
+                    message: "All queued pipelines compiled — flushing blobs to disk...".into(),
+                    speed_mb_s: None,
+                    done: false,
+                    error: None,
+                },
+            );
+        }
+        CompileLogEvent::PreloadDone { made } => {
+            let detail = match made {
+                Some(n) => format!("Preload complete ({n} PSOs) — finalizing for pack-cache..."),
+                None => "Preload complete — finalizing for pack-cache...".into(),
+            };
+            let _ = app.emit(
+                "task-progress",
+                TaskProgressEvent {
+                    task_id: "compile-all".into(),
+                    phase: "flushing".into(),
+                    percent: 94.0,
+                    message: detail,
+                    speed_mb_s: None,
+                    done: false,
+                    error: None,
+                },
+            );
+        }
+    }
+}
+
+/// Decides whether normal gameplay exit should trigger incremental auto `pack-cache`.
+pub fn should_auto_pack(pre: &CacheStatus, post: &CacheStatus, is_first_compile: bool) -> bool {
+    let delta_loose = post
+        .loose_shader_files
+        .saturating_sub(pre.loose_shader_files)
+        + post.loose_blob_files.saturating_sub(pre.loose_blob_files);
+    let has_loose = post.loose_shader_files + post.loose_blob_files > 0;
+    delta_loose >= 50 || (is_first_compile && has_loose)
+}
+
 /// Builds the exact port CLI arguments and environment variables cleanly
-/// matching Wave 9/10 stock & performance defaults and isolated per-port storage.
+/// matching Wave 9/10/13 stock & performance defaults, Dev Log isolation,
+/// Hi-Res Sleep control, CustomF10 live mode, and offline compile mode.
 pub fn build_launch_spec(
     game_dir: &str,
     storage_envs: &[(&str, String)],
     port: &PortProfile,
     opts: &LaunchOptions,
     primary_vram_mib: u64,
+    is_first_compile: bool,
+    compile_mode: bool,
 ) -> Result<(PathBuf, Vec<String>, HashMap<String, String>), String> {
     if port.exe_path.trim().is_empty() {
         return Err("Active port executable path is empty. Set larp.exe in Ports tab.".into());
@@ -88,34 +277,41 @@ pub fn build_launch_spec(
         "--console".to_string(),
         opts.console.cli_value().to_string(),
     ];
-    if effective_budget > 0 {
+    if !compile_mode && effective_budget > 0 {
         args.push("--stream-budget".into());
         args.push(effective_budget.to_string());
     }
     args.push("--execute".into());
-    for tok in port.extra_args.split_whitespace() {
-        if !tok.is_empty() {
-            args.push(tok.to_string());
+    if !compile_mode {
+        for tok in port.extra_args.split_whitespace() {
+            if !tok.is_empty() {
+                args.push(tok.to_string());
+            }
         }
     }
 
     let mut env = HashMap::new();
     env.insert("LARP_CORES".into(), "fast".into());
     env.insert("LARP_BG_ECORES".into(), "1".into());
-    env.insert("LARP_RESOLUTION".into(), opts.resolution.clone());
-    env.insert("LARP_FRAME_RATE".into(), "60".into());
     env.insert("LARP_DISPLAY_MODE".into(), "borderless".into());
-    env.insert("LARP_PRELOAD_THREADS".into(), "high".into());
     env.insert("LARP_TEXTURE_AT_CACHE".into(), "1".into());
     env.insert("LARP_COPY_MEMO".into(), "1".into());
-    env.insert("LARP_HOSTMEM_LOG".into(), "1".into());
     env.insert("LARP_MESH_LS32".into(), "auto".into());
     env.insert("LARP_DESCRIPTOR_STRIPES".into(), "0".into());
     env.insert("LARP_SUBMIT_CORE_ALONE".into(), "0".into());
-    env.insert("LARP_SUBRENDER_WORKERS".into(), opts.subrender_workers.to_string());
+    env.insert(
+        "LARP_SUBRENDER_WORKERS".into(),
+        opts.subrender_workers.to_string(),
+    );
     env.insert("LARP_KEPT_MAX_MB".into(), opts.kept_max_mb.to_string());
-    env.insert("LARP_TRICKLE_COMPUTE".into(), if opts.trickle_compute { "1" } else { "0" }.into());
-    env.insert("LARP_TRICKLE_PAUSE_3D".into(), if opts.trickle_pause_3d { "1" } else { "0" }.into());
+    env.insert(
+        "LARP_TRICKLE_COMPUTE".into(),
+        if opts.trickle_compute { "1" } else { "0" }.into(),
+    );
+    env.insert(
+        "LARP_TRICKLE_PAUSE_3D".into(),
+        if opts.trickle_pause_3d { "1" } else { "0" }.into(),
+    );
     env.insert("LARP_PIN_DRIVER_ECORES".into(), "1".into());
     env.insert("LARP_LOWPRIO_ECORES".into(), "1".into());
     env.insert("LARP_OPT_FAST_TABLE_BUILD".into(), "1".into());
@@ -128,82 +324,154 @@ pub fn build_launch_spec(
     env.insert("LARP_OPT_STATE_DEDUP".into(), "1".into());
     env.insert("LARP_OPT_SHADOW_CACHE".into(), "1".into());
     env.insert("LARP_OPT_DRAW_FASTPATH".into(), "1".into());
+    env.insert(
+        "LARP_OPT_HIRES_SLEEP".into(),
+        if opts.hires_sleep { "1" } else { "0" }.into(),
+    );
+
+    // Preload threads: omit when "auto" or empty so port's RAM-safe memory_cap(ram_gib) applies.
+    let preload_trimmed = opts.preload_threads.trim();
+    if !preload_trimmed.is_empty() && !preload_trimmed.eq_ignore_ascii_case("auto") {
+        env.insert(
+            "LARP_PRELOAD_THREADS".into(),
+            preload_trimmed.to_ascii_lowercase(),
+        );
+    }
 
     if !opts.frame_priority.is_empty() {
         env.insert("LARP_FRAME_PRIORITY".into(), opts.frame_priority.clone());
     }
-    env.insert("LARP_TITLE_PROFILE".into(), opts.title_profile.clone());
-    let effective_vrs = if opts.vrs == "uniform" {
-        "1x2"
-    } else {
-        opts.vrs.as_str()
-    };
-    env.insert("LARP_VRS".into(), effective_vrs.into());
 
-    // Safeguard: Frame Generation in `larp` requires an active upscaler hook;
-    // when FG is enabled with upscaler == "off", auto-engage DLSS Native (DLAA)
-    // so FG never silently generates 0 frames.
-    let (effective_upscaler, effective_upscaler_scale) =
-        if fg_enabled && (opts.upscaler.is_empty() || opts.upscaler == "off") {
-            ("dlss", "native")
-        } else {
-            let up = if opts.upscaler == "xess" {
-                "dlss"
-            } else {
-                opts.upscaler.as_str()
-            };
-            let scale = if opts.upscaler_scale == "ultra-performance" {
-                "ultra performance"
-            } else {
-                opts.upscaler_scale.as_str()
-            };
-            (up, scale)
-        };
-    env.insert("LARP_UPSCALER".into(), effective_upscaler.into());
-    if effective_upscaler != "off" && !effective_upscaler_scale.is_empty() {
-        env.insert("LARP_UPSCALER_SCALE".into(), effective_upscaler_scale.into());
-    }
-    env.insert("LARP_FRAME_GENERATION".into(), opts.frame_gen.clone());
-    if fg_enabled {
-        env.insert("LARP_FRAME_GENERATOR".into(), opts.frame_generator.clone());
-        // Emit LARP_FG_BACKEND ONLY when using DLSS FG — never for fsr / mvfg / ditto
-        // (Streamline hijacks present and bypasses non-DLSS generators!).
-        if opts.frame_generator == "dlss" && !opts.fg_backend.is_empty() {
-            let backend = if opts.fg_backend == "native" {
-                "ngx"
-            } else {
-                opts.fg_backend.as_str()
-            };
-            env.insert("LARP_FG_BACKEND".into(), backend.into());
+    // Master Dev Log switch: all diagnostic logging & telemetry ONLY when opts.dev_log == true.
+    if opts.dev_log {
+        env.insert("LARP_HOSTMEM_LOG".into(), "1".into());
+        if opts.cpu_profile && !compile_mode {
+            env.insert("LARP_CPU_PROFILE".into(), "1".into());
         }
-    }
-    env.insert("LARP_REFLEX".into(), opts.reflex.clone());
-    env.insert("LARP_TEXTURE_DETAIL".into(), opts.texture_detail.clone());
-
-    if !opts.dlss_preset.is_empty() && !opts.dlss_preset.eq_ignore_ascii_case("auto") {
-        env.insert("LARP_DLSS_PRESET".into(), opts.dlss_preset.clone());
-    }
-    if !opts.lod_scale.is_empty() && !opts.lod_scale.eq_ignore_ascii_case("default") {
-        env.insert("LARP_LOD_SCALE".into(), opts.lod_scale.clone());
-    }
-    if !opts.dsp_reverb {
-        env.insert("LARP_DSP_REVERB".into(), "0".into());
-    }
-    if opts.no_tearing {
-        env.insert("LARP_NO_TEARING".into(), "1".into());
+    } else if compile_mode {
+        env.insert(
+            "LARP_LOG".into(),
+            "larp_gpu::pipeline::make=info,error".into(),
+        );
+    } else {
+        env.insert("LARP_LOG".into(), "off".into());
     }
 
-    if opts.cpu_profile {
-        env.insert("LARP_CPU_PROFILE".into(), "1".into());
-    }
-    if opts.controls == "mnk" {
-        env.insert("LARP_CONTROLS".into(), "mnk".into());
-        env.insert("LARP_PROMPTS".into(), "keys".into());
-        env.insert("LARP_MOUSE_CAMERA".into(), "direct".into());
-        env.insert("LARP_KEYBOARD_DRIVING".into(), "1".into());
-        env.insert("LARP_VEHICLE_AUTO_CENTER".into(), "0".into());
-    } else if opts.controls == "pad" {
-        env.insert("LARP_CONTROLS".into(), "pad".into());
+    if compile_mode {
+        env.insert("LARP_PRELOAD".into(), "1".into());
+        env.insert("LARP_PREWARM_COLD".into(), "all".into());
+        env.insert("LARP_SHADER_CACHE_SYNC".into(), "1".into());
+        env.insert("LARP_PRELOAD_FLUSH_S".into(), "300".into());
+        env.insert("LARP_SKIP_INTRO".into(), "1".into());
+        env.insert("LARP_NO_ADVISOR".into(), "1".into());
+        env.insert("LARP_NO_MODS".into(), "1".into());
+        // Neutralize any stale F10/menu_style.ini Streamline/FG overrides during offline compile.
+        env.insert("LARP_RESOLUTION".into(), "1920x1080".into());
+        env.insert("LARP_FRAME_RATE".into(), "60".into());
+        env.insert("LARP_UPSCALER".into(), "off".into());
+        env.insert("LARP_FRAME_GENERATION".into(), "off".into());
+        env.insert("LARP_FG_BACKEND".into(), "ngx".into());
+        env.insert("LARP_MFG_UNLOCKER".into(), "0".into());
+        env.insert("LARP_REFLEX".into(), "off".into());
+        env.insert("LARP_VRS".into(), "off".into());
+        env.insert("LARP_TITLE_PROFILE".into(), "off".into());
+        env.insert("LARP_TEXTURE_DETAIL".into(), "full".into());
+    } else {
+        if is_first_compile {
+            env.insert("LARP_PREWARM_COLD".into(), "all".into());
+        }
+
+        if !opts.custom_f10_mode {
+            env.insert("LARP_RESOLUTION".into(), opts.resolution.clone());
+            env.insert("LARP_FRAME_RATE".into(), "60".into());
+            env.insert("LARP_TITLE_PROFILE".into(), opts.title_profile.clone());
+            let effective_vrs = if opts.vrs == "uniform" {
+                "1x2"
+            } else {
+                opts.vrs.as_str()
+            };
+            env.insert("LARP_VRS".into(), effective_vrs.into());
+
+            // Safeguard: Frame Generation requires an active upscaler hook matching the generator vendor.
+            let (effective_upscaler, effective_upscaler_scale) =
+                if fg_enabled && (opts.upscaler.is_empty() || opts.upscaler == "off") {
+                    match opts.frame_generator.as_str() {
+                        "fsr" | "mvfg" => ("fsr", "native"),
+                        "ditto" => ("dittosr", "native"),
+                        _ => ("dlss", "native"),
+                    }
+                } else {
+                    let up = if opts.upscaler == "xess" {
+                        "dlss"
+                    } else {
+                        opts.upscaler.as_str()
+                    };
+                    let scale = if opts.upscaler_scale == "ultra-performance" {
+                        "ultra performance"
+                    } else {
+                        opts.upscaler_scale.as_str()
+                    };
+                    (up, scale)
+                };
+            env.insert("LARP_UPSCALER".into(), effective_upscaler.into());
+            if effective_upscaler != "off" && !effective_upscaler_scale.is_empty() {
+                env.insert(
+                    "LARP_UPSCALER_SCALE".into(),
+                    effective_upscaler_scale.into(),
+                );
+            }
+            env.insert("LARP_FRAME_GENERATION".into(), opts.frame_gen.clone());
+            if fg_enabled {
+                env.insert("LARP_FRAME_GENERATOR".into(), opts.frame_generator.clone());
+            }
+            // Always emit LARP_MFG_UNLOCKER and LARP_FG_BACKEND explicitly so stale
+            // menu_style.ini Streamline/MFG entries can never leak across presets.
+            env.insert(
+                "LARP_MFG_UNLOCKER".into(),
+                if opts.mfg_unlocker { "1" } else { "0" }.into(),
+            );
+            let effective_fg_backend = if fg_enabled
+                && opts.frame_generator == "dlss"
+                && (opts.fg_backend == "streamline" || opts.mfg_unlocker)
+            {
+                "streamline"
+            } else {
+                "ngx"
+            };
+            env.insert("LARP_FG_BACKEND".into(), effective_fg_backend.into());
+            env.insert("LARP_REFLEX".into(), opts.reflex.clone());
+            env.insert("LARP_TEXTURE_DETAIL".into(), opts.texture_detail.clone());
+
+            if !opts.dlss_preset.is_empty() && !opts.dlss_preset.eq_ignore_ascii_case("auto") {
+                env.insert("LARP_DLSS_PRESET".into(), opts.dlss_preset.clone());
+            }
+            // Enforce title_tune safety: never compound LARP_LOD_SCALE when title_profile != "off".
+            let title_tune_active = !opts.title_profile.is_empty()
+                && !opts.title_profile.eq_ignore_ascii_case("off");
+            if !title_tune_active
+                && !opts.lod_scale.is_empty()
+                && !opts.lod_scale.eq_ignore_ascii_case("default")
+            {
+                env.insert("LARP_LOD_SCALE".into(), opts.lod_scale.clone());
+            }
+        }
+
+        if !opts.dsp_reverb {
+            env.insert("LARP_DSP_REVERB".into(), "0".into());
+        }
+        if opts.no_tearing {
+            env.insert("LARP_NO_TEARING".into(), "1".into());
+        }
+
+        if opts.controls == "mnk" {
+            env.insert("LARP_CONTROLS".into(), "mnk".into());
+            env.insert("LARP_PROMPTS".into(), "keys".into());
+            env.insert("LARP_MOUSE_CAMERA".into(), "direct".into());
+            env.insert("LARP_KEYBOARD_DRIVING".into(), "1".into());
+            env.insert("LARP_VEHICLE_AUTO_CENTER".into(), "0".into());
+        } else if opts.controls == "pad" {
+            env.insert("LARP_CONTROLS".into(), "pad".into());
+        }
     }
 
     if let Some(exe_dir) = port_exe.parent() {
@@ -277,10 +545,11 @@ pub fn build_launch_spec(
     Ok((port_exe, args, env))
 }
 
-pub fn launch_game(
+fn launch_process_internal(
     app: AppHandle,
     state: Arc<Mutex<RunningGame>>,
     cfg: &LauncherConfig,
+    compile_mode: bool,
 ) -> Result<ProcessStatus, String> {
     {
         let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
@@ -303,6 +572,10 @@ pub fn launch_game(
         let _ = fs::create_dir_all(dir_str);
     }
 
+    let pre_cache = get_cache_status(cfg);
+    let is_first_compile = !pre_cache.is_warmed || compile_mode;
+    let dev_log_enabled = cfg.launch_options.dev_log;
+
     let primary_vram = query_gpus().first().map(|g| g.vram_mib).unwrap_or(0);
     let (port_exe, args, env_map) = build_launch_spec(
         &cfg.game_dir,
@@ -310,69 +583,88 @@ pub fn launch_game(
         port,
         &cfg.launch_options,
         primary_vram,
+        is_first_compile,
+        compile_mode,
     )?;
 
-    let logs_dir = if port.id == "analog-port" {
-        crate::config::managed_port_dir(cfg, "analog-port").join("logs")
-    } else {
-        resolve_workshop_root(cfg).join("logs")
-    };
-    fs::create_dir_all(&logs_dir).map_err(|e| format!("Create logs dir: {e}"))?;
-    let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let log_path = logs_dir.join(format!(
-        "rage-workshop-{}-{}.log",
-        cfg.launch_options.preset_id.to_ascii_lowercase(),
-        stamp
-    ));
-    // Truncate/create fresh log file, then open in shared append mode so both
-    // child stdout/stderr write directly to disk with zero anonymous pipes
-    // (closing the launcher mid-game can never trigger `os error 232` or lose logs).
-    File::create(&log_path).map_err(|e| format!("Create log file: {e}"))?;
-    let mut log_out_opts = OpenOptions::new();
-    log_out_opts.create(true).append(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        log_out_opts.share_mode(0x7);
-    }
-    let mut log_out = log_out_opts
-        .open(&log_path)
-        .map_err(|e| format!("Open shared log file: {e}"))?;
-
-    let pre_cache = get_cache_status(cfg);
-    let is_first_compile =
-        pre_cache.shaders_pak_bytes < 64 || cfg.launch_options.preset_id == "FirstLaunchCompile";
-
     let mut cmd = Command::new(&port_exe);
+    let mut disabled_vise: Vec<String> = Vec::new();
     if let Some(dir) = port_exe.parent() {
-        let disabled_vise = crate::vise::sanitize_vise_conflicts(dir);
+        disabled_vise = crate::vise::sanitize_vise_conflicts(dir);
+        cmd.current_dir(dir);
+    }
+
+    // Set up stdio according to Dev Log & compile_mode rules:
+    // - dev_log == false && !compile_mode: no log file, Stdio::null() for both stdout & stderr, no tailer thread.
+    // - dev_log == false && compile_mode: no log file, stdout=null, stderr=piped for in-memory progress parsing only.
+    // - dev_log == true: shared append log file on disk, stdout & stderr redirected to it, tailer emits game-log (+ progress in compile_mode).
+    let log_path_opt: Option<PathBuf> = if dev_log_enabled {
+        let logs_dir = if port.id == "analog-port" {
+            crate::config::managed_port_dir(cfg, "analog-port").join("logs")
+        } else {
+            resolve_workshop_root(cfg).join("logs")
+        };
+        fs::create_dir_all(&logs_dir).map_err(|e| format!("Create logs dir: {e}"))?;
+        let stamp = Local::now().format("%Y%m%d-%H%M%S");
+        let slug = if compile_mode {
+            "compile".to_string()
+        } else {
+            cfg.launch_options.preset_id.to_ascii_lowercase()
+        };
+        let log_path = logs_dir.join(format!("rage-workshop-{slug}-{stamp}.log"));
+        File::create(&log_path).map_err(|e| format!("Create log file: {e}"))?;
+        let mut log_out_opts = OpenOptions::new();
+        log_out_opts.create(true).append(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            log_out_opts.share_mode(0x7);
+        }
+        let mut log_out = log_out_opts
+            .open(&log_path)
+            .map_err(|e| format!("Open shared log file: {e}"))?;
         if !disabled_vise.is_empty() {
-            let notice = format!(
+            let _ = writeln!(
+                log_out,
                 "[RAGE Workshop] Auto-disabled conflicting/background VISE entries: {}",
                 disabled_vise.join(", ")
             );
-            let _ = writeln!(log_out, "{notice}");
         }
-        cmd.current_dir(dir);
-    }
-    if is_first_compile {
-        let _ = writeln!(
-            log_out,
-            "[RAGE Workshop] First-launch shader compilation active: shaders & pipelines will compile on this run and auto-pack into shaders.pak / blobs.pak on exit."
-        );
-    }
-    let _ = log_out.flush();
-    let log_err = log_out
-        .try_clone()
-        .map_err(|e| format!("Clone log file handle: {e}"))?;
+        if compile_mode {
+            let _ = writeln!(
+                log_out,
+                "[RAGE Workshop] Offline shader & pipeline compilation active (LARP_PRELOAD=1, LARP_PREWARM_COLD=all, LARP_SHADER_CACHE_SYNC=1)."
+            );
+        } else if is_first_compile {
+            let _ = writeln!(
+                log_out,
+                "[RAGE Workshop] First-launch shader compilation active: shaders & pipelines will compile on this run and auto-pack into shaders.pak / blobs.pak on exit."
+            );
+        }
+        let _ = log_out.flush();
+        let log_err = log_out
+            .try_clone()
+            .map_err(|e| format!("Clone log file handle: {e}"))?;
 
-    // Note: intentionally do NOT set `LARP_LOG_FILE` here because both stdout
-    // and stderr are already redirected directly to `log_path` via `Stdio::from`.
-    cmd.args(&args)
-        .envs(&env_map)
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err));
+        cmd.args(&args)
+            .envs(&env_map)
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err));
+        Some(log_path)
+    } else if compile_mode {
+        cmd.args(&args)
+            .envs(&env_map)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        None
+    } else {
+        cmd.args(&args)
+            .envs(&env_map)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        None
+    };
 
     #[cfg(windows)]
     {
@@ -381,39 +673,74 @@ pub fn launch_game(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start {}: {e}", port_exe.display()))?;
     let pid = child.id();
+    let piped_stderr = if compile_mode && !dev_log_enabled {
+        child.stderr.take()
+    } else {
+        None
+    };
 
     let started_at = Utc::now().to_rfc3339();
+    let started_instant = Instant::now();
+    let effective_preset_id = if compile_mode {
+        "CompileAllShaders".to_string()
+    } else {
+        cfg.launch_options.preset_id.clone()
+    };
+    let log_file_str = log_path_opt
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string());
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     let status = ProcessStatus {
         running: true,
         pid: Some(pid),
         port_id: Some(port.id.clone()),
-        preset_id: Some(cfg.launch_options.preset_id.clone()),
-        log_file: Some(log_path.to_string_lossy().to_string()),
+        preset_id: Some(effective_preset_id.clone()),
+        log_file: log_file_str.clone(),
         started_at: Some(started_at.clone()),
+        compile_mode,
     };
 
     {
         let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
         guard.child = Some(child);
         guard.pid = Some(pid);
+        guard.exit_code = None;
         guard.port_id = Some(port.id.clone());
-        guard.preset_id = Some(cfg.launch_options.preset_id.clone());
-        guard.log_file = Some(log_path.to_string_lossy().to_string());
+        guard.preset_id = Some(effective_preset_id);
+        guard.log_file = log_file_str;
         guard.started_at = Some(started_at);
+        guard.compile_mode = compile_mode;
+        guard.cancel_requested = Arc::clone(&cancel_flag);
+    }
+
+    if compile_mode {
+        let _ = app.emit(
+            "task-progress",
+            TaskProgressEvent {
+                task_id: "compile-all".into(),
+                phase: "compiling".into(),
+                percent: 1.0,
+                message: "Starting full shader & pipeline compilation...".into(),
+                speed_mb_s: None,
+                done: false,
+                error: None,
+            },
+        );
     }
 
     let child_exited = Arc::new(AtomicBool::new(false));
+    let saw_structured_progress = Arc::new(AtomicBool::new(false));
 
-    // Lightweight 150 ms file tail-reader feeding live UI logs without holding
-    // any pipe attached to the child process.
-    {
-        let tail_path = log_path.clone();
+    // Mode A: Dev Log ON -> 150 ms file tail-reader feeding live UI logs (and compile progress if compile_mode).
+    if let Some(tail_path) = log_path_opt {
         let app_c = app.clone();
         let exited_flag = Arc::clone(&child_exited);
+        let saw_flag = Arc::clone(&saw_structured_progress);
         thread::spawn(move || {
             let mut offset = 0u64;
             let mut carry: Vec<u8> = Vec::new();
@@ -449,6 +776,11 @@ pub fn launch_game(
                             &carry[start..end]
                         };
                         let line = String::from_utf8_lossy(line_slice).into_owned();
+                        if compile_mode {
+                            if let Some(ev) = parse_compile_log_line(&line) {
+                                emit_compile_event(&app_c, ev, started_instant, &saw_flag);
+                            }
+                        }
                         let _ = app_c.emit("game-log", line);
                         start = end + 1;
                     }
@@ -463,6 +795,11 @@ pub fn launch_game(
                         &carry[..]
                     };
                     let line = String::from_utf8_lossy(trimmed).into_owned();
+                    if compile_mode {
+                        if let Some(ev) = parse_compile_log_line(&line) {
+                            emit_compile_event(&app_c, ev, started_instant, &saw_flag);
+                        }
+                    }
                     let _ = app_c.emit("game-log", line);
                     carry.clear();
                 }
@@ -478,10 +815,66 @@ pub fn launch_game(
                 thread::sleep(Duration::from_millis(150));
             }
         });
+    } else if let Some(stderr) = piped_stderr {
+        // Mode B: compile_mode && !dev_log -> parse stderr in memory ONLY for progress, discard lines!
+        let app_c = app.clone();
+        let saw_flag = Arc::clone(&saw_structured_progress);
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(ev) = parse_compile_log_line(&line) {
+                    emit_compile_event(&app_c, ev, started_instant, &saw_flag);
+                }
+            }
+        });
     }
 
-    // Watch child exit and automatically pack compiled shaders/pipelines on first launch
-    // (or whenever significant new loose shaders accumulated) — never packing an empty cache.
+    // Mode C: 2-second loose-file polling fallback in compile_mode for older port binaries
+    // that do not emit periodic `pipelines: progress` lines.
+    if compile_mode {
+        let app_p = app.clone();
+        let cfg_p = cfg.clone();
+        let pre_shaders = pre_cache.loose_shader_files;
+        let pre_blobs = pre_cache.loose_blob_files;
+        let exited_p = Arc::clone(&child_exited);
+        let saw_p = Arc::clone(&saw_structured_progress);
+        thread::spawn(move || {
+            loop {
+                for _ in 0..10 {
+                    if exited_p.load(Ordering::Acquire) || saw_p.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+                if exited_p.load(Ordering::Acquire) || saw_p.load(Ordering::Acquire) {
+                    return;
+                }
+                let cur = get_cache_status(&cfg_p);
+                let delta_sh = cur.loose_shader_files.saturating_sub(pre_shaders);
+                let delta_bl = cur.loose_blob_files.saturating_sub(pre_blobs);
+                let delta_total = delta_sh + delta_bl;
+                let pct = (4.0 + (delta_total as f64 / 60_000.0) * 84.0).clamp(4.0, 88.0);
+                let _ = app_p.emit(
+                    "task-progress",
+                    TaskProgressEvent {
+                        task_id: "compile-all".into(),
+                        phase: "compiling".into(),
+                        percent: pct,
+                        message: format!(
+                            "Compiling shaders & pipelines... ({} loose shaders, {} loose blobs)",
+                            cur.loose_shader_files, cur.loose_blob_files
+                        ),
+                        speed_mb_s: None,
+                        done: false,
+                        error: None,
+                    },
+                );
+            }
+        });
+    }
+
+    // Watch child exit and automatically pack compiled shaders/pipelines on compile completion
+    // or whenever >= 50 new loose shaders/blobs accumulated during gameplay.
     let auto_pack_enabled = is_first_compile || cfg.launch_options.auto_pack_after_compile;
     let exe_for_pack = port_exe.clone();
     let pack_env = storage_env_pairs(cfg);
@@ -489,9 +882,10 @@ pub fn launch_game(
     let state_w = state.clone();
     let app_w = app.clone();
     let exited_w = Arc::clone(&child_exited);
+    let cancel_w = Arc::clone(&cancel_flag);
     thread::spawn(move || {
         loop {
-            thread::sleep(Duration::from_millis(600));
+            thread::sleep(Duration::from_millis(250));
             let exited = {
                 let Ok(mut guard) = state_w.lock() else {
                     exited_w.store(true, Ordering::Release);
@@ -501,31 +895,136 @@ pub fn launch_game(
                     exited_w.store(true, Ordering::Release);
                     break;
                 }
-                match guard.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
-                    Some(code) => {
-                        guard.child = None;
-                        guard.pid = None;
-                        Some(code.code().unwrap_or(-1))
-                    }
-                    None => None,
+                let code_opt = if let Some(code) = guard.exit_code.take() {
+                    Some(code)
+                } else {
+                    guard
+                        .child
+                        .as_mut()
+                        .and_then(|c| c.try_wait().ok().flatten())
+                        .map(|s| s.code().unwrap_or(-1))
+                };
+                if let Some(code) = code_opt {
+                    guard.child = None;
+                    guard.pid = None;
+                    guard.compile_mode = false;
+                    Some(code)
+                } else {
+                    None
                 }
             };
             if let Some(code) = exited {
                 exited_w.store(true, Ordering::Release);
                 let _ = app_w.emit("game-exited", serde_json::json!({ "pid": pid, "code": code }));
-                if auto_pack_enabled {
-                    let post_cache = get_cache_status(&cfg_after);
-                    let has_loose = post_cache.loose_shader_files > 0 || post_cache.loose_blob_files > 0;
-                    let enough_for_incremental =
-                        post_cache.loose_shader_files >= 50 || post_cache.loose_blob_files >= 50;
-                    if (is_first_compile && has_loose) || (!is_first_compile && enough_for_incremental) {
+                let cancelled = cancel_w.load(Ordering::Acquire);
+
+                if compile_mode {
+                    if cancelled {
                         let _ = app_w.emit(
-                            "game-log",
-                            format!(
-                                "[RAGE Workshop] Auto-packing compiled cache ({} shaders, {} blobs)...",
-                                post_cache.loose_shader_files, post_cache.loose_blob_files
-                            ),
+                            "task-progress",
+                            TaskProgressEvent {
+                                task_id: "compile-all".into(),
+                                phase: "cancelled".into(),
+                                percent: 0.0,
+                                message: "Shader compilation cancelled. Partial loose files kept on disk for resume.".into(),
+                                speed_mb_s: None,
+                                done: true,
+                                error: None,
+                            },
                         );
+                    } else if code != 0 {
+                        let err_msg = format!("Shader compiler exited with code {code}");
+                        let _ = app_w.emit(
+                            "task-progress",
+                            TaskProgressEvent {
+                                task_id: "compile-all".into(),
+                                phase: "error".into(),
+                                percent: 100.0,
+                                message: err_msg.clone(),
+                                speed_mb_s: None,
+                                done: true,
+                                error: Some(err_msg),
+                            },
+                        );
+                    } else {
+                        let _ = app_w.emit(
+                            "task-progress",
+                            TaskProgressEvent {
+                                task_id: "compile-all".into(),
+                                phase: "packing".into(),
+                                percent: 95.0,
+                                message: "Packing compiled shaders & pipelines into shaders.pak / blobs.pak...".into(),
+                                speed_mb_s: None,
+                                done: false,
+                                error: None,
+                            },
+                        );
+                        match run_larp_subcommand(&exe_for_pack, &["pack-cache"], &pack_env) {
+                            Ok(out) => {
+                                if dev_log_enabled {
+                                    for line in out.lines() {
+                                        let _ = app_w.emit("game-log", line.to_string());
+                                    }
+                                }
+                                let final_cache = get_cache_status(&cfg_after);
+                                let sh_mb = final_cache.shaders_pak_bytes as f64 / 1_048_576.0;
+                                let bl_mb = final_cache.blobs_pak_bytes as f64 / 1_048_576.0;
+                                let summary = format!(
+                                    "Packed {} shaders ({:.1} MiB shaders.pak) and {} pipelines ({:.1} MiB blobs.pak). Batch 1 ready; any new Batch 2 world PSOs auto-pack after first gameplay.",
+                                    final_cache.packed_shader_count,
+                                    sh_mb,
+                                    final_cache.packed_blob_count,
+                                    bl_mb
+                                );
+                                let _ = app_w.emit(
+                                    "task-progress",
+                                    TaskProgressEvent {
+                                        task_id: "compile-all".into(),
+                                        phase: "done".into(),
+                                        percent: 100.0,
+                                        message: summary.clone(),
+                                        speed_mb_s: None,
+                                        done: true,
+                                        error: None,
+                                    },
+                                );
+                                let _ = app_w.emit(
+                                    "cache-packed",
+                                    serde_json::json!({ "ok": true, "message": summary }),
+                                );
+                            }
+                            Err(err) => {
+                                let _ = app_w.emit(
+                                    "task-progress",
+                                    TaskProgressEvent {
+                                        task_id: "compile-all".into(),
+                                        phase: "error".into(),
+                                        percent: 100.0,
+                                        message: err.clone(),
+                                        speed_mb_s: None,
+                                        done: true,
+                                        error: Some(err.clone()),
+                                    },
+                                );
+                                let _ = app_w.emit(
+                                    "cache-packed",
+                                    serde_json::json!({ "ok": false, "message": err }),
+                                );
+                            }
+                        }
+                    }
+                } else if !cancelled && auto_pack_enabled {
+                    let post_cache = get_cache_status(&cfg_after);
+                    if should_auto_pack(&pre_cache, &post_cache, is_first_compile) {
+                        if dev_log_enabled {
+                            let _ = app_w.emit(
+                                "game-log",
+                                format!(
+                                    "[RAGE Workshop] Auto-packing compiled cache ({} loose shaders, {} loose blobs)...",
+                                    post_cache.loose_shader_files, post_cache.loose_blob_files
+                                ),
+                            );
+                        }
                         let _ = app_w.emit(
                             "task-progress",
                             TaskProgressEvent {
@@ -540,8 +1039,10 @@ pub fn launch_game(
                         );
                         match run_larp_subcommand(&exe_for_pack, &["pack-cache"], &pack_env) {
                             Ok(out) => {
-                                for line in out.lines() {
-                                    let _ = app_w.emit("game-log", line.to_string());
+                                if dev_log_enabled {
+                                    for line in out.lines() {
+                                        let _ = app_w.emit("game-log", line.to_string());
+                                    }
                                 }
                                 let _ = app_w.emit(
                                     "task-progress",
@@ -589,14 +1090,29 @@ pub fn launch_game(
     Ok(status)
 }
 
-pub fn stop_game(state: Arc<Mutex<RunningGame>>) -> Result<(), String> {
-    let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
+pub fn launch_game(
+    app: AppHandle,
+    state: Arc<Mutex<RunningGame>>,
+    cfg: &LauncherConfig,
+) -> Result<ProcessStatus, String> {
+    let compile_mode = cfg.launch_options.preset_id == "CompileAllShaders";
+    launch_process_internal(app, state, cfg, compile_mode)
+}
+
+pub fn launch_shader_compile(
+    app: AppHandle,
+    state: Arc<Mutex<RunningGame>>,
+    cfg: &LauncherConfig,
+) -> Result<ProcessStatus, String> {
+    launch_process_internal(app, state, cfg, true)
+}
+
+fn terminate_running_child(guard: &mut RunningGame) {
     let Some(pid) = guard.pid else {
-        return Ok(());
+        return;
     };
     if let Some(ref mut ch) = guard.child {
         let _ = ch.kill();
-        let _ = ch.wait();
     }
     #[cfg(windows)]
     {
@@ -607,9 +1123,36 @@ pub fn stop_game(state: Arc<Mutex<RunningGame>>) -> Result<(), String> {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
-    guard.child = None;
-    guard.pid = None;
+    // Intentionally do NOT clear `guard.pid` here so the exit watcher thread always
+    // observes process termination, emits `game-exited`, and runs auto `pack-cache`
+    // (unless `cancel_requested` is set).
+}
+
+pub fn stop_game(state: Arc<Mutex<RunningGame>>) -> Result<(), String> {
+    let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
+    if guard.pid.is_none() {
+        return Ok(());
+    }
+    if guard.compile_mode {
+        guard.cancel_requested.store(true, Ordering::Release);
+    }
+    terminate_running_child(&mut guard);
     Ok(())
+}
+
+pub fn cancel_shader_compile(state: Arc<Mutex<RunningGame>>) -> Result<ProcessStatus, String> {
+    let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
+    guard.cancel_requested.store(true, Ordering::Release);
+    terminate_running_child(&mut guard);
+    Ok(ProcessStatus {
+        running: false,
+        pid: None,
+        port_id: guard.port_id.clone(),
+        preset_id: guard.preset_id.clone(),
+        log_file: guard.log_file.clone(),
+        started_at: guard.started_at.clone(),
+        compile_mode: false,
+    })
 }
 
 fn run_larp_subcommand_split(
@@ -986,16 +1529,104 @@ pub fn apply_nv_profile_uac(_exe_path: &str, _target_mb: u32) -> Result<String, 
     Err("NVIDIA driver profile setup is Windows-only.".into())
 }
 
-pub fn get_cache_status(cfg: &LauncherConfig) -> CacheStatus {
-    let cache_dir = resolve_larp_cache_dir(cfg);
+pub fn parse_shpk_count(path: &Path) -> u64 {
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let mut hdr = [0u8; 12];
+    if f.read_exact(&mut hdr).is_err() {
+        return 0;
+    }
+    if &hdr[0..4] != b"SHPK" {
+        return 0;
+    }
+    u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as u64
+}
+
+pub fn parse_blobs_idx_count(path: &Path) -> u64 {
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let Ok(meta) = f.metadata() else {
+        return 0;
+    };
+    let len = meta.len();
+    if len < 16 {
+        return 0;
+    }
+    let mut hdr = [0u8; 16];
+    if f.read_exact(&mut hdr).is_err() {
+        return 0;
+    }
+    if &hdr[0..8] != b"LPBPIDX1" {
+        return 0;
+    }
+    let by_len = (len - 16) / 48;
+    let hdr_count = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
+    if hdr_count > 0 {
+        hdr_count.min(by_len)
+    } else {
+        by_len
+    }
+}
+
+fn is_two_hex_dir(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_non_loose_cache_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "blobs.idx"
+        || lower == "blobs.pak"
+        || lower == "shaders.pak"
+        || lower.starts_with(".tmp")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".pak")
+        || lower.ends_with(".idx")
+        || lower.ends_with(".next")
+}
+
+fn blob_dir_activity_time(dir: &Path) -> SystemTime {
+    let mut best = fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    for candidate in [dir.join("blobs.idx"), dir.join("blobs.pak")] {
+        if let Ok(t) = fs::metadata(&candidate).and_then(|m| m.modified()) {
+            if t > best {
+                best = t;
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(dir) {
+        for sub in rd.flatten() {
+            let name = sub.file_name().to_string_lossy().to_string();
+            if is_two_hex_dir(&name) {
+                if let Ok(t) = sub.metadata().and_then(|m| m.modified()) {
+                    if t > best {
+                        best = t;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn get_cache_status_at(cache_dir: &Path) -> CacheStatus {
     let shaders_dir = cache_dir.join("shaders");
     let pipelines_dir = cache_dir.join("pipelines");
 
-    let shaders_pak_bytes = fs::metadata(shaders_dir.join("shaders.pak"))
+    let shaders_pak_path = shaders_dir.join("shaders.pak");
+    let shaders_pak_bytes = fs::metadata(&shaders_pak_path)
         .map(|m| m.len())
         .unwrap_or(0);
+    let packed_shader_count = parse_shpk_count(&shaders_pak_path);
 
     let mut blobs_pak_bytes = 0u64;
+    let mut packed_blob_count = 0u64;
+    let mut active_blob_dir: Option<String> = None;
     let mut loose_shader_files = 0u64;
     let mut loose_blob_files = 0u64;
     let mut total_cache_bytes = 0u64;
@@ -1005,12 +1636,18 @@ pub fn get_cache_status(cfg: &LauncherConfig) -> CacheStatus {
             if entry.file_type().is_file() {
                 let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 total_cache_bytes += sz;
-                if !entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("shaders.pak")
-                {
-                    loose_shader_files += 1;
+                let fname = entry.file_name().to_string_lossy();
+                if !is_non_loose_cache_file(&fname) {
+                    if let Some(parent) = entry.path().parent() {
+                        let parent_name = parent
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        if is_two_hex_dir(parent_name) && parent.parent() == Some(shaders_dir.as_path())
+                        {
+                            loose_shader_files += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1019,17 +1656,73 @@ pub fn get_cache_status(cfg: &LauncherConfig) -> CacheStatus {
     if pipelines_dir.is_dir() {
         for entry in WalkDir::new(&pipelines_dir).into_iter().flatten() {
             if entry.file_type().is_file() {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                total_cache_bytes += sz;
-                let fname = entry.file_name().to_string_lossy();
-                if fname.eq_ignore_ascii_case("blobs.pak") {
-                    blobs_pak_bytes += sz;
-                } else if !fname.ends_with(".bin") && !fname.ends_with(".txt") {
-                    loose_blob_files += 1;
+                total_cache_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+
+        // Select the most recently modified `pipelines/blobs-*` directory.
+        let mut best_dir: Option<(SystemTime, u64, String, PathBuf)> = None;
+        if let Ok(rd) = fs::read_dir(&pipelines_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.to_ascii_lowercase().starts_with("blobs-") {
+                    continue;
+                }
+                let mtime = blob_dir_activity_time(&path);
+                let idx_count = parse_blobs_idx_count(&path.join("blobs.idx"));
+                let replace = match &best_dir {
+                    None => true,
+                    Some((bt, bc, bn, _)) => {
+                        mtime > *bt
+                            || (mtime == *bt && idx_count > *bc)
+                            || (mtime == *bt && idx_count == *bc && name > *bn)
+                    }
+                };
+                if replace {
+                    best_dir = Some((mtime, idx_count, name, path));
+                }
+            }
+        }
+
+        if let Some((_, idx_count, name, active_path)) = best_dir {
+            active_blob_dir = Some(name);
+            blobs_pak_bytes = fs::metadata(active_path.join("blobs.pak"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            packed_blob_count = idx_count;
+
+            // Count only real loose blob files inside `<active_blob_dir>/<2-hex>/`.
+            if let Ok(rd) = fs::read_dir(&active_path) {
+                for sub in rd.flatten() {
+                    let sub_path = sub.path();
+                    if !sub_path.is_dir() {
+                        continue;
+                    }
+                    let sub_name = sub.file_name().to_string_lossy().to_string();
+                    if !is_two_hex_dir(&sub_name) {
+                        continue;
+                    }
+                    if let Ok(files) = fs::read_dir(&sub_path) {
+                        for f in files.flatten() {
+                            if f.file_type().is_ok_and(|t| t.is_file()) {
+                                let fname_os = f.file_name();
+                                let fname = fname_os.to_string_lossy();
+                                if !is_non_loose_cache_file(&fname) {
+                                    loose_blob_files += 1;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+
+    let is_warmed = shaders_pak_bytes >= 1_048_576 && packed_blob_count >= 2500;
 
     CacheStatus {
         cache_dir: cache_dir.to_string_lossy().to_string(),
@@ -1038,7 +1731,16 @@ pub fn get_cache_status(cfg: &LauncherConfig) -> CacheStatus {
         loose_shader_files,
         loose_blob_files,
         total_cache_bytes,
+        packed_shader_count,
+        packed_blob_count,
+        active_blob_dir,
+        is_warmed,
     }
+}
+
+pub fn get_cache_status(cfg: &LauncherConfig) -> CacheStatus {
+    let cache_dir = resolve_larp_cache_dir(cfg);
+    get_cache_status_at(&cache_dir)
 }
 
 pub fn list_recent_logs(cfg: &LauncherConfig) -> Vec<LogFileInfo> {
@@ -1170,8 +1872,16 @@ mod tests {
         let mut opts = builtin_presets().remove(0).options;
         opts.console = crate::models::ConsoleModel::SeriesX;
 
-        let (_, args, env) =
-            build_launch_spec(&game_dir.to_string_lossy(), &[], &port, &opts, 7895).unwrap();
+        let (_, args, env) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &[],
+            &port,
+            &opts,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
         assert!(args.contains(&"series-x".to_string()));
         assert!(args.contains(&"--stream-budget".to_string()));
         assert!(args.contains(&"3584".to_string()));
@@ -1181,24 +1891,48 @@ mod tests {
         assert_eq!(env.get("LARP_FRAME_PRIORITY").map(String::as_str), Some("highest"));
         assert_eq!(env.get("LARP_DESCRIPTOR_STRIPES").map(String::as_str), Some("0"));
         assert_eq!(env.get("LARP_TRICKLE_PAUSE_3D").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_OPT_HIRES_SLEEP").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_FG_BACKEND").map(String::as_str), Some("ngx"));
+        assert_eq!(env.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("0"));
+        // Dev Log OFF by default -> LARP_LOG=off, NO LARP_HOSTMEM_LOG, NO LARP_CPU_PROFILE
+        assert_eq!(env.get("LARP_LOG").map(String::as_str), Some("off"));
+        assert!(!env.contains_key("LARP_HOSTMEM_LOG"));
         assert!(!env.contains_key("LARP_CPU_PROFILE"));
+        assert!(!env.contains_key("LARP_PRELOAD_THREADS"));
+        assert!(!env.contains_key("LARP_PREWARM_COLD"));
         assert!(!env.contains_key("LARP_DATA_DIR"));
         assert!(!env.contains_key("LARP_CACHE_DIR"));
 
-        // Series X carrying Series S preset 2816 MiB budget is auto-lifted to 3328 (with FG) / 3456 (no FG)
+        // Series X with Auto DLSS3x -> 3456 (with FG) / 3584 (no FG) on 8 GB
         let mut dlss3x = builtin_presets()
             .into_iter()
             .find(|p| p.id == "DLSS3x")
             .unwrap()
             .options;
         dlss3x.console = crate::models::ConsoleModel::SeriesX;
-        let (_, args_fg, _) =
-            build_launch_spec(&game_dir.to_string_lossy(), &[], &port, &dlss3x, 7895).unwrap();
-        assert!(args_fg.contains(&"3328".to_string()));
+        let (_, args_fg, _) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &[],
+            &port,
+            &dlss3x,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(args_fg.contains(&"3456".to_string()));
         dlss3x.frame_gen = "off".into();
-        let (_, args_nofg, _) =
-            build_launch_spec(&game_dir.to_string_lossy(), &[], &port, &dlss3x, 7895).unwrap();
-        assert!(args_nofg.contains(&"3456".to_string()));
+        let (_, args_nofg, _) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &[],
+            &port,
+            &dlss3x,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(args_nofg.contains(&"3584".to_string()));
     }
 
     #[test]
@@ -1248,6 +1982,8 @@ mod tests {
             &port,
             &opts,
             7895,
+            false,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1430,7 +2166,7 @@ mod tests {
             is_builtin: true,
         };
 
-        // 1. FSR FG / MVFG / Ditto must NEVER emit LARP_FG_BACKEND (even if fg_backend == "streamline").
+        // 1. FSR FG / MVFG / Ditto MUST always emit LARP_FG_BACKEND=ngx (never streamline, even if requested or mfg_unlocker=true).
         for gen in ["fsr", "mvfg", "ditto"] {
             let mut opts = builtin_presets().remove(0).options;
             opts.upscaler = "fsr".into();
@@ -1438,12 +2174,22 @@ mod tests {
             opts.frame_gen = "2x".into();
             opts.frame_generator = gen.into();
             opts.fg_backend = "streamline".into();
-            let (_, _, env) =
-                build_launch_spec(&game_dir.to_string_lossy(), &[], &port, &opts, 7895).unwrap();
+            opts.mfg_unlocker = true;
+            let (_, _, env) = build_launch_spec(
+                &game_dir.to_string_lossy(),
+                &[],
+                &port,
+                &opts,
+                7895,
+                false,
+                false,
+            )
+            .unwrap();
             assert_eq!(env.get("LARP_FRAME_GENERATOR").map(String::as_str), Some(gen));
-            assert!(
-                !env.contains_key("LARP_FG_BACKEND"),
-                "LARP_FG_BACKEND must be omitted for {gen}"
+            assert_eq!(
+                env.get("LARP_FG_BACKEND").map(String::as_str),
+                Some("ngx"),
+                "LARP_FG_BACKEND must stay ngx for {gen}"
             );
             assert_eq!(
                 env.get("LARP_UPSCALER_SCALE").map(String::as_str),
@@ -1455,34 +2201,93 @@ mod tests {
             );
         }
 
-        // 2. DLSS FG emits LARP_FG_BACKEND ("ngx" / "streamline"), and auto-switches upscaler="off" -> dlss+native.
-        let mut fg_no_upscale = builtin_presets().remove(0).options;
-        fg_no_upscale.upscaler = "off".into();
-        fg_no_upscale.upscaler_scale = "quality".into();
-        fg_no_upscale.frame_gen = "5x".into();
-        fg_no_upscale.frame_generator = "dlss".into();
-        fg_no_upscale.fg_backend = "ngx".into();
-        let (_, _, env_dlss) = build_launch_spec(
+        // 2. Vendor-aware FG upscaler safeguard when upscaler=="off":
+        // fsr/mvfg -> fsr+native, ditto -> dittosr+native, dlss -> dlss+native.
+        for (gen, expected_up) in [
+            ("fsr", "fsr"),
+            ("mvfg", "fsr"),
+            ("ditto", "dittosr"),
+            ("dlss", "dlss"),
+        ] {
+            let mut fg_no_up = builtin_presets().remove(0).options;
+            fg_no_up.upscaler = "off".into();
+            fg_no_up.upscaler_scale = "quality".into();
+            fg_no_up.frame_gen = "3x".into();
+            fg_no_up.frame_generator = gen.into();
+            fg_no_up.fg_backend = "ngx".into();
+            let (_, _, env_fb) = build_launch_spec(
+                &game_dir.to_string_lossy(),
+                &[],
+                &port,
+                &fg_no_up,
+                7895,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                env_fb.get("LARP_UPSCALER").map(String::as_str),
+                Some(expected_up),
+                "FG fallback upscaler for {gen}"
+            );
+            assert_eq!(
+                env_fb.get("LARP_UPSCALER_SCALE").map(String::as_str),
+                Some("native")
+            );
+        }
+
+        // 3. NGX vs Streamline vs MFG Unlocker for DLSS FG:
+        let mut dlss_ngx = builtin_presets().remove(0).options;
+        dlss_ngx.upscaler = "dlss".into();
+        dlss_ngx.frame_gen = "3x".into();
+        dlss_ngx.frame_generator = "dlss".into();
+        dlss_ngx.fg_backend = "ngx".into();
+        dlss_ngx.mfg_unlocker = false;
+        let (_, _, env_ngx) = build_launch_spec(
             &game_dir.to_string_lossy(),
             &[],
             &port,
-            &fg_no_upscale,
+            &dlss_ngx,
             7895,
+            false,
+            false,
         )
         .unwrap();
-        assert_eq!(env_dlss.get("LARP_UPSCALER").map(String::as_str), Some("dlss"));
-        assert_eq!(
-            env_dlss.get("LARP_UPSCALER_SCALE").map(String::as_str),
-            Some("native")
-        );
-        assert_eq!(env_dlss.get("LARP_FRAME_GENERATION").map(String::as_str), Some("5x"));
-        assert_eq!(env_dlss.get("LARP_FG_BACKEND").map(String::as_str), Some("ngx"));
-        assert_eq!(
-            env_dlss.get("LARP_DESCRIPTOR_STRIPES").map(String::as_str),
-            Some("0")
-        );
+        assert_eq!(env_ngx.get("LARP_FG_BACKEND").map(String::as_str), Some("ngx"));
+        assert_eq!(env_ngx.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("0"));
 
-        // 3. Wave 13 new controls: LARP_DLSS_PRESET, LARP_LOD_SCALE, LARP_DSP_REVERB=0, LARP_NO_TEARING=1, shader-replace-fast.
+        // Enabling mfg_unlocker promotes DLSS FG backend to streamline
+        dlss_ngx.mfg_unlocker = true;
+        let (_, _, env_mfg) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &[],
+            &port,
+            &dlss_ngx,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(env_mfg.get("LARP_FG_BACKEND").map(String::as_str), Some("streamline"));
+        assert_eq!(env_mfg.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("1"));
+
+        // Explicit streamline without mfg_unlocker emits streamline + LARP_MFG_UNLOCKER=0
+        dlss_ngx.mfg_unlocker = false;
+        dlss_ngx.fg_backend = "streamline".into();
+        let (_, _, env_sl) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &[],
+            &port,
+            &dlss_ngx,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(env_sl.get("LARP_FG_BACKEND").map(String::as_str), Some("streamline"));
+        assert_eq!(env_sl.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("0"));
+
+        // 4. Wave 13 controls + title_tune LOD safety:
         let mut wave13 = builtin_presets().remove(0).options;
         wave13.dlss_preset = "K".into();
         wave13.lod_scale = "0.75".into();
@@ -1490,37 +2295,361 @@ mod tests {
         wave13.no_tearing = true;
         wave13.fast_replace_shaders = true;
         wave13.vrs = "2x2".into();
-        let (_, _, env_w13) =
-            build_launch_spec(&game_dir.to_string_lossy(), &[], &port, &wave13, 7895).unwrap();
+        wave13.hires_sleep = false;
+        wave13.preload_threads = "medium".into();
+        let (_, _, env_w13) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &[],
+            &port,
+            &wave13,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(env_w13.get("LARP_DLSS_PRESET").map(String::as_str), Some("K"));
         assert_eq!(env_w13.get("LARP_LOD_SCALE").map(String::as_str), Some("0.75"));
         assert_eq!(env_w13.get("LARP_DSP_REVERB").map(String::as_str), Some("0"));
         assert_eq!(env_w13.get("LARP_NO_TEARING").map(String::as_str), Some("1"));
         assert_eq!(env_w13.get("LARP_VRS").map(String::as_str), Some("2x2"));
+        assert_eq!(env_w13.get("LARP_OPT_HIRES_SLEEP").map(String::as_str), Some("0"));
+        assert_eq!(env_w13.get("LARP_PRELOAD_THREADS").map(String::as_str), Some("medium"));
         assert_eq!(
             env_w13.get("LARP_SHADER_REPLACE").map(String::as_str),
             Some(sr_fast.to_string_lossy().as_ref())
         );
-        assert_eq!(
-            env_w13.get("LARP_DESCRIPTOR_STRIPES").map(String::as_str),
-            Some("0")
-        );
 
-        // 4. Defaults omit optional Wave 13 env vars and use default shader-replace.
+        // When title_profile != "off", LARP_LOD_SCALE must be suppressed!
+        wave13.title_profile = "turbo".into();
+        let (_, _, env_tt) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &[],
+            &port,
+            &wave13,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!env_tt.contains_key("LARP_LOD_SCALE"));
+
+        // 5. Defaults omit optional Wave 13 env vars and use default shader-replace.
         let defaults = builtin_presets().remove(0).options;
-        let (_, _, env_def) =
-            build_launch_spec(&game_dir.to_string_lossy(), &[], &port, &defaults, 7895).unwrap();
+        let (_, _, env_def) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &[],
+            &port,
+            &defaults,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
         assert!(!env_def.contains_key("LARP_DLSS_PRESET"));
         assert!(!env_def.contains_key("LARP_LOD_SCALE"));
         assert!(!env_def.contains_key("LARP_DSP_REVERB"));
         assert!(!env_def.contains_key("LARP_NO_TEARING"));
+        assert!(!env_def.contains_key("LARP_PRELOAD_THREADS"));
+        assert_eq!(env_def.get("LARP_OPT_HIRES_SLEEP").map(String::as_str), Some("1"));
         assert_eq!(
             env_def.get("LARP_SHADER_REPLACE").map(String::as_str),
             Some(sr_default.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn launch_spec_dev_log_custom_f10_and_compile_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let game_dir = dir.path().join("game");
+        let port_dir = dir.path().join("port");
+        let sr_default = port_dir.join("shader-replace");
+        let sr_fast = port_dir.join("shader-replace-fast");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&sr_default).unwrap();
+        fs::create_dir_all(&sr_fast).unwrap();
+        fs::write(game_dir.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        let port_exe = port_dir.join("rage-workshop-port.exe");
+        fs::write(&port_exe, b"MZ").unwrap();
+
+        let port = PortProfile {
+            id: "my-port".into(),
+            name: "RAGE Workshop".into(),
+            subtitle: "".into(),
+            kind: "primary".into(),
+            api: "DX12".into(),
+            exe_path: port_exe.to_string_lossy().to_string(),
+            install_dir: "".into(),
+            shader_replace_dir: sr_default.to_string_lossy().to_string(),
+            mods_dir: "".into(),
+            data_dir: "".into(),
+            github_repo: "Mosno12/RAGE-WORKSHOP".into(),
+            channel: "main".into(),
+            installed_version: "local".into(),
+            extra_args: "".into(),
+            is_builtin: true,
+        };
+        let storage_envs = vec![
+            ("LARP_DATA_DIR", dir.path().join("data").to_string_lossy().to_string()),
+            ("LARP_CACHE_DIR", dir.path().join("cache").to_string_lossy().to_string()),
+        ];
+
+        // 1. Dev Log OFF + normal gameplay (even with cpu_profile=true!):
+        let mut dev_off = builtin_presets().remove(0).options;
+        dev_off.dev_log = false;
+        dev_off.cpu_profile = true;
+        let (_, _, env_off) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &storage_envs,
+            &port,
+            &dev_off,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(env_off.get("LARP_LOG").map(String::as_str), Some("off"));
+        assert!(!env_off.contains_key("LARP_HOSTMEM_LOG"));
+        assert!(!env_off.contains_key("LARP_CPU_PROFILE"));
+
+        // 2. Dev Log ON + normal gameplay:
+        let mut dev_on = dev_off.clone();
+        dev_on.dev_log = true;
+        let (_, _, env_on) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &storage_envs,
+            &port,
+            &dev_on,
+            7895,
+            true, // first compile
+            false,
+        )
+        .unwrap();
+        assert!(!env_on.contains_key("LARP_LOG"));
+        assert_eq!(env_on.get("LARP_HOSTMEM_LOG").map(String::as_str), Some("1"));
+        assert_eq!(env_on.get("LARP_CPU_PROFILE").map(String::as_str), Some("1"));
+        assert_eq!(env_on.get("LARP_PREWARM_COLD").map(String::as_str), Some("all"));
+
+        // 3. Compile mode + Dev Log OFF:
+        let mut compile_opts = dev_off.clone();
+        compile_opts.console = crate::models::ConsoleModel::SeriesX;
+        compile_opts.fast_replace_shaders = true;
+        let (_, args_cmp, env_cmp_off) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &storage_envs,
+            &port,
+            &compile_opts,
+            7895,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(args_cmp.contains(&"series-x".to_string()));
         assert_eq!(
-            env_def.get("LARP_DESCRIPTOR_STRIPES").map(String::as_str),
-            Some("0")
+            env_cmp_off.get("LARP_LOG").map(String::as_str),
+            Some("larp_gpu::pipeline::make=info,error")
         );
+        assert!(!env_cmp_off.contains_key("LARP_HOSTMEM_LOG"));
+        assert!(!env_cmp_off.contains_key("LARP_CPU_PROFILE"));
+        assert_eq!(env_cmp_off.get("LARP_PRELOAD").map(String::as_str), Some("1"));
+        assert_eq!(env_cmp_off.get("LARP_PREWARM_COLD").map(String::as_str), Some("all"));
+        assert_eq!(env_cmp_off.get("LARP_SHADER_CACHE_SYNC").map(String::as_str), Some("1"));
+        assert_eq!(env_cmp_off.get("LARP_PRELOAD_FLUSH_S").map(String::as_str), Some("300"));
+        assert_eq!(env_cmp_off.get("LARP_SKIP_INTRO").map(String::as_str), Some("1"));
+        assert_eq!(env_cmp_off.get("LARP_NO_ADVISOR").map(String::as_str), Some("1"));
+        assert_eq!(env_cmp_off.get("LARP_NO_MODS").map(String::as_str), Some("1"));
+        assert_eq!(
+            env_cmp_off.get("LARP_SHADER_REPLACE").map(String::as_str),
+            Some(sr_fast.to_string_lossy().as_ref())
+        );
+        assert!(env_cmp_off.contains_key("LARP_CACHE_DIR"));
+        assert!(env_cmp_off.contains_key("LARP_DATA_DIR"));
+
+        // 4. Compile mode + Dev Log ON:
+        compile_opts.dev_log = true;
+        let (_, _, env_cmp_on) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &storage_envs,
+            &port,
+            &compile_opts,
+            7895,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!env_cmp_on.contains_key("LARP_LOG"));
+        assert_eq!(env_cmp_on.get("LARP_HOSTMEM_LOG").map(String::as_str), Some("1"));
+
+        // 5. CustomF10 omits all 13 locked graphics/upscaler/FG env vars:
+        let f10_opts = builtin_presets()
+            .into_iter()
+            .find(|p| p.id == "CustomF10")
+            .unwrap()
+            .options;
+        assert!(f10_opts.custom_f10_mode);
+        let (_, _, env_f10) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &storage_envs,
+            &port,
+            &f10_opts,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
+        for omitted in [
+            "LARP_RESOLUTION",
+            "LARP_FRAME_RATE",
+            "LARP_UPSCALER",
+            "LARP_UPSCALER_SCALE",
+            "LARP_FRAME_GENERATION",
+            "LARP_FRAME_GENERATOR",
+            "LARP_FG_BACKEND",
+            "LARP_MFG_UNLOCKER",
+            "LARP_REFLEX",
+            "LARP_VRS",
+            "LARP_TITLE_PROFILE",
+            "LARP_TEXTURE_DETAIL",
+            "LARP_LOD_SCALE",
+        ] {
+            assert!(
+                !env_f10.contains_key(omitted),
+                "CustomF10 must omit {omitted}"
+            );
+        }
+        assert_eq!(env_f10.get("LARP_OPT_HIRES_SLEEP").map(String::as_str), Some("1"));
+        assert_eq!(env_f10.get("LARP_LOG").map(String::as_str), Some("off"));
+    }
+
+    #[test]
+    fn cache_status_parses_shpk_lpbpidx1_active_blob_dir_and_auto_pack_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let shaders_dir = cache.join("shaders");
+        let pipelines_dir = cache.join("pipelines");
+        fs::create_dir_all(shaders_dir.join("ab")).unwrap();
+        fs::create_dir_all(shaders_dir.join("nothex")).unwrap();
+
+        // Write valid SHPK header with 4,123 shaders + >= 1 MiB size
+        let mut shpk = vec![0u8; 1_048_576 + 128];
+        shpk[0..4].copy_from_slice(b"SHPK");
+        shpk[4..8].copy_from_slice(&1u32.to_le_bytes());
+        shpk[8..12].copy_from_slice(&4123u32.to_le_bytes());
+        fs::write(shaders_dir.join("shaders.pak"), &shpk).unwrap();
+        // Real loose shaders vs ignored tmp/non-2-hex files
+        fs::write(shaders_dir.join("ab").join("001122"), b"sh1").unwrap();
+        fs::write(shaders_dir.join("ab").join("334455"), b"sh2").unwrap();
+        fs::write(shaders_dir.join("ab").join(".tmp-123-1"), b"tmp").unwrap();
+        fs::write(shaders_dir.join("ab").join("foo.tmp"), b"tmp").unwrap();
+        fs::write(shaders_dir.join("nothex").join("ignored"), b"no").unwrap();
+
+        // Older blobs dir with 500 entries
+        let old_dir = pipelines_dir.join("blobs-windows-v1-old");
+        fs::create_dir_all(old_dir.join("01")).unwrap();
+        let mut old_idx = Vec::with_capacity(16 + 500 * 48);
+        old_idx.extend_from_slice(b"LPBPIDX1");
+        old_idx.extend_from_slice(&500u64.to_le_bytes());
+        old_idx.resize(16 + 500 * 48, 0);
+        fs::write(old_dir.join("blobs.idx"), &old_idx).unwrap();
+        fs::write(old_dir.join("blobs.pak"), vec![0u8; 1024]).unwrap();
+
+        // Sleep briefly so new_dir has strictly newer mtime
+        thread::sleep(Duration::from_millis(30));
+
+        // Active newer blobs dir with 3,000 entries (>= 2500 -> is_warmed == true)
+        let new_dir = pipelines_dir.join("blobs-windows-v1-sdk621-new");
+        fs::create_dir_all(new_dir.join("fe")).unwrap();
+        let mut new_idx = Vec::with_capacity(16 + 3000 * 48);
+        new_idx.extend_from_slice(b"LPBPIDX1");
+        new_idx.extend_from_slice(&3000u64.to_le_bytes());
+        new_idx.resize(16 + 3000 * 48, 0);
+        fs::write(new_dir.join("blobs.idx"), &new_idx).unwrap();
+        fs::write(new_dir.join("blobs.pak"), vec![0u8; 8192]).unwrap();
+        fs::write(new_dir.join("fe").join("deadbeef"), b"blob1").unwrap();
+        fs::write(new_dir.join("fe").join("cafebabe"), b"blob2").unwrap();
+        fs::write(new_dir.join("fe").join("partial.tmp"), b"tmp").unwrap();
+
+        let status = get_cache_status_at(cache);
+        assert_eq!(status.packed_shader_count, 4123);
+        assert_eq!(status.packed_blob_count, 3000);
+        assert_eq!(status.blobs_pak_bytes, 8192);
+        assert_eq!(status.loose_shader_files, 2);
+        assert_eq!(status.loose_blob_files, 2);
+        assert_eq!(
+            status.active_blob_dir.as_deref(),
+            Some("blobs-windows-v1-sdk621-new")
+        );
+        assert!(status.is_warmed);
+
+        // Fewer than 2500 blobs -> NOT warmed
+        let mut small_idx = Vec::with_capacity(16 + 100 * 48);
+        small_idx.extend_from_slice(b"LPBPIDX1");
+        small_idx.extend_from_slice(&100u64.to_le_bytes());
+        small_idx.resize(16 + 100 * 48, 0);
+        fs::write(new_dir.join("blobs.idx"), &small_idx).unwrap();
+        let cold = get_cache_status_at(cache);
+        assert_eq!(cold.packed_blob_count, 100);
+        assert!(!cold.is_warmed);
+
+        // Invalid magic returns 0
+        fs::write(shaders_dir.join("shaders.pak"), b"BAD!00001234").unwrap();
+        fs::write(new_dir.join("blobs.idx"), b"BADMAGIC00000000").unwrap();
+        let bad = get_cache_status_at(cache);
+        assert_eq!(bad.packed_shader_count, 0);
+        assert_eq!(bad.packed_blob_count, 0);
+        assert!(!bad.is_warmed);
+
+        // Delta auto-pack rule: unchanged large loose count does NOT trigger, delta >= 50 DOES trigger
+        let pre = CacheStatus {
+            cache_dir: String::new(),
+            shaders_pak_bytes: 2_000_000,
+            blobs_pak_bytes: 2_000_000,
+            loose_shader_files: 500,
+            loose_blob_files: 1000,
+            total_cache_bytes: 0,
+            packed_shader_count: 4000,
+            packed_blob_count: 5000,
+            active_blob_dir: None,
+            is_warmed: true,
+        };
+        let mut post_same = pre.clone();
+        post_same.loose_shader_files += 10;
+        post_same.loose_blob_files += 39;
+        assert!(!should_auto_pack(&pre, &post_same, false));
+        post_same.loose_blob_files += 1; // total delta == 50
+        assert!(should_auto_pack(&pre, &post_same, false));
+        // First compile packs if ANY loose files exist
+        let mut post_first = pre.clone();
+        post_first.loose_shader_files = 1;
+        post_first.loose_blob_files = 0;
+        assert!(should_auto_pack(&pre, &post_first, true));
+    }
+
+    #[test]
+    fn compile_progress_line_parser_handles_progress_flushing_and_done() {
+        let line = "\x1b[32m2026-12-09T03:00:01Z  INFO\x1b[0m larp_gpu::pipeline::make: pipelines: progress made=15234 total=60619 compiled=15000 loaded=234 blobs_queued=88";
+        assert_eq!(
+            parse_compile_log_line(line),
+            Some(CompileLogEvent::Progress {
+                made: 15234,
+                total: 60619,
+                compiled: 15000,
+                loaded: 234,
+                blobs_queued: 88,
+            })
+        );
+
+        let flush = "INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input";
+        assert_eq!(
+            parse_compile_log_line(flush),
+            Some(CompileLogEvent::Flushing)
+        );
+
+        let done = "INFO larp_gpu::pipeline::make: pipelines: preload done, leaving made=60619 blobs_not_written=0";
+        assert_eq!(
+            parse_compile_log_line(done),
+            Some(CompileLogEvent::PreloadDone { made: Some(60619) })
+        );
+
+        assert_eq!(parse_compile_log_line("INFO unrelated log line"), None);
     }
 }

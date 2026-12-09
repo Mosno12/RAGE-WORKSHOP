@@ -647,6 +647,12 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// Last available sample for logging. Calling look here could refresh the
+/// budget and reset the allocation counters just to produce a report.
+pub(crate) fn last_figures() -> Option<Figures> {
+    LOOK.try_lock().ok()?.figures
+}
+
 /// The un-trimmed target VRAM threshold for `f.system` (ignoring any active
 /// `STALL_TRIM_EXTRA` subtraction) so paging-stall streak detection compares
 /// `f.used` against the real target rather than the already-trimmed stall target.

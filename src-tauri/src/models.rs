@@ -71,6 +71,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_preload_threads() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchOptions {
@@ -105,6 +109,16 @@ pub struct LaunchOptions {
     pub no_tearing: bool,
     #[serde(default)]
     pub fast_replace_shaders: bool,
+    #[serde(default)]
+    pub mfg_unlocker: bool,
+    #[serde(default = "default_preload_threads")]
+    pub preload_threads: String, // "auto" | "low" | "medium" | "high" | "max"
+    #[serde(default)]
+    pub custom_f10_mode: bool,
+    #[serde(default = "default_true")]
+    pub hires_sleep: bool,
+    #[serde(default)]
+    pub dev_log: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +132,8 @@ pub struct LauncherConfig {
     pub game_dir: String,
     #[serde(default)]
     pub storage_dir: String,
+    #[serde(default)]
+    pub ru_dub_backup_dir: String,
     pub active_port_id: String,
     pub auto_check_updates: bool,
     pub auto_backup: bool,
@@ -135,6 +151,15 @@ pub struct LaunchPresetInfo {
     pub desc_ru: String,
     pub desc_en: String,
     pub badge: String,
+    pub category: String, // "stock" | "fps" | "dlss" | "fsr" | "visual" | "low_vram" | "maintenance"
+    pub preferred_console: Option<ConsoleModel>,
+    pub target_gpu_ru: String,
+    pub target_gpu_en: String,
+    pub min_vram_gb: u32,
+    pub expected_fps_ru: String,
+    pub expected_fps_en: String,
+    pub recommended_xml_profile: Option<String>, // "stock" | "low" | "medium" | "high" | "ultra"
+    pub is_compile_profile: bool,
     pub options: LaunchOptions,
 }
 
@@ -230,6 +255,7 @@ pub struct SettingsXmlDoc {
     pub path: String,
     pub exists: bool,
     pub backup_exists: bool,
+    pub original_backup_exists: bool,
     pub modified_at: Option<String>,
     pub size_bytes: u64,
     pub raw_xml: String,
@@ -367,6 +393,10 @@ pub struct CacheStatus {
     pub loose_shader_files: u64,
     pub loose_blob_files: u64,
     pub total_cache_bytes: u64,
+    pub packed_shader_count: u64,
+    pub packed_blob_count: u64,
+    pub active_blob_dir: Option<String>,
+    pub is_warmed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +422,7 @@ pub struct ProcessStatus {
     pub preset_id: Option<String>,
     pub log_file: Option<String>,
     pub started_at: Option<String>,
+    pub compile_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,4 +458,41 @@ pub struct ViseStatus {
     pub latest_sha_url: Option<String>,
     pub has_log: bool,
     pub has_backup_xinput: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuDubTargetFileStatus {
+    pub file_name: String,
+    pub stage_name: String,
+    pub exists_in_game: bool,
+    pub game_size_bytes: u64,
+    pub backed_up: bool,
+    pub backup_size_bytes: u64,
+    pub patched: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuDubStatus {
+    pub download_url: String,
+    pub game_dir: String,
+    pub game_dir_valid: bool,
+    pub game_drive_free_bytes: u64,
+    pub backup_dir: String,
+    pub backup_dir_is_custom: bool,
+    pub backup_drive_free_bytes: u64,
+    pub total_backup_required_bytes: u64,
+    pub has_backup: bool,
+    pub backup_matches_game_dir: bool,
+    pub backup_created_at: Option<String>,
+    pub backup_total_bytes: u64,
+    pub installed: bool,
+    pub installed_at: Option<String>,
+    pub installed_files: Vec<String>,
+    pub source_used: Option<String>,
+    pub cached_archive_path: Option<String>,
+    pub partial_archive_bytes: u64,
+    pub busy: bool,
+    pub targets: Vec<RuDubTargetFileStatus>,
 }

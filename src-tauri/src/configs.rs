@@ -116,14 +116,20 @@ pub fn parse_settings_xml_str(raw: &str) -> Result<Vec<XmlParam>, String> {
     Ok(params)
 }
 
+pub fn original_backup_path(path: &Path) -> PathBuf {
+    path.with_extension("xml.orig.bak")
+}
+
 pub fn load_settings_xml(path: &Path) -> Result<SettingsXmlDoc, String> {
     let path_str = path.to_string_lossy().to_string();
     let bak = path.with_extension("xml.bak");
+    let orig_bak = original_backup_path(path);
     if !path.is_file() {
         return Ok(SettingsXmlDoc {
             path: path_str,
             exists: false,
             backup_exists: bak.is_file(),
+            original_backup_exists: orig_bak.is_file(),
             modified_at: None,
             size_bytes: 0,
             raw_xml: String::new(),
@@ -141,6 +147,7 @@ pub fn load_settings_xml(path: &Path) -> Result<SettingsXmlDoc, String> {
         path: path_str,
         exists: true,
         backup_exists: bak.is_file(),
+        original_backup_exists: orig_bak.is_file(),
         modified_at,
         size_bytes,
         raw_xml,
@@ -222,9 +229,17 @@ pub fn save_settings_xml_raw(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Create settings dir: {e}"))?;
     }
-    if auto_backup && path.is_file() {
-        let bak = path.with_extension("xml.bak");
-        fs::copy(path, &bak).map_err(|e| format!("Backup settings.xml.bak failed: {e}"))?;
+    if path.is_file() {
+        // Immutable one-time original backup created before the very first modification.
+        let orig_bak = original_backup_path(path);
+        if !orig_bak.is_file() {
+            fs::copy(path, &orig_bak)
+                .map_err(|e| format!("Backup settings.xml.orig.bak failed: {e}"))?;
+        }
+        if auto_backup {
+            let bak = path.with_extension("xml.bak");
+            fs::copy(path, &bak).map_err(|e| format!("Backup settings.xml.bak failed: {e}"))?;
+        }
     }
     let tmp = path.with_extension("xml.tmp");
     fs::write(&tmp, raw_xml).map_err(|e| format!("Write settings.xml.tmp: {e}"))?;
@@ -239,6 +254,98 @@ pub fn restore_settings_xml_backup(path: &Path) -> Result<SettingsXmlDoc, String
     }
     fs::copy(&bak, path).map_err(|e| format!("Restore settings.xml.bak failed: {e}"))?;
     load_settings_xml(path)
+}
+
+pub fn restore_settings_xml_original_at(path: &Path) -> Result<SettingsXmlDoc, String> {
+    let orig_bak = original_backup_path(path);
+    if orig_bak.is_file() {
+        fs::copy(&orig_bak, path)
+            .map_err(|e| format!("Restore settings.xml.orig.bak failed: {e}"))?;
+        return load_settings_xml(path);
+    }
+    let bak = path.with_extension("xml.bak");
+    if bak.is_file() {
+        fs::copy(&bak, path).map_err(|e| format!("Restore settings.xml.bak failed: {e}"))?;
+        return load_settings_xml(path);
+    }
+    Err("Original settings.xml backup (.orig.bak / .bak) not found".into())
+}
+
+pub fn restore_settings_xml_original(cfg: &LauncherConfig) -> Result<SettingsXmlDoc, String> {
+    let path = resolve_settings_xml_path(cfg);
+    restore_settings_xml_original_at(&path)
+}
+
+/// Returns the verified `<advancedGraphics>` key/value overrides for a named
+/// graphics quality profile (`"stock" | "low" | "medium" | "high" | "ultra"`).
+/// Never touches `lodScale`, `asyncComputeEnabled`, `transferQueuesEnabled`,
+/// `vrsEnabled`, `hdr*`, `gamma`, `<video>`, or `<audio>`.
+pub fn xml_graphics_profile_params(profile: &str) -> Result<Vec<XmlParam>, String> {
+    let tier = match profile.trim().to_ascii_lowercase().as_str() {
+        "stock" => 0usize,
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        "ultra" => 4,
+        other => {
+            return Err(format!(
+                "Unknown XML graphics profile '{other}' (expected stock, low, medium, high, or ultra)"
+            ));
+        }
+    };
+
+    const PROFILE_TABLE: &[(&str, [&str; 5])] = &[
+        ("grassLod", ["0.800000", "0.450000", "0.650000", "1.000000", "1.200000"]),
+        ("smallCullThreshold", ["1.000000", "1.500000", "1.200000", "0.850000", "0.700000"]),
+        ("maxTexUpgradesPerFrame", ["5", "3", "5", "8", "12"]),
+        ("decorationResolutionShift", ["1", "2", "1", "0", "0"]),
+        ("lensFlaresScreenResDivExponent", ["2", "3", "2", "1", "1"]),
+        ("rtDynamicShadows", ["true", "false", "true", "true", "true"]),
+        ("rtLODLightShadows", ["false", "false", "false", "true", "true"]),
+        ("shadowLongShadows", ["false", "false", "false", "true", "true"]),
+        ("shadowParticleShadows", ["true", "false", "false", "true", "true"]),
+        ("shadowAlphaTintedShadows", ["false", "false", "false", "false", "true"]),
+        ("ssroSampleCount", ["2", "1", "1", "3", "4"]),
+        ("treeTessellationEnabled", ["false", "false", "false", "true", "true"]),
+        ("volumetricsRaymarchResolutionUnclamped", ["false", "false", "false", "false", "true"]),
+        ("waterReflectionResX", ["512", "256", "512", "1024", "1024"]),
+        ("waterReflectionResY", ["256", "128", "256", "512", "512"]),
+        ("waterReflectionSSR", ["true", "false", "true", "true", "true"]),
+        ("directionalScreenSpaceShadowQuality", ["0.000000", "0.000000", "0.000000", "1.000000", "2.000000"]),
+        ("worldHeightShadowQuality", ["0.000000", "0.000000", "0.000000", "1.000000", "2.000000"]),
+        ("vehicleHDCount", ["0", "0", "0", "4", "8"]),
+    ];
+
+    Ok(PROFILE_TABLE
+        .iter()
+        .map(|(key, vals)| {
+            let val = vals[tier];
+            XmlParam {
+                section: "advancedGraphics".into(),
+                key: (*key).into(),
+                value: val.into(),
+                value_type: infer_value_type(val).into(),
+                group: classify_xml_group("advancedGraphics", key).into(),
+            }
+        })
+        .collect())
+}
+
+pub fn apply_xml_graphics_profile_at(
+    path: &Path,
+    profile: &str,
+    auto_backup: bool,
+) -> Result<SettingsXmlDoc, String> {
+    let updates = xml_graphics_profile_params(profile)?;
+    save_settings_xml_params(path, &updates, auto_backup)
+}
+
+pub fn apply_xml_graphics_profile(
+    cfg: &LauncherConfig,
+    profile: &str,
+) -> Result<SettingsXmlDoc, String> {
+    let path = resolve_settings_xml_path(cfg);
+    apply_xml_graphics_profile_at(&path, profile, cfg.auto_backup)
 }
 
 // =========================================================================
@@ -432,9 +539,112 @@ mod tests {
 
         let saved = save_settings_xml_params(&path, &edited, true).unwrap();
         assert!(saved.backup_exists);
+        assert!(saved.original_backup_exists);
         assert!(saved.raw_xml.contains("<lodScale value=\"1.250000\" />"));
         assert!(saved.raw_xml.contains("<rtDynamicShadows value=\"false\" />"));
         assert!(saved.raw_xml.contains("<videoCardDescription>Xbox Series S</videoCardDescription>"));
+    }
+
+    #[test]
+    fn xml_graphics_profiles_and_immutable_orig_backup() {
+        let real_like = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rage__fwSystemSettingsCollection>
+  <graphics>
+    <hdr value="true" />
+    <gamma value="19" />
+  </graphics>
+  <advancedGraphics>
+    <asyncComputeEnabled value="true" />
+    <decorationResolutionShift value="1" />
+    <directionalScreenSpaceShadowQuality value="0.000000" />
+    <grassLod value="0.800000" />
+    <lodScale value="1.000000" />
+    <smallCullThreshold value="1.000000" />
+    <maxTexUpgradesPerFrame value="5" />
+    <lensFlaresScreenResDivExponent value="2" />
+    <rtLODLightShadows value="false" />
+    <rtDynamicShadows value="true" />
+    <shadowAlphaTintedShadows value="false" />
+    <shadowLongShadows value="false" />
+    <shadowParticleShadows value="true" />
+    <ssroSampleCount value="2" />
+    <transferQueuesEnabled value="true" />
+    <treeTessellationEnabled value="false" />
+    <vehicleHDCount value="0" />
+    <volumetricsRaymarchResolutionUnclamped value="false" />
+    <waterReflectionResX value="512" />
+    <waterReflectionResY value="256" />
+    <waterReflectionSSR value="true" />
+    <worldHeightShadowQuality value="0.000000" />
+    <vrsEnabled value="false" />
+  </advancedGraphics>
+  <video>
+    <vSync value="2" />
+  </video>
+  <audio>
+    <lowFrequencySoundUpdate value="false" />
+  </audio>
+</rage__fwSystemSettingsCollection>"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.xml");
+        fs::write(&path, real_like).unwrap();
+
+        let initial = load_settings_xml(&path).unwrap();
+        assert!(!initial.original_backup_exists);
+        assert!(!initial.backup_exists);
+
+        // Apply "low" -> creates immutable .orig.bak with original values AND rolling .bak
+        let low = apply_xml_graphics_profile_at(&path, "low", true).unwrap();
+        assert!(low.original_backup_exists);
+        assert!(low.backup_exists);
+        assert!(low.raw_xml.contains("<grassLod value=\"0.450000\" />"));
+        assert!(low.raw_xml.contains("<smallCullThreshold value=\"1.500000\" />"));
+        assert!(low.raw_xml.contains("<maxTexUpgradesPerFrame value=\"3\" />"));
+        assert!(low.raw_xml.contains("<rtDynamicShadows value=\"false\" />"));
+        assert!(low.raw_xml.contains("<waterReflectionResX value=\"256\" />"));
+        assert!(low.raw_xml.contains("<waterReflectionResY value=\"128\" />"));
+        assert!(low.raw_xml.contains("<waterReflectionSSR value=\"false\" />"));
+
+        // Apply "ultra" -> updates rolling .bak to "low", while .orig.bak remains UNCHANGED original!
+        let ultra = apply_xml_graphics_profile_at(&path, "ultra", true).unwrap();
+        assert!(ultra.raw_xml.contains("<grassLod value=\"1.200000\" />"));
+        assert!(ultra.raw_xml.contains("<smallCullThreshold value=\"0.700000\" />"));
+        assert!(ultra.raw_xml.contains("<maxTexUpgradesPerFrame value=\"12\" />"));
+        assert!(ultra.raw_xml.contains("<shadowAlphaTintedShadows value=\"true\" />"));
+        assert!(ultra.raw_xml.contains("<ssroSampleCount value=\"4\" />"));
+        assert!(ultra.raw_xml.contains("<volumetricsRaymarchResolutionUnclamped value=\"true\" />"));
+        assert!(ultra.raw_xml.contains("<directionalScreenSpaceShadowQuality value=\"2.000000\" />"));
+        assert!(ultra.raw_xml.contains("<worldHeightShadowQuality value=\"2.000000\" />"));
+        assert!(ultra.raw_xml.contains("<vehicleHDCount value=\"8\" />"));
+
+        // Verify forbidden keys were NEVER modified
+        assert!(ultra.raw_xml.contains("<lodScale value=\"1.000000\" />"));
+        assert!(ultra.raw_xml.contains("<asyncComputeEnabled value=\"true\" />"));
+        assert!(ultra.raw_xml.contains("<transferQueuesEnabled value=\"true\" />"));
+        assert!(ultra.raw_xml.contains("<vrsEnabled value=\"false\" />"));
+        assert!(ultra.raw_xml.contains("<hdr value=\"true\" />"));
+        assert!(ultra.raw_xml.contains("<gamma value=\"19\" />"));
+        assert!(ultra.raw_xml.contains("<vSync value=\"2\" />"));
+        assert!(ultra.raw_xml.contains("<lowFrequencySoundUpdate value=\"false\" />"));
+
+        // Check all 5 valid profiles work and invalid profile errors
+        for p in ["stock", "low", "medium", "high", "ultra"] {
+            assert!(apply_xml_graphics_profile_at(&path, p, true).is_ok());
+        }
+        assert!(apply_xml_graphics_profile_at(&path, "nonexistent", true).is_err());
+
+        // Restore original -> must match untouched real_like, NOT intermediate rolling backup!
+        let restored = restore_settings_xml_original_at(&path).unwrap();
+        assert_eq!(restored.raw_xml, real_like);
+
+        // Fallback to .bak if .orig.bak is absent
+        fs::remove_file(original_backup_path(&path)).unwrap();
+        let low_again = apply_xml_graphics_profile_at(&path, "low", true).unwrap();
+        assert!(low_again.raw_xml.contains("<grassLod value=\"0.450000\" />"));
+        fs::remove_file(original_backup_path(&path)).unwrap();
+        let fallback_restored = restore_settings_xml_original_at(&path).unwrap();
+        assert_eq!(fallback_restored.raw_xml, real_like);
     }
 
     #[test]

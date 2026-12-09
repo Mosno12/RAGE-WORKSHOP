@@ -185,7 +185,7 @@ enum Command {
         /// Remove the "RAGE Workshop (shader heap)" profile (requires Administrator).
         #[arg(long, conflicts_with_all = ["mb", "exes", "json"])]
         remove: bool,
-        /// Extra executable names to include alongside `larp.exe` and this binary.
+        /// Extra executables to check by name or full path; --mb installs by basename.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -296,21 +296,28 @@ fn main() -> Result<()> {
             if execute {
                 larp_hle::modules::xmem::reserve_low4g_cushion();
             }
-            // Save the real profile name, then apply the mod alias before
+            // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
             // A proxy or mod reads the process' name once, in its
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
-            let own = nvprofile::own_name();
+            let own = nvprofile::own_path();
+            #[cfg(windows)]
+            let own_exe = own
+                .as_deref()
+                .ok()
+                .map(str::to_owned)
+                .unwrap_or_else(nvprofile::own_name);
             #[cfg(not(windows))]
-            let own = "larp.exe".to_owned();
+            let own_exe = "larp.exe".to_owned();
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
-            let heap = nvprofile::query_heap_mb(&own);
+            let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
-            let heap = None;
+            let read: Option<(Option<u32>, bool)> = None;
+            let heap = read.map(|(mb, _)| mb);
             #[cfg(windows)]
             let vram_mib = heap.and_then(|_| nvprofile::detect_nvidia_vram_mib());
             #[cfg(not(windows))]
@@ -322,7 +329,11 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(&own, heap, vram_mib);
+                advisor::check(
+                    &own_exe,
+                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
+                    vram_mib,
+                );
                 mods::load_all(host);
             }
             run::run(
@@ -341,19 +352,19 @@ fn main() -> Result<()> {
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, json, remove, exes } => {
-            let own = nvprofile::own_name();
-            let names = nvprofile::exe_names(Some(&own), &exes);
             if remove {
                 nvprofile::remove()
             } else if json {
-                nvprofile::status_json(&names, &own)
+                nvprofile::status_json(&exes)
             } else if let Some(mb) = mb {
+                let own = nvprofile::own_name();
+                let names = nvprofile::exe_names(Some(&own), &exes);
                 match mb {
                     NvProfileMb::Auto => nvprofile::install_auto(&names),
                     NvProfileMb::Fixed(mb) => nvprofile::install(mb, &names),
                 }
             } else {
-                nvprofile::status(&names, &own)
+                nvprofile::status(&exes)
             }
         }
     }

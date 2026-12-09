@@ -115,6 +115,38 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Whether the shared alias pool's heaps (`crate::poolheap`, cards with a
+/// budget under 10 GiB) are tagged [`Priority::Critical`], as the committed
+/// render targets and depth buffers they stand for are
+/// (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off; needs
+/// `LARP_RESIDENCY_PRIORITY` on).
+///
+/// Left at the default priority, that heap (about 0.5 GiB of every pass's
+/// targets) ranks under the card buffer heaps and is what the system moves
+/// to the PC's memory when a new heap needs room: a kernel trace of a run
+/// on a card of 8 GB (issue #3789) shows a 512 MiB heap of aliased placed
+/// resources at the default class moved off the card for two new 128 MiB
+/// heaps of the high class, 22 failed moves back, and the wait for the card
+/// at 90 to 128 ms a frame from then on. On by default since a run on a
+/// card of 8 GB (issue #4650) compared the two: without it 25.9 fps fell to
+/// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
+/// 18 to 20 with the wait at 3 to 15 ms.
+pub(crate) fn alias_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = alias_pool_flag(enabled(), std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+        tracing::info!(
+            on,
+            "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)"
+        );
+        on
+    })
+}
+
+fn alias_pool_flag(residency_on: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    residency_on && flag_on(value)
+}
+
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
 /// default `NORMAL` priority.
@@ -258,7 +290,7 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_heaps_priority, set_resource};
+    use super::{Priority, alias_pool_flag, counts, flag_on, for_texture_flags, set_heap, set_heaps_priority, set_resource};
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -269,6 +301,20 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("true"))));
         for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
             assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
+        }
+    }
+
+    #[test]
+    fn the_alias_pool_switch_is_on_unless_turned_off() {
+        // `alias_pool` reads LARP_RESIDENCY_ALIAS_POOL with `flag_on`: unset is on.
+        assert!(alias_pool_flag(true, None));
+        assert!(!alias_pool_flag(false, None));
+        assert!(!alias_pool_flag(false, Some(OsStr::new("1"))));
+        for on in ["", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
+            assert!(alias_pool_flag(true, Some(OsStr::new(on))), "{on:?} should keep the alias pool's priority");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
+            assert!(!alias_pool_flag(true, Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
         }
     }
 

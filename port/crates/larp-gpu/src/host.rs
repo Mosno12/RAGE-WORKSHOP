@@ -18,10 +18,10 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, PCWSTR, s, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
@@ -1821,6 +1821,7 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -3842,6 +3843,28 @@ fn tiers_are_written_as_their_version() {
     assert_eq!(tier_text(0), "0.0");
 }
 
+/// The Agility SDK version (`D3D12SDKVersion`) exported by the currently loaded
+/// `D3D12Core.dll` runtime (e.g. `621` for 1.621.0, `620` for 1.620.2, or the
+/// OS inbox runtime's exported version), or `0` if unavailable or under Wine.
+fn loaded_agility_sdk_version() -> u32 {
+    if on_wine() {
+        return 0;
+    }
+    // SAFETY: `GetModuleHandleW` returns a borrowed handle to the already-loaded
+    // `D3D12Core.dll`; `GetProcAddress` resolves its exported `const UINT D3D12SDKVersion`
+    // data symbol in mapped read-only module memory.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(w!("D3D12Core.dll")) else {
+            return 0;
+        };
+        let Some(sym) = GetProcAddress(module, s!("D3D12SDKVersion")) else {
+            return 0;
+        };
+        let version = (sym as *const u32).read_unaligned();
+        if (4..10_000).contains(&version) { version } else { 0 }
+    }
+}
+
 /// Native driver blob compatibility for the adapter selected by D3D12.
 pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
     // SAFETY: the live adapter fills a descriptor with value fields.
@@ -3872,7 +3895,8 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
         .ok()? as u64;
-    adapter_identity(&desc, &identity_name, driver, pix)
+    let agility_sdk = loaded_agility_sdk_version();
+    adapter_identity(&desc, &identity_name, driver, pix, agility_sdk)
 }
 
 // A display-less adapter still has a stable DXGI description. Prefix it so
@@ -3897,7 +3921,13 @@ fn adapter_identity_name(
     (name, true)
 }
 
-fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
+fn adapter_identity(
+    desc: &DXGI_ADAPTER_DESC1,
+    name: &[u16],
+    driver: u64,
+    pix: bool,
+    agility_sdk: u32,
+) -> Option<WindowsIdentity> {
     if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
         || desc.VendorId == 0
         || desc.DeviceId == 0
@@ -3914,25 +3944,26 @@ fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: b
         let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
         hash.update(&unit.to_le_bytes());
     }
-    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix, agility_sdk })
 }
 
 #[cfg(test)]
 #[test]
 fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
-    let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    let a = adapter_identity(&desc, &[65, 0], 1, false, 621).unwrap();
+    assert_eq!(a.agility_sdk, 621);
     desc.AdapterLuid.LowPart = 3;
     desc.AdapterLuid.HighPart = 4;
-    let restarted = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
-    let recased = adapter_identity(&desc, &[97, 0], 1, false).unwrap();
-    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false).unwrap();
+    let restarted = adapter_identity(&desc, &[65, 0], 1, false, 621).unwrap();
+    let recased = adapter_identity(&desc, &[97, 0], 1, false, 621).unwrap();
+    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false, 621).unwrap();
     assert_eq!(a.adapter, restarted.adapter);
     assert_eq!(a.adapter, recased.adapter);
     assert_ne!(a.adapter, other_adapter.adapter);
-    assert!(adapter_identity(&desc, &[0], 1, false).is_none());
-    assert!(adapter_identity(&desc, &[65], 1, false).is_none());
-    assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+    assert!(adapter_identity(&desc, &[0], 1, false, 621).is_none());
+    assert!(adapter_identity(&desc, &[65], 1, false, 621).is_none());
+    assert!(adapter_identity(&desc, &[65, 0], 0, false, 621).is_none());
 }
 
 #[cfg(test)]
@@ -3960,21 +3991,21 @@ fn headless_adapters_are_named_by_their_description() {
     assert!(!used_description);
     assert_eq!(display_name, path);
 
-    let identity = adapter_identity(&desc, &fallback, 1, false).unwrap();
+    let identity = adapter_identity(&desc, &fallback, 1, false, 0).unwrap();
     desc.AdapterLuid.LowPart = 3;
     desc.AdapterLuid.HighPart = 4;
     let (restarted_name, _) = adapter_identity_name(&desc, None);
-    let restarted = adapter_identity(&desc, &restarted_name, 1, false).unwrap();
+    let restarted = adapter_identity(&desc, &restarted_name, 1, false, 0).unwrap();
     assert_eq!(identity.adapter, restarted.adapter);
 
     desc.Description[0] = 110;
     let (recased_name, _) = adapter_identity_name(&desc, None);
-    let recased = adapter_identity(&desc, &recased_name, 1, false).unwrap();
+    let recased = adapter_identity(&desc, &recased_name, 1, false, 0).unwrap();
     assert_eq!(identity.adapter, recased.adapter);
 
     let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x1f02, ..desc };
     let (other_name, _) = adapter_identity_name(&other, None);
-    let other_identity = adapter_identity(&other, &other_name, 1, false).unwrap();
+    let other_identity = adapter_identity(&other, &other_name, 1, false, 0).unwrap();
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
@@ -4057,7 +4088,6 @@ fn create() -> windows::core::Result<Host> {
         let device = create_host_device()?;
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
-        crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         // The runtime's background work (the driver compiling shaders again
@@ -4118,6 +4148,16 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        crate::tdr::log(adapter_desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory as u64));
+        let nvidia = adapter_desc.is_some_and(|d| d.VendorId == 0x10de);
+        larp_shader::emit::set_host_nvidia(nvidia);
+        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+            tracing::info!(
+                bits = larp_shader::emit::host_float_bits(),
+                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -10300,6 +10340,7 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
+        crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
@@ -13345,11 +13386,11 @@ impl Host {
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
         late_threads();
+        self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, 1);
-        self.sweep(&mut submitted, true);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
@@ -13413,10 +13454,10 @@ impl Host {
         number
     }
 
-    /// Runs [`sweep`] under the submission lock (`_submitted`) before a
-    /// submission counts as started: immediately when no flights are in the
-    /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
-    fn sweep(&self, _submitted: &mut [u64; 2], late: bool) {
+    /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
+    /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
+    /// while flights stay in the air.
+    fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -13428,8 +13469,11 @@ impl Host {
         // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
         // retirement (`retire_release`).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
+            && let Some(_guard) = try_enter_sweep(&SWEEPING)
+        {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -13464,7 +13508,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let active = enter_submit_guard();
         let queue = if late || (queue == crate::queues::COMPUTE && crate::queues::compute_is_async()) {
             queue
         } else {
@@ -13476,6 +13519,10 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep(late);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
+        let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -13514,8 +13561,6 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        self.sweep(&mut submitted, late);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -19554,6 +19599,22 @@ mod present_back_transitions_tests {
     }
 }
 
+fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
+    if flag.swap(true, Ordering::Acquire) {
+        None
+    } else {
+        Some(SweepGuard(flag))
+    }
+}
+
+struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod execute_own_retirement_tests {
     use std::collections::BTreeSet;
@@ -20577,6 +20638,27 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
+        let flag = AtomicBool::new(false);
+        {
+            let first = try_enter_sweep(&flag);
+            assert!(first.is_some());
+            assert!(flag.load(Ordering::Acquire));
+            // Concurrent second sweep skips non-blocking rather than stalling.
+            assert!(try_enter_sweep(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = try_enter_sweep(&flag).expect("flag should be free");
+            panic!("simulated panic in sweep");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(try_enter_sweep(&flag).is_some());
+    }
+
+    #[test]
     fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
         let _state = StateGuard::enter(80, 80);
         let dropped_retired = Arc::new(AtomicBool::new(false));
@@ -20779,6 +20861,9 @@ impl Host {
         // `shown.texture` in `hudless::SHOWN` and taking the copy recorded
         // before the interface composite). Only tag it when the picture is
         // copied 1:1 with no separate overlay planes or exposure adjustment.
+        // Update dual-plane flag before hudless consumption so `hudless::wanted()`
+        // skips per-draw composite scanning while separate hardware UI planes are active.
+        crate::hudless::set_dual_plane(!over.is_empty());
         let sl_hudless = if streamline {
             crate::hudless::presented(&shown.texture).filter(|_| whole && over.is_empty())
         } else {

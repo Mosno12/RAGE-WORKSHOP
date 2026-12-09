@@ -24,19 +24,117 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Hybrid spin tail for frame pacing: sleep the coarse bulk, then spin-wait
-/// the final 1.5 ms to avoid Windows 1-2 ms timer resolution overshoot.
-const SPIN_TAIL: Duration = Duration::from_micros(1_500);
+/// Hybrid spin tail for fallback `std::thread::sleep` when a high-resolution
+/// waitable timer is unavailable: sleep the coarse bulk, then spin-wait the
+/// final 1.5 ms to avoid Windows 1-2 ms timer resolution overshoot.
+const FALLBACK_SPIN_TAIL: Duration = Duration::from_micros(1_500);
+/// Tight spin tail used after a Windows high-resolution waitable timer
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, ~0.5 ms granularity).
+#[cfg(windows)]
+const HIRES_SPIN_TAIL: Duration = Duration::from_micros(350);
+
+#[cfg(windows)]
+fn relative_due_100ns(duration: Duration) -> Option<i64> {
+    let ticks = (duration.as_nanos() / 100).min(i64::MAX as u128) as i64;
+    (ticks > 0).then_some(-ticks)
+}
+
+#[cfg(windows)]
+struct HiResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl HiResTimer {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET,
+            CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: unnamed manual-reset high-resolution waitable timer owned by
+        // this thread's TLS slot and closed in `Drop`.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self(handle)
+    }
+
+    #[inline]
+    fn sleep(&self, duration: Duration) -> bool {
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+        if self.0.is_null() {
+            return false;
+        }
+        let Some(due_100ns) = relative_due_100ns(duration) else {
+            return true;
+        };
+        // SAFETY: `self.0` is a valid waitable timer handle owned by this thread;
+        // `due_100ns` outlives the call; non-alertable wait until signalled.
+        unsafe {
+            if SetWaitableTimer(self.0, &due_100ns, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(self.0, u32::MAX);
+        }
+        true
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HiResTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle returned by `CreateWaitableTimerExW` and owned
+            // solely by this `HiResTimer`.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static HIRES_TIMER: HiResTimer = HiResTimer::new();
+}
+
+#[cfg(windows)]
+#[inline]
+fn hires_sleep(duration: Duration) -> bool {
+    HIRES_TIMER.try_with(|t| t.sleep(duration)).unwrap_or(false)
+}
 
 fn precise_sleep(duration: Duration) {
     if duration.is_zero() {
         return;
     }
     let deadline = Instant::now() + duration;
-    if let Some(coarse) = duration.checked_sub(SPIN_TAIL)
-        && !coarse.is_zero()
+    #[cfg(windows)]
     {
-        std::thread::sleep(coarse);
+        let used_hires = if let Some(coarse) = duration.checked_sub(HIRES_SPIN_TAIL)
+            && !coarse.is_zero()
+        {
+            hires_sleep(coarse)
+        } else {
+            true
+        };
+        if !used_hires
+            && let Some(coarse) = duration.checked_sub(FALLBACK_SPIN_TAIL)
+            && !coarse.is_zero()
+        {
+            std::thread::sleep(coarse);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(coarse) = duration.checked_sub(FALLBACK_SPIN_TAIL)
+            && !coarse.is_zero()
+        {
+            std::thread::sleep(coarse);
+        }
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();
@@ -232,5 +330,23 @@ mod tests {
         let t0 = Instant::now();
         precise_sleep(Duration::from_micros(200));
         assert!(t0.elapsed() >= Duration::from_micros(150));
+    }
+
+    #[test]
+    fn precise_sleep_handles_multi_ms_with_hires_timer() {
+        let target = Duration::from_millis(4);
+        let t0 = Instant::now();
+        precise_sleep(target);
+        let elapsed = t0.elapsed();
+        assert!(elapsed >= Duration::from_micros(3_800), "woke too early: {elapsed:?}");
+        #[cfg(windows)]
+        {
+            assert_eq!(relative_due_100ns(Duration::ZERO), None);
+            assert_eq!(relative_due_100ns(Duration::from_nanos(99)), None);
+            assert_eq!(relative_due_100ns(Duration::from_micros(1)), Some(-10));
+            assert_eq!(relative_due_100ns(Duration::from_millis(4)), Some(-40_000));
+            let timer = HiResTimer::new();
+            assert!(!timer.0.is_null(), "CREATE_WAITABLE_TIMER_HIGH_RESOLUTION should succeed on Windows 10+");
+        }
     }
 }

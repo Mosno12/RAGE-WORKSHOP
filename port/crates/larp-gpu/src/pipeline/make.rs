@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -434,6 +434,16 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared container (never freed), and the low bit for a quad mask
+    /// variant's pixel stage, which is a program of its own.
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
 
@@ -1941,41 +1951,96 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
-/// Whether cold graphics pipelines not yet in `drawn()` or cached on disk are
-/// eagerly prewarmed (`LARP_PREWARM_COLD=smart|all`, default `smart`; forced
-/// `all` when `LARP_PRELOAD` is active).
-fn parse_prewarm_cold_all(value: Option<&str>) -> bool {
-    matches!(
-        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("all" | "full" | "1" | "true")
-    )
+/// Cold pipeline prewarm policy (`LARP_PREWARM_COLD=smart|compute|all`,
+/// default `smart`; forced `all` when `LARP_PRELOAD` is active).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrewarmColdPolicy {
+    Smart,
+    Compute,
+    All,
 }
 
-fn prewarm_cold_all() -> bool {
-    static ALL: OnceLock<bool> = OnceLock::new();
-    *ALL.get_or_init(|| {
+impl PrewarmColdPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Compute => "compute",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Minimum warmed keys on disk before `LARP_PREWARM_COLD=smart` treats the
+/// cache as warm and leaves cold compute ubershaders to trickle/lazy compile.
+const COLD_START_WARMED_THRESHOLD: usize = 500;
+
+fn parse_prewarm_cold_policy(value: Option<&str>) -> PrewarmColdPolicy {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("all" | "full" | "1" | "true") => PrewarmColdPolicy::All,
+        Some("compute" | "cs") => PrewarmColdPolicy::Compute,
+        _ => PrewarmColdPolicy::Smart,
+    }
+}
+
+fn prewarm_cold_policy() -> PrewarmColdPolicy {
+    static POLICY: OnceLock<PrewarmColdPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        let all = preload || parse_prewarm_cold_all(std::env::var("LARP_PREWARM_COLD").ok().as_deref());
+        let policy = if preload {
+            PrewarmColdPolicy::All
+        } else {
+            parse_prewarm_cold_policy(std::env::var("LARP_PREWARM_COLD").ok().as_deref())
+        };
         tracing::info!(
-            mode = if all { "all" } else { "smart" },
-            "pipelines: cold prewarm policy (LARP_PREWARM_COLD=smart|all)"
+            mode = policy.as_str(),
+            "pipelines: cold prewarm policy (LARP_PREWARM_COLD=smart|compute|all)"
         );
-        all
+        policy
     })
+}
+
+fn should_prewarm_with(
+    policy: PrewarmColdPolicy,
+    world: bool,
+    is_graphics: bool,
+    lasting: bool,
+    drawn: impl FnOnce() -> bool,
+    has_blob: impl FnOnce() -> bool,
+    warmed_count: impl FnOnce() -> usize,
+) -> bool {
+    match policy {
+        PrewarmColdPolicy::All => true,
+        PrewarmColdPolicy::Compute => {
+            world || (is_graphics && lasting) || (!is_graphics && lasting) || drawn() || has_blob()
+        }
+        PrewarmColdPolicy::Smart => {
+            world
+                || (is_graphics && lasting)
+                || (!is_graphics && lasting && warmed_count() < COLD_START_WARMED_THRESHOLD)
+                || drawn()
+                || has_blob()
+        }
+    }
 }
 
 /// Whether `p` is queued eagerly at startup/creation into the blocking warmup
 /// queue. In `smart` mode (default), lasting bake graphics pipelines,
 /// previously-used graphics/compute pipelines (`drawn-pipelines.txt` ∪
-/// `used-pipelines.txt`), and already-warmed blobs are eagerly prewarmed, while
-/// unused cold pipelines (including hundreds of multi-second cold compute
-/// ubershaders) compile lazily on first use (`ready`) and are recorded for next boot.
+/// `used-pipelines.txt`), and already-warmed blobs are eagerly prewarmed; on an
+/// uninitialized/cold blob store (`warmed_count < 500`), cold lasting compute
+/// ubershaders are also prewarmed to avoid multi-second in-play stalls. In
+/// `compute` mode all lasting compute pipelines are always prewarmed; in `all`
+/// mode (and `LARP_PRELOAD=1`) every pipeline is prewarmed.
 fn should_prewarm(p: &Pending) -> bool {
-    prewarm_cold_all()
-        || p.world.load(Ordering::Relaxed)
-        || (p.graphics.is_some() && p.lasting())
-        || drawn_before(&p.key)
-        || super::blobs::has_blob(&p.key)
+    should_prewarm_with(
+        prewarm_cold_policy(),
+        p.world.load(Ordering::Relaxed),
+        p.graphics.is_some(),
+        p.lasting(),
+        || drawn_before(&p.key),
+        || super::blobs::has_blob(&p.key),
+        super::blobs::warmed_count,
+    )
 }
 
 /// Whether cold compute pipelines skipped by `LARP_PREWARM_COLD=smart` are
@@ -1987,11 +2052,19 @@ fn parse_trickle_compute(value: Option<&str>) -> bool {
     })
 }
 
+fn trickle_compute_allowed(policy: PrewarmColdPolicy, preload: bool, env_val: Option<&str>) -> bool {
+    !preload && policy == PrewarmColdPolicy::Smart && parse_trickle_compute(env_val)
+}
+
 fn trickle_compute_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        let on = !preload && !prewarm_cold_all() && parse_trickle_compute(std::env::var("LARP_TRICKLE_COMPUTE").ok().as_deref());
+        let on = trickle_compute_allowed(
+            prewarm_cold_policy(),
+            preload,
+            std::env::var("LARP_TRICKLE_COMPUTE").ok().as_deref(),
+        );
         tracing::info!(on, "pipelines: background E-core compute trickle prewarm (LARP_TRICKLE_COMPUTE)");
         on
     })
@@ -2437,11 +2510,12 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_COUNT.store(queued + skipped_cold, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -2476,6 +2550,8 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+/// Number of pipelines loaded from earlier runs' list (`queued + skipped_cold`).
+static LISTED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -2486,18 +2562,43 @@ static HOLD_ENDED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
-/// does not start; the menu's own first batch is created within 4 s of
-/// the first creation (58,003 graphics pipelines), far
-/// faster than the workers make it, so a queue that long empty has no
-/// more coming before a button is pressed. Held once: the pipelines the title creates
-/// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title.
+/// (or [`HOLD_EMPTY_COLD_START`] / [`HOLD_EMPTY_PRELOAD_COLD_START`] on a clean
+/// install before Batch 1 arrives) with the listed pipelines queued.
 pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+const HOLD_EMPTY_COLD_START: Duration = Duration::from_secs(20);
+const HOLD_EMPTY_PRELOAD_COLD_START: Duration = Duration::from_secs(30);
+const COLD_START_MIN_MADE: u64 = 500;
+const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(1);
+const PROGRESS_LOG_STEP: u64 = 500;
+
+/// How long the worker queue must stay empty before ending the startup menu hold.
+/// On a clean install (`listed_count == 0`) before Batch 1 arrives (`made < 500`),
+/// the title creates a single tiny menu PSO and then takes ~4-12 s before submitting
+/// Batch 1 (~60,619 PSOs); extending the empty hold prevents releasing the menu or
+/// exiting `LARP_PRELOAD=1` prematurely. Once Batch 1 arrives (`made >= 500`) or
+/// on warm boots (`listed_count > 0`), normal [`HOLD_EMPTY`] (3 s) applies.
+fn hold_empty_timeout(listed_count: u64, made: u64, cold_mode: bool, preload: bool) -> Duration {
+    if listed_count == 0 && made < COLD_START_MIN_MADE && (cold_mode || preload) {
+        if preload {
+            HOLD_EMPTY_PRELOAD_COLD_START
+        } else {
+            HOLD_EMPTY_COLD_START
+        }
+    } else {
+        HOLD_EMPTY
+    }
+}
+
+fn should_log_progress(made: u64, total: u64, last_log_made: u64, since_last_log: Duration) -> bool {
+    total > 0
+        && made > last_log_made
+        && (since_last_log >= PROGRESS_LOG_INTERVAL
+            || made.saturating_sub(last_log_made) >= PROGRESS_LOG_STEP)
+}
 
 /// The title's render phases are built ([`wait_until_all_made`] returned):
 /// its creations from then are in play.
@@ -2569,8 +2670,11 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        let mut last_log_at = Instant::now();
+        let mut last_log_made: u64 = 0;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
@@ -2599,7 +2703,16 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                let listed_queued = LISTED_QUEUED.load(Ordering::Acquire);
+                let cold_mode = prewarm_cold_policy() != PrewarmColdPolicy::Smart
+                    || super::blobs::warmed_count() < COLD_START_WARMED_THRESHOLD;
+                let empty_timeout = hold_empty_timeout(
+                    LISTED_COUNT.load(Ordering::Relaxed),
+                    made,
+                    cold_mode,
+                    preload,
+                );
+                if hold && listed_queued && since.elapsed() >= empty_timeout {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
                     HOLD_ENDED.store(true, Ordering::Release);
@@ -2640,7 +2753,7 @@ fn progress() {
                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
-                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                    if preload {
                         preload_done(made);
                     }
                 }
@@ -2648,6 +2761,7 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    last_log_made = 0;
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -2656,9 +2770,23 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            if hold || of >= SHOWN_FROM {
+                if shown != Some((made, of, loading_cache)) {
+                    shown = Some((made, of, loading_cache));
+                    crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                }
+                if should_log_progress(made, of, last_log_made, last_log_at.elapsed()) {
+                    tracing::info!(
+                        made,
+                        total = of,
+                        compiled,
+                        loaded,
+                        blobs_queued = super::blobs::queued_writes(),
+                        "pipelines: progress"
+                    );
+                    last_log_at = Instant::now();
+                    last_log_made = made;
+                }
             }
         }
     });
@@ -2781,6 +2909,12 @@ const MAKING: u8 = 3;
 /// evicted entries back to `NOT_QUEUED`.
 const MADE: u8 = 4;
 
+/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
+/// whose new shaders no other worker is compiling: a material's variants
+/// run to more than 64 in the world's load (a model of the queue over its
+/// 22,882 pipelines left 441 such starts at 64, 4 at 256).
+const GRAPHICS_SCAN: usize = 256;
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -2789,6 +2923,12 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+    /// first pipeline with one has the driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and
+    /// by which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
 }
 
 impl Queue {
@@ -2797,7 +2937,14 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last (or leaves).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -2821,6 +2968,7 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -2830,13 +2978,48 @@ impl Queue {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })?;
+            .or_else(|| self.pop_graphics())?;
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
+    }
+
+    /// The first queued graphics pipeline none of whose shaders another
+    /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
+    /// the front; else the front one. The host driver compiles each new
+    /// shader at the pipeline it first comes with and reuses it whatever
+    /// the partner or state (NVIDIA, cold cache: 5.0 s for a pipeline with
+    /// a new mesh and pixel shader, 37 ms with both compiled), and the title
+    /// creates a material's variants one after another. Taken in order, 12
+    /// workers started 5,943 of the world load's 22,882 pipelines while one
+    /// of their shaders was being compiled elsewhere, and the driver compiled
+    /// it again: 8,354 s of process time; 7 such starts and 7,164 s (-14 %)
+    /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
+    /// Only the order changes, never what is made.
+    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -3016,6 +3199,7 @@ fn workers() -> bool {
                     loop {
                         let hold_ended = HOLD_ENDED.load(Ordering::Acquire);
                         if hold_ended && leaves(i, gameplay_steady, false) {
+                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
@@ -3765,6 +3949,56 @@ mod tests {
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
+    fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
+
+    /// What worker `worker` pops, by its shaders' names.
+    fn took(queue: &mut Queue, worker: usize) -> String {
+        let p = queue.pop(worker).expect("a pipeline queued");
+        p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+    }
+
+    #[test]
+    fn graphics_lane_passes_over_a_shader_another_worker_compiles_first() {
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("mesh", n));
+        let [pa, pb, pc, pd, pe, pf, pg] = ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
+        for p in [&a1, &a2, &b1, &c1] {
+            queue.push(p, QUEUED);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        // m1 is being compiled by worker 0: a2 waits, not compiled twice.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // One asked for by a draw goes first all the same.
+        let asked = of(&m1, &pe);
+        queue.push(&asked, REQUESTED);
+        assert_eq!(took(&mut queue, 2), "m1+pe");
+        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
+        assert_eq!(took(&mut queue, 0), "m1+pb");
+        assert_eq!(took(&mut queue, 1), "m3+pd");
+        // With none to pass to, the front one is made anyway.
+        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
+        queue.push(&e1, QUEUED);
+        queue.push(&e2, QUEUED);
+        assert_eq!(took(&mut queue, 0), "m4+pf");
+        assert_eq!(took(&mut queue, 1), "m4+pg");
+        assert!(queue.pop(2).is_none());
+        // A quad mask variant shares its base's mesh program, not its pixel one.
+        let quad = Pending::quad_of(&a1);
+        let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
+        assert_eq!(base[0], variant[0]);
+        assert_ne!(base[1], variant[1]);
+    }
+
     #[test]
     fn queue_passes_over_one_a_title_thread_claimed() {
         let mut queue = Queue::new();
@@ -3856,14 +4090,69 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_cold_defaults_smart_and_honors_all() {
-        assert!(!parse_prewarm_cold_all(None));
-        assert!(!parse_prewarm_cold_all(Some("")));
-        assert!(!parse_prewarm_cold_all(Some("smart")));
-        assert!(!parse_prewarm_cold_all(Some("0")));
-        assert!(parse_prewarm_cold_all(Some("all")));
-        assert!(parse_prewarm_cold_all(Some(" FULL ")));
-        assert!(parse_prewarm_cold_all(Some("1")));
+    fn prewarm_cold_policy_parses_smart_compute_and_all() {
+        assert_eq!(parse_prewarm_cold_policy(None), PrewarmColdPolicy::Smart);
+        assert_eq!(parse_prewarm_cold_policy(Some("")), PrewarmColdPolicy::Smart);
+        assert_eq!(parse_prewarm_cold_policy(Some("smart")), PrewarmColdPolicy::Smart);
+        assert_eq!(parse_prewarm_cold_policy(Some("0")), PrewarmColdPolicy::Smart);
+        assert_eq!(parse_prewarm_cold_policy(Some("compute")), PrewarmColdPolicy::Compute);
+        assert_eq!(parse_prewarm_cold_policy(Some(" CS ")), PrewarmColdPolicy::Compute);
+        assert_eq!(parse_prewarm_cold_policy(Some("all")), PrewarmColdPolicy::All);
+        assert_eq!(parse_prewarm_cold_policy(Some(" FULL ")), PrewarmColdPolicy::All);
+        assert_eq!(parse_prewarm_cold_policy(Some("1")), PrewarmColdPolicy::All);
+        assert_eq!(parse_prewarm_cold_policy(Some("True")), PrewarmColdPolicy::All);
+
+        // `All` prewarms every pipeline; `Compute` prewarms lasting compute even when cache is warm;
+        // `Smart` prewarms cold lasting compute ONLY when warmed_count < 500 (clean install fallback).
+        let check = |policy, world, gfx, lasting, drawn, blob, warmed| {
+            should_prewarm_with(policy, world, gfx, lasting, || drawn, || blob, || warmed)
+        };
+        assert!(check(PrewarmColdPolicy::All, false, true, false, false, false, 10_000));
+        assert!(!check(PrewarmColdPolicy::Compute, false, true, false, false, false, 10_000));
+        assert!(check(PrewarmColdPolicy::Compute, false, false, true, false, false, 10_000));
+        assert!(check(PrewarmColdPolicy::Smart, false, false, true, false, false, 0));
+        assert!(check(PrewarmColdPolicy::Smart, false, false, true, false, false, 499));
+        assert!(!check(PrewarmColdPolicy::Smart, false, false, true, false, false, 500));
+        assert!(check(PrewarmColdPolicy::Smart, false, false, true, true, false, 5_000));
+        assert!(check(PrewarmColdPolicy::Smart, false, false, true, false, true, 5_000));
+        assert!(check(PrewarmColdPolicy::Smart, false, true, true, false, false, 5_000));
+
+        // Background trickle is disabled for `All`, `Compute`, or `LARP_PRELOAD=1`.
+        assert!(trickle_compute_allowed(PrewarmColdPolicy::Smart, false, None));
+        assert!(!trickle_compute_allowed(PrewarmColdPolicy::Smart, false, Some("0")));
+        assert!(!trickle_compute_allowed(PrewarmColdPolicy::Smart, true, None));
+        assert!(!trickle_compute_allowed(PrewarmColdPolicy::Compute, false, None));
+        assert!(!trickle_compute_allowed(PrewarmColdPolicy::All, false, None));
+    }
+
+    #[test]
+    fn hold_empty_timeout_extends_only_on_cold_start_before_batch_one() {
+        // Clean install (`listed_count == 0`) with tiny initial menu PSO (`made < 500`):
+        assert_eq!(hold_empty_timeout(0, 0, true, false), HOLD_EMPTY_COLD_START);
+        assert_eq!(hold_empty_timeout(0, 1, true, false), HOLD_EMPTY_COLD_START);
+        assert_eq!(hold_empty_timeout(0, 499, true, false), HOLD_EMPTY_COLD_START);
+        // `LARP_PRELOAD=1` on a clean install gets 30 s regardless of cold_mode flag.
+        assert_eq!(hold_empty_timeout(0, 1, false, true), HOLD_EMPTY_PRELOAD_COLD_START);
+        assert_eq!(hold_empty_timeout(0, 1, true, true), HOLD_EMPTY_PRELOAD_COLD_START);
+        // Once Batch 1 arrives (`made >= 500`), fast 3 s hold resumes even on clean install.
+        assert_eq!(hold_empty_timeout(0, 500, true, false), HOLD_EMPTY);
+        assert_eq!(hold_empty_timeout(0, 60_619, true, true), HOLD_EMPTY);
+        // Warm cache (`listed_count > 0`) always uses normal 3 s hold.
+        assert_eq!(hold_empty_timeout(1, 0, true, true), HOLD_EMPTY);
+        assert_eq!(hold_empty_timeout(80_000, 1, true, false), HOLD_EMPTY);
+        // Neither cold_mode nor preload on empty list keeps normal 3 s hold.
+        assert_eq!(hold_empty_timeout(0, 1, false, false), HOLD_EMPTY);
+    }
+
+    #[test]
+    fn progress_log_throttles_by_time_and_step() {
+        assert!(!should_log_progress(0, 0, 0, Duration::from_secs(5)));
+        assert!(!should_log_progress(10, 100, 10, Duration::from_secs(5)));
+        assert!(!should_log_progress(100, 1000, 0, Duration::from_millis(500)));
+        assert!(should_log_progress(100, 1000, 0, Duration::from_secs(1)));
+        assert!(should_log_progress(500, 1000, 0, Duration::from_millis(10)));
+        assert!(!should_log_progress(999, 1000, 500, Duration::from_millis(500)));
+        assert!(should_log_progress(1000, 1000, 500, Duration::from_millis(10)));
     }
 
     #[test]

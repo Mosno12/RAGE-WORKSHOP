@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import type {
   CacheStatus,
   ConsoleModel,
@@ -12,6 +12,11 @@ import type {
   TaskProgressEvent,
 } from '../types';
 import { t } from '../i18n/translations';
+import {
+  formatCompactCount,
+  getCompilePhaseLabel,
+  groupPresetsByCategory,
+} from '../lib/presets';
 import { Icon } from '../components/Icon';
 import { ProgressBar } from '../components/ProgressBar';
 import { Tooltip } from '../components/Tooltip';
@@ -27,6 +32,7 @@ interface HeaderBarProps {
   ghLoading: boolean;
   installingPortId: string | null;
   globalTask: TaskProgressEvent | null;
+  compileProgress: TaskProgressEvent | null;
   activeTab: TabId;
   checkingIntegrity: boolean;
   onSelectTab: (tab: TabId) => void;
@@ -34,6 +40,10 @@ interface HeaderBarProps {
   onSelectPreset: (presetId: string) => void;
   onLaunch: () => void;
   onStop: () => void;
+  onCompileAllShaders: () => void;
+  onCancelShaderCompile: () => void;
+  onDismissCompileProgress: () => void;
+  onToggleDevLog: () => void;
   onInstallActivePort: () => void;
   onVerifyIntegrity: () => void;
 }
@@ -49,6 +59,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   ghLoading,
   installingPortId,
   globalTask,
+  compileProgress,
   activeTab,
   checkingIntegrity,
   onSelectTab,
@@ -56,12 +67,26 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onSelectPreset,
   onLaunch,
   onStop,
+  onCompileAllShaders,
+  onCancelShaderCompile,
+  onDismissCompileProgress,
+  onToggleDevLog,
   onInstallActivePort,
   onVerifyIntegrity,
 }) => {
   const lang = config.language;
   const portInstalled = activePortDisk?.installed ?? Boolean(activePort?.exePath?.trim());
   const isInstallingThis = installingPortId === activePort?.id;
+
+  const groupedPresets = useMemo(() => groupPresetsByCategory(presets), [presets]);
+  const currentPreset = useMemo(
+    () => presets.find((p) => p.id === config.launchOptions.presetId),
+    [presets, config.launchOptions.presetId]
+  );
+
+  const isCompiling =
+    Boolean(processStatus.running && processStatus.compileMode) ||
+    Boolean(compileProgress && !compileProgress.done);
 
   const ghLabel = ghLoading
     ? t(lang, 'ghChecking')
@@ -119,12 +144,15 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     },
   ];
 
-  const currentPreset = presets.find((p) => p.id === config.launchOptions.presetId);
+  const shaderCountExact = cacheStatus?.packedShaderCount ?? 0;
+  const blobCountExact = cacheStatus?.packedBlobCount ?? 0;
+  const isCacheWarmed = Boolean(cacheStatus?.isWarmed);
+  const devLogEnabled = Boolean(config.launchOptions.devLog);
 
   return (
     <header className="bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden shadow-xs">
-      <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
+      <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           {/* Console Selector */}
           <div className="flex items-center rounded-lg border border-outline-variant bg-surface-container-low p-0.5">
             {(['series-s', 'series-x'] as ConsoleModel[]).map((c) => {
@@ -155,7 +183,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             })}
           </div>
 
-          {/* Preset Picker */}
+          {/* Preset Picker (grouped by category) */}
           <Tooltip
             text={
               currentPreset
@@ -174,12 +202,19 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               <select
                 value={config.launchOptions.presetId}
                 onChange={(e) => onSelectPreset(e.target.value)}
-                className="px-3 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-sm font-medium text-on-surface focus:outline-none focus:border-primary"
+                className="px-3 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-sm font-medium text-on-surface focus:outline-none focus:border-primary max-w-[260px]"
               >
-                {presets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {lang === 'ru' ? p.nameRu : p.nameEn}
-                  </option>
+                {groupedPresets.map((grp) => (
+                  <optgroup
+                    key={grp.meta.id}
+                    label={lang === 'ru' ? grp.meta.groupRu : grp.meta.groupEn}
+                  >
+                    {grp.items.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {lang === 'ru' ? p.nameRu : p.nameEn}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
             </div>
@@ -212,39 +247,104 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             </button>
           </Tooltip>
 
-          {/* First-Launch Auto Shader Compile Indicator */}
-          {portInstalled && cacheStatus && cacheStatus.shadersPakBytes < 64 && (
-            <Tooltip
-              text={
-                lang === 'ru'
-                  ? 'Кэш шейдеров ещё не собран: при первом запуске GTA 6 скомпилирует все шейдеры и пайплайны под вашу GPU, а после выхода лаунчер автоматически упакует их в shaders.pak / blobs.pak для быстрых следующих стартов.'
-                  : 'Shader cache not packed yet: on your first launch GTA 6 will compile shaders & pipelines for your GPU, and RAGE Workshop will automatically run pack-cache on exit so subsequent launches start fast.'
-              }
-            >
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-secondary-container text-on-secondary-container border border-secondary/35 text-xs font-semibold">
-                <Icon name="auto_awesome" size={14} />
-                <span>
-                  {lang === 'ru'
-                    ? 'Первый запуск: авто-компиляция кэша'
-                    : 'First run: auto shader compile'}
+          {/* Cache Warmth Pill + 1-Click Compile Shaders Button */}
+          {portInstalled && cacheStatus && (
+            <div className="inline-flex items-center gap-1.5">
+              <Tooltip
+                text={
+                  isCacheWarmed
+                    ? lang === 'ru'
+                      ? `Кэш шейдеров прогрет: ${shaderCountExact.toLocaleString('ru-RU')} шейдеров (shaders.pak) и ${blobCountExact.toLocaleString('ru-RU')} пайплайнов (blobs.pak).`
+                      : `Shader cache is warmed: ${shaderCountExact.toLocaleString('en-US')} shaders (shaders.pak) and ${blobCountExact.toLocaleString('en-US')} pipelines (blobs.pak).`
+                    : lang === 'ru'
+                      ? `Кэш шейдеров ещё не прогрет (${shaderCountExact.toLocaleString('ru-RU')} шейдеров / ${blobCountExact.toLocaleString('ru-RU')} пайплайнов). Нажмите «Скомпилировать шейдеры» рядом, чтобы предварительно собрать Пакет 1 (~60k PSO) и упаковать его в shaders.pak / blobs.pak.`
+                      : `Shader cache is not warmed yet (${shaderCountExact.toLocaleString('en-US')} shaders / ${blobCountExact.toLocaleString('en-US')} pipelines). Click "Compile Shaders" beside this badge to precompile Batch 1 (~60k PSOs) and pack into shaders.pak / blobs.pak.`
+                }
+              >
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-semibold font-mono tabular-nums ${
+                    isCacheWarmed
+                      ? 'bg-success-container/75 border-success/35 text-on-success-container'
+                      : 'bg-warning-container/80 border-warning/40 text-on-warning-container'
+                  }`}
+                >
+                  <Icon name={isCacheWarmed ? 'check_circle' : 'auto_awesome'} size={14} />
+                  <span>
+                    {isCacheWarmed
+                      ? `${formatCompactCount(shaderCountExact)} sh / ${formatCompactCount(blobCountExact)} pso`
+                      : `${t(lang, 'cacheNotWarmed')} (${formatCompactCount(shaderCountExact)}/${formatCompactCount(blobCountExact)})`}
+                  </span>
                 </span>
-              </span>
-            </Tooltip>
+              </Tooltip>
+
+              <Tooltip
+                text={
+                  lang === 'ru'
+                    ? 'Запустить одноразовую предкомпиляцию всех шейдеров и упаковку pack-cache без изменения выбранного игрового пресета'
+                    : 'Run one-shot shader pre-compilation and pack-cache without changing your active gameplay preset'
+                }
+              >
+                <button
+                  type="button"
+                  disabled={processStatus.running || isCompiling}
+                  onClick={onCompileAllShaders}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-semibold transition-colors disabled:opacity-50 ${
+                    !isCacheWarmed
+                      ? 'bg-secondary text-on-secondary border-secondary hover:opacity-90'
+                      : 'bg-surface-container-low border-outline-variant text-on-surface hover:border-secondary hover:text-secondary'
+                  }`}
+                >
+                  <Icon name="bolt" size={14} />
+                  <span>{t(lang, 'compileShaders')}</span>
+                </button>
+              </Tooltip>
+            </div>
           )}
+
+          {/* Compact Dev Log Toggle Pill */}
+          <Tooltip
+            text={
+              devLogEnabled
+                ? lang === 'ru'
+                  ? 'Dev Log включён: пишутся файлы логов, консоль и телеметрия VRAM/SPIKE. Нажмите, чтобы выключить (0 накладных расходов).'
+                  : 'Dev Log is ON: disk logs, live console, and VRAM/SPIKE telemetry are active. Click to disable (zero overhead).'
+                : lang === 'ru'
+                  ? 'Dev Log выключен (0 накладных расходов на FPS и диск). Нажмите, чтобы включить запись логов диагностики.'
+                  : 'Dev Log is OFF (zero FPS/disk logging overhead). Click to enable diagnostic logging.'
+            }
+          >
+            <button
+              type="button"
+              onClick={onToggleDevLog}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-semibold transition-colors ${
+                devLogEnabled
+                  ? 'bg-surface-variant border-primary/45 text-primary'
+                  : 'bg-surface-container-low border-outline-variant text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              <Icon name={devLogEnabled ? 'terminal' : 'visibility_off'} size={14} />
+              <span>{devLogEnabled ? t(lang, 'devLogOn') : t(lang, 'devLogOff')}</span>
+            </button>
+          </Tooltip>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           {processStatus.running && processStatus.pid && (
             <Tooltip
               text={
-                lang === 'ru'
-                  ? 'Игра сейчас запущена. Идентификатор системного процесса Windows (PID).'
-                  : 'Game is currently running. Windows Process ID (PID).'
+                processStatus.compileMode
+                  ? lang === 'ru'
+                    ? 'Идёт компиляция кэша шейдеров. Идентификатор процесса Windows (PID).'
+                    : 'Shader cache compilation is running. Windows Process ID (PID).'
+                  : lang === 'ru'
+                    ? 'Игра сейчас запущена. Идентификатор системного процесса Windows (PID).'
+                    : 'Game is currently running. Windows Process ID (PID).'
               }
             >
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-success-container text-on-success-container font-mono text-xs tabular-nums">
                 <span className="w-2 h-2 rounded-full bg-success animate-pulse" />
-                {t(lang, 'runningPid')} {processStatus.pid}
+                {processStatus.compileMode ? t(lang, 'compilingPid') : t(lang, 'runningPid')}{' '}
+                {processStatus.pid}
               </span>
             </Tooltip>
           )}
@@ -268,22 +368,41 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           </Tooltip>
 
           {processStatus.running ? (
-            <Tooltip
-              text={
-                lang === 'ru'
-                  ? 'Немедленно завершить запущенный процесс игры по его точному PID'
-                  : 'Immediately terminate the running game process by its exact PID'
-              }
-            >
-              <button
-                type="button"
-                onClick={onStop}
-                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-error text-white border border-error text-sm font-semibold hover:opacity-90"
+            processStatus.compileMode ? (
+              <Tooltip
+                text={
+                  lang === 'ru'
+                    ? 'Отменить текущую компиляцию шейдеров и остановить процесс'
+                    : 'Cancel shader compilation and stop the background process'
+                }
               >
-                <Icon name="stop" size={18} filled />
-                <span>{t(lang, 'stopGame')}</span>
-              </button>
-            </Tooltip>
+                <button
+                  type="button"
+                  onClick={onCancelShaderCompile}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-error text-white border border-error text-sm font-semibold hover:opacity-90"
+                >
+                  <Icon name="cancel" size={18} />
+                  <span>{t(lang, 'cancelCompile')}</span>
+                </button>
+              </Tooltip>
+            ) : (
+              <Tooltip
+                text={
+                  lang === 'ru'
+                    ? 'Немедленно завершить запущенный процесс игры по его точному PID'
+                    : 'Immediately terminate the running game process by its exact PID'
+                }
+              >
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-error text-white border border-error text-sm font-semibold hover:opacity-90"
+                >
+                  <Icon name="stop" size={18} filled />
+                  <span>{t(lang, 'stopGame')}</span>
+                </button>
+              </Tooltip>
+            )
           ) : !portInstalled ? (
             <Tooltip
               text={
@@ -310,6 +429,24 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 </span>
               </button>
             </Tooltip>
+          ) : currentPreset?.isCompileProfile ? (
+            <Tooltip
+              text={
+                lang === 'ru'
+                  ? 'Запустить предкомпиляцию всех шейдеров и автоматическую упаковку shaders.pak / blobs.pak'
+                  : 'Run shader pre-compilation and automatically pack shaders.pak / blobs.pak'
+              }
+            >
+              <button
+                type="button"
+                disabled={isCompiling}
+                onClick={onCompileAllShaders}
+                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-secondary text-on-secondary border border-secondary hover:opacity-90 text-sm font-semibold shadow-sm disabled:opacity-50"
+              >
+                <Icon name="bolt" size={20} filled />
+                <span>{t(lang, 'compileShaders')}</span>
+              </button>
+            </Tooltip>
           ) : (
             <Tooltip
               text={
@@ -330,6 +467,81 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           )}
         </div>
       </div>
+
+      {/* Inline Shader Compilation Progress Strip */}
+      {compileProgress && (
+        <div className="px-5 pb-3 animate-slide-down">
+          <div
+            className={`p-3 rounded-xl border flex flex-col gap-2 ${
+              compileProgress.error || compileProgress.phase === 'error'
+                ? 'bg-error-container/40 border-error/45'
+                : compileProgress.phase === 'done'
+                  ? 'bg-success-container/45 border-success/40'
+                  : compileProgress.phase === 'cancelled'
+                    ? 'bg-warning-container/45 border-warning/40'
+                    : 'bg-surface-container-low border-secondary/45'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${
+                    compileProgress.error || compileProgress.phase === 'error'
+                      ? 'bg-error text-white'
+                      : compileProgress.phase === 'done'
+                        ? 'bg-success text-white'
+                        : compileProgress.phase === 'cancelled'
+                          ? 'bg-warning text-white'
+                          : 'bg-secondary text-on-secondary'
+                  }`}
+                >
+                  {!compileProgress.done && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" />
+                  )}
+                  <span>{getCompilePhaseLabel(compileProgress.phase, lang)}</span>
+                </span>
+                <span
+                  className="text-xs font-mono text-on-surface truncate"
+                  title={compileProgress.error || compileProgress.message}
+                >
+                  {compileProgress.error || compileProgress.message}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="font-mono text-xs font-semibold tabular-nums text-on-surface">
+                  {Math.round(compileProgress.percent)}%
+                </span>
+                {!compileProgress.done ? (
+                  <button
+                    type="button"
+                    onClick={onCancelShaderCompile}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-error/50 bg-error-container/60 text-on-error-container text-xs font-semibold hover:bg-error hover:text-white transition-colors"
+                  >
+                    <Icon name="close" size={14} />
+                    <span>{t(lang, 'cancelCompile')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onDismissCompileProgress}
+                    aria-label={t(lang, 'close')}
+                    className="p-1 rounded-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
+                  >
+                    <Icon name="close" size={15} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <ProgressBar
+              percent={compileProgress.percent}
+              accent={compileProgress.phase === 'packing' ? 'primary' : 'secondary'}
+              compact
+            />
+          </div>
+        </div>
+      )}
 
       {/* Global Background Task Bar */}
       {globalTask && !globalTask.done && (

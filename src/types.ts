@@ -49,6 +49,11 @@ export interface LaunchOptions {
   dspReverb: boolean;
   noTearing: boolean;
   fastReplaceShaders: boolean;
+  mfgUnlocker: boolean;
+  preloadThreads: string;
+  customF10Mode: boolean;
+  hiresSleep: boolean;
+  devLog: boolean;
 }
 
 export interface LauncherConfig {
@@ -59,6 +64,7 @@ export interface LauncherConfig {
   skin: SkinId;
   gameDir: string;
   storageDir: string;
+  ruDubBackupDir: string;
   activePortId: string;
   autoCheckUpdates: boolean;
   autoBackup: boolean;
@@ -74,6 +80,15 @@ export interface LaunchPresetInfo {
   descRu: string;
   descEn: string;
   badge: string;
+  category: 'stock' | 'fps' | 'dlss' | 'fsr' | 'visual' | 'low_vram' | 'maintenance' | string;
+  preferredConsole: ConsoleModel | null;
+  targetGpuRu: string;
+  targetGpuEn: string;
+  minVramGb: number;
+  expectedFpsRu: string;
+  expectedFpsEn: string;
+  recommendedXmlProfile: 'stock' | 'low' | 'medium' | 'high' | 'ultra' | null | string;
+  isCompileProfile: boolean;
   options: LaunchOptions;
 }
 
@@ -169,6 +184,7 @@ export interface SettingsXmlDoc {
   path: string;
   exists: boolean;
   backupExists: boolean;
+  originalBackupExists: boolean;
   modifiedAt: string | null;
   sizeBytes: number;
   rawXml: string;
@@ -284,6 +300,10 @@ export interface CacheStatus {
   looseShaderFiles: number;
   looseBlobFiles: number;
   totalCacheBytes: number;
+  packedShaderCount: number;
+  packedBlobCount: number;
+  activeBlobDir: string | null;
+  isWarmed: boolean;
 }
 
 export interface ProcessStatus {
@@ -293,6 +313,7 @@ export interface ProcessStatus {
   presetId: string | null;
   logFile: string | null;
   startedAt: string | null;
+  compileMode: boolean;
 }
 
 export interface LogFileInfo {
@@ -328,4 +349,37 @@ export interface ViseStatus {
   latestShaUrl: string | null;
   hasLog: boolean;
   hasBackupXinput: boolean;
+}
+
+export interface RuDubTargetFileStatus {
+  fileName: string;
+  stageName: string;
+  existsInGame: boolean;
+  gameSizeBytes: number;
+  backedUp: boolean;
+  backupSizeBytes: number;
+  patched: boolean;
+}
+
+export interface RuDubStatus {
+  downloadUrl: string;
+  gameDir: string;
+  gameDirValid: boolean;
+  gameDriveFreeBytes: number;
+  backupDir: string;
+  backupDirIsCustom: boolean;
+  backupDriveFreeBytes: number;
+  totalBackupRequiredBytes: number;
+  hasBackup: boolean;
+  backupMatchesGameDir: boolean;
+  backupCreatedAt: string | null;
+  backupTotalBytes: number;
+  installed: boolean;
+  installedAt: string | null;
+  installedFiles: string[];
+  sourceUsed: string | null;
+  cachedArchivePath: string | null;
+  partialArchiveBytes: number;
+  busy: boolean;
+  targets: RuDubTargetFileStatus[];
 }

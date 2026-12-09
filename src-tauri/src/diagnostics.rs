@@ -6,7 +6,7 @@ use chrono::Utc;
 use sysinfo::System;
 use tauri::{AppHandle, Emitter};
 
-use crate::config::{detect_local_game_dirs, detect_local_port_exes, infer_shader_replace_dir, resolve_larp_cache_dir};
+use crate::config::{detect_local_game_dirs, detect_local_port_exes, infer_shader_replace_dir};
 use crate::models::{
     GpuInfo, IntegrityCheckItem, IntegrityReport, LauncherConfig, NvProfileStatus, ScanResult,
     SystemDiagnostics, TaskProgressEvent,
@@ -411,25 +411,28 @@ pub fn check_integrity(cfg: &LauncherConfig) -> IntegrityReport {
     });
 
     // 5. Packed shader & pipeline cache
-    let cache_dir = resolve_larp_cache_dir(cfg);
-    let shaders_pak = cache_dir.join("shaders").join("shaders.pak");
-    let shaders_pak_sz = fs::metadata(&shaders_pak).map(|m| m.len()).unwrap_or(0);
-    let cache_ok = shaders_pak_sz > 64;
+    let cache = crate::runner::get_cache_status(cfg);
+    let cache_ok = cache.is_warmed;
     items.push(IntegrityCheckItem {
         id: "shader_cache".into(),
-        label_ru: "Упакованный кэш шейдеров (shaders.pak)".into(),
-        label_en: "Packed shader cache (shaders.pak)".into(),
+        label_ru: "Упакованный кэш шейдеров и пайплайнов (shaders.pak + blobs.pak)".into(),
+        label_en: "Packed shader & pipeline cache (shaders.pak + blobs.pak)".into(),
         ok: cache_ok,
         detail: if cache_ok {
             format!(
-                "{:.1} MiB ({})",
-                shaders_pak_sz as f64 / 1_048_576.0,
-                cache_dir.display()
+                "{} shaders ({:.1} MiB), {} pipelines ({:.1} MiB) — {}",
+                cache.packed_shader_count,
+                cache.shaders_pak_bytes as f64 / 1_048_576.0,
+                cache.packed_blob_count,
+                cache.blobs_pak_bytes as f64 / 1_048_576.0,
+                cache.cache_dir
             )
         } else {
             format!(
-                "Not packed yet in {} — run First Launch or pack-cache",
-                cache_dir.display()
+                "Not warmed yet ({} shaders, {} pipelines in {}) — run Compile All Shaders or pack-cache",
+                cache.packed_shader_count,
+                cache.packed_blob_count,
+                cache.cache_dir
             )
         },
         severity: if cache_ok { "ok" } else { "warn" }.into(),

@@ -899,13 +899,58 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
-/// Intercepts title `SetThreadPriority`: forwards the priority change to the
+/// Whether `LARP_ALLOW_TITLE_TIME_CRITICAL=1` disables clamping title
+/// `SetThreadPriority(priority > THREAD_PRIORITY_HIGHEST)` down to `HIGHEST`.
+fn parse_allow_title_time_critical(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+fn allow_title_time_critical() -> bool {
+    static ALLOW: OnceLock<bool> = OnceLock::new();
+    *ALLOW.get_or_init(|| {
+        parse_allow_title_time_critical(
+            std::env::var("LARP_ALLOW_TITLE_TIME_CRITICAL").ok().as_deref(),
+        )
+    })
+}
+
+/// Clamps title thread priorities above `THREAD_PRIORITY_HIGHEST` (such as
+/// `THREAD_PRIORITY_TIME_CRITICAL = 15`) down to `THREAD_PRIORITY_HIGHEST` (2)
+/// by default so title audio/IO threads cannot preempt `larp-submit` or render
+/// threads on shared P-cores.
+fn clamp_title_priority(priority: i32, allow_time_critical: bool) -> i32 {
+    if !allow_time_critical && priority > THREAD_PRIORITY_HIGHEST {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        priority
+    }
+}
+
+/// Intercepts title `SetThreadPriority`: clamps `priority > THREAD_PRIORITY_HIGHEST`
+/// (`TIME_CRITICAL = 15`) down to `THREAD_PRIORITY_HIGHEST` (`2`) unless
+/// `LARP_ALLOW_TITLE_TIME_CRITICAL=1`, forwards the priority change to the
 /// host, and when `LARP_LOWPRIO_ECORES=1` on a hybrid CPU in `Mode::Fast`,
 /// moves `priority < 0` background title threads onto E-cores (`12-15`) and
 /// restores `title_mask` (`0-11`) immediately if raised back to `priority >= 0`.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let effective = clamp_title_priority(priority, allow_title_time_critical());
+    if effective != priority {
+        static CLAMPED: std::sync::Once = std::sync::Once::new();
+        CLAMPED.call_once(|| {
+            tracing::info!(
+                requested = priority,
+                clamped = effective,
+                "thread placement: clamped title TIME_CRITICAL priority to HIGHEST (LARP_ALLOW_TITLE_TIME_CRITICAL=1 to disable)"
+            );
+        });
+    }
     let set_prio = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
-    let ok = set_prio(thread, priority);
+    let ok = set_prio(thread, effective);
     if ok != 0
         && let Some((title_mask, _)) = bound_masks()
     {
@@ -913,10 +958,10 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             0 => None,
             m => Some(m),
         };
-        if let Some(target_mask) = affinity_for_title_priority(priority, title_mask, ecores) {
+        if let Some(target_mask) = affinity_for_title_priority(effective, title_mask, ecores) {
             let set_aff = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
             let _ = set_aff(thread, target_mask);
-            if priority >= THREAD_PRIORITY_NORMAL {
+            if effective >= THREAD_PRIORITY_NORMAL {
                 // SAFETY: `thread` just succeeded `SetThreadPriority` (requires
                 // `THREAD_SET_INFORMATION`), so restoring `HighQoS` is valid.
                 unsafe {
@@ -926,7 +971,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
-                        priority,
+                        priority = effective,
                         ecores = listed(target_mask as u64),
                         "thread placement: routed low-priority title thread to E-cores (LARP_LOWPRIO_ECORES=0 to disable)"
                     );
@@ -1110,14 +1155,46 @@ mod tests {
         assert_eq!(affinity_for_title_priority(-1, pcores, ecores), Some(0xf000));
         assert_eq!(affinity_for_title_priority(-2, pcores, ecores), Some(0xf000));
         assert_eq!(affinity_for_title_priority(-15, pcores, ecores), Some(0xf000));
-        // Normal / high / time-critical (>= 0) ALWAYS restore P-cores.
+        // Normal / high / clamped time-critical (>= 0) ALWAYS restore P-cores.
         assert_eq!(affinity_for_title_priority(0, pcores, ecores), Some(0x0fff));
         assert_eq!(affinity_for_title_priority(1, pcores, ecores), Some(0x0fff));
         assert_eq!(affinity_for_title_priority(2, pcores, ecores), Some(0x0fff));
+        assert_eq!(
+            affinity_for_title_priority(super::clamp_title_priority(15, false), pcores, ecores),
+            Some(0x0fff)
+        );
         assert_eq!(affinity_for_title_priority(15, pcores, ecores), Some(0x0fff));
         // Disabled (None or 0) leaves affinity untouched.
         assert_eq!(affinity_for_title_priority(-1, pcores, None), None);
         assert_eq!(affinity_for_title_priority(-1, pcores, Some(0)), None);
+    }
+
+    #[test]
+    fn title_time_critical_priority_is_clamped_by_default_with_opt_out() {
+        use super::{
+            THREAD_PRIORITY_HIGHEST, clamp_title_priority, parse_allow_title_time_critical,
+        };
+        // Default OFF (clamping ON).
+        assert!(!parse_allow_title_time_critical(None));
+        assert!(!parse_allow_title_time_critical(Some("")));
+        assert!(!parse_allow_title_time_critical(Some("0")));
+        assert!(!parse_allow_title_time_critical(Some("off")));
+        assert!(!parse_allow_title_time_critical(Some("false")));
+        // Opt-out enables TIME_CRITICAL passthrough.
+        for v in ["1", " 1 ", "on", "ON", "true", "yes"] {
+            assert!(parse_allow_title_time_critical(Some(v)), "{v:?}");
+        }
+
+        // Clamped when opt-out is false.
+        assert_eq!(clamp_title_priority(15, false), THREAD_PRIORITY_HIGHEST);
+        assert_eq!(clamp_title_priority(3, false), THREAD_PRIORITY_HIGHEST);
+        for p in [-15, -2, -1, 0, 1, 2] {
+            assert_eq!(clamp_title_priority(p, false), p);
+            assert_eq!(clamp_title_priority(p, true), p);
+        }
+        // Unclamped when opt-out is true.
+        assert_eq!(clamp_title_priority(15, true), 15);
+        assert_eq!(clamp_title_priority(3, true), 3);
     }
 
     #[test]

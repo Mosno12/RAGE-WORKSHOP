@@ -173,6 +173,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// budgets at or below 2,048 MiB trigger the title's `TileHeap` boot crash, and
 /// ~2,375 MiB causes aggressive mip eviction/re-stream hitches on RTX 5060 8 GB.
 const AUTO_STREAM_FLOOR: u64 = 2816 << 20;
+/// Floor for automatic stream budgets on 5–7 GiB discrete cards (`5,000 MiB <= physical < 7 GiB`):
+/// guarantees auto budgets stay safely above the title's `TileHeap <= 2,048 MiB` boot-crash cliff.
+const AUTO_STREAM_FLOOR_6GB: u64 = 2432 << 20;
+const AUTO_STREAM_6GB_MIN_VRAM: u64 = 5_000 << 20;
 
 /// Optional environment override (`LARP_STREAM_BUDGET_MB`, in MiB) when
 /// `--stream-budget` was not passed on the command line.
@@ -187,7 +191,8 @@ fn env_stream_budget() -> u64 {
 /// The pool budget to lower the title's to: the launch's own where it asked
 /// for one, else — on a card whose dedicated memory is under 10 GiB — a
 /// third of the smaller of that and the process's current card budget (floored
-/// to [`AUTO_STREAM_FLOOR`] on 8 GB-class cards), else none (the title's stands).
+/// to [`AUTO_STREAM_FLOOR`] on 8 GB-class cards and [`AUTO_STREAM_FLOOR_6GB`]
+/// on 5–7 GiB cards), else none (the title's stands).
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked & !0xFFFF;
@@ -199,6 +204,8 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     let raw = (basis / 3) & !0xFFFF;
     if physical >= (7 << 30) {
         raw.max(AUTO_STREAM_FLOOR)
+    } else if physical >= AUTO_STREAM_6GB_MIN_VRAM {
+        raw.max(AUTO_STREAM_FLOOR_6GB)
     } else {
         raw
     }
@@ -1599,6 +1606,38 @@ fn refusals_line(
     )
 }
 
+/// Refusals for the title's budget in one line's period (at least
+/// [`REFUSALS_EVERY`]) from which a budget asked for at launch is said to
+/// keep the pool full; start-up blips are a few.
+const STARVED_REFUSALS: u64 = 10_000;
+
+/// Whether the refusals `r` of one line show the budget asked for at launch
+/// ([`BUDGET_ASKED`]) keeping the pool full. Not from the use: a period of
+/// millions had more than a MB free. A budget the user did not set never is.
+fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
+    from == BUDGET_ASKED && r.budget >= STARVED_REFUSALS
+}
+
+/// The WARN line, said once, of the refusals `r` said `since` the last under
+/// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
+fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
+    let since = since.map_or_else(
+        || "since the start".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
+         refused for it {since}; the title asks for them again, so streamed models and textures stay \
+         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \
+         in the settings menu, or --stream-budget) or leave it at default",
+        budget >> 20,
+        r.budget,
+    )
+}
+
+/// Whether [`starved_line`] was said.
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
+
 static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// [`Refusals::held`] as of the last report, so a report with nothing
 /// refused and nothing held skips the lock.
@@ -1642,8 +1681,12 @@ pub(crate) fn line(frames: f64) {
     };
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
-        let from = budget_from(BUDGET_FROM.load(Relaxed));
-        tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        let from = BUDGET_FROM.load(Relaxed);
+        let words = budget_from(from);
+        tracing::info!("{}", refusals_line(r, since, used, budget, words));
+        if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!("{}", starved_line(r, since, budget));
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -1715,8 +1758,23 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), AUTO_STREAM_FLOOR);
         assert_eq!(auto_stream_budget(0, 7127 * MIB, 8 << 30), AUTO_STREAM_FLOOR);
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_STREAM_FLOOR);
-        // Sub-7 GiB cards keep the raw /3 ratio.
-        assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30), 2 << 30);
+        // 5–7 GiB discrete cards clamp to at least 2,432 MiB so auto budgets never hit
+        // the title's `TileHeap <= 2,048 MiB` boot-crash cliff.
+        assert_eq!(auto_stream_budget(0, 5_000 * MIB, 5_000 * MIB), AUTO_STREAM_FLOOR_6GB);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30), AUTO_STREAM_FLOOR_6GB);
+        assert_eq!(auto_stream_budget(0, 5_200 * MIB, 6 << 30), AUTO_STREAM_FLOOR_6GB);
+        assert_eq!(auto_stream_budget(0, 7_100 * MIB, 7_100 * MIB), AUTO_STREAM_FLOOR_6GB);
+        assert_eq!(auto_stream_budget(0, 7_600 * MIB, 7_600 * MIB), AUTO_STREAM_FLOOR);
+        for vram_mib in [5_000u64, 5_800, 6_144, 6_800, 7_167, 7_168, 7_600] {
+            let budget = auto_stream_budget(0, (vram_mib - 512) * MIB, vram_mib * MIB);
+            assert!(
+                budget > (2048 * MIB) && budget >= AUTO_STREAM_FLOOR_6GB,
+                "vram={vram_mib} MiB produced unsafe auto budget {}",
+                budget >> 20
+            );
+        }
+        // Cards below 5,000 MiB keep the raw /3 ratio.
+        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), ((4u64 << 30) / 3) & !0xFFFF);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
@@ -1835,6 +1893,32 @@ mod tests {
              arena since the start (in use 0.0 MB of a 0.0 MB budget, the title's own)"
         ));
         assert_eq!(budget_from(BUDGET_ASKED), "asked for at launch");
+    }
+
+    #[test]
+    fn only_an_asked_budget_refusing_thousands_a_period_warns() {
+        // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
+        // asked for at launch.
+        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
+        assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
+        // The user set nothing: the title's own budget, or the automatic one.
+        assert!(!starved_by_asked_budget(storm, BUDGET_AUTO));
+        assert!(!starved_by_asked_budget(storm, BUDGET_TITLES));
+        // A start-up blip, and the boundary.
+        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
+            let r = refused(n, n << 16, 0, 0);
+            assert_eq!(starved_by_asked_budget(r, BUDGET_ASKED), warns, "{n}");
+        }
+        // Refusals for room in the arena are not the budget's.
+        let room = refused(0, 0, 1_000_000, 0);
+        assert!(!starved_by_asked_budget(room, BUDGET_ASKED));
+
+        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
+        assert!(line.contains("2600 MB"), "{line}");
+        assert!(line.contains("28034417 streamed loads"), "{line}");
+        assert!(line.contains("in the last 60 s"), "{line}");
+        assert!(line.contains("stream_budget"), "{line}");
+        assert!(line.contains("--stream-budget"), "{line}");
     }
 
     #[test]

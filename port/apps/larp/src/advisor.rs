@@ -33,23 +33,47 @@ fn write_stderr_line(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
+/// Formats `exe` for the `nv-profile` command: bare path when it needs no
+/// quoting (runs in both `cmd.exe` and PowerShell); otherwise a PowerShell
+/// `& '...'` literal with single quotes (including typographic quotes) doubled
+/// so spaces, `$`, and backticks in a folder name are not expanded (#3378).
+fn nv_heap_exe(exe: &str) -> String {
+    let exe = if exe.is_empty() { "larp.exe" } else { exe };
+    let bare = exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    if bare {
+        return exe.to_owned();
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    for c in exe.chars() {
+        // PowerShell also reads the typographic single quotes as quotes.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    format!("& '{quoted}'")
+}
+
 /// Computes any NVIDIA shader heap advisory lines for `exe`, `heap`, and `vram_mib`.
 fn nv_heap_advisories(exe: &str, heap: Option<Option<u32>>, vram_mib: Option<u64>) -> Vec<String> {
     let Some(heap_mb) = heap else {
         return Vec::new();
     };
     let rec = recommended_mb_for_vram(vram_mib);
+    let cmd_exe = nv_heap_exe(exe);
     let mut lines = Vec::new();
     if heap_mb.is_none_or(|mb| mb < 1024) {
         lines.push(larp_core::i18n::text("advisor.nv_heap_warn").to_owned());
-        lines.push(larp_core::i18n::format("advisor.nv_heap_fix", &[&exe, &rec]));
+        lines.push(larp_core::i18n::format("advisor.nv_heap_fix", &[&cmd_exe, &rec]));
     } else if let Some(mb) = heap_mb
         && mb >= 2048
         && let Some(vram) = vram_mib
         && vram < LARGE_VRAM_THRESHOLD_MIB
     {
         lines.push(larp_core::i18n::format("advisor.nv_heap_oversized", &[&mb, &vram, &rec]));
-        lines.push(larp_core::i18n::format("advisor.nv_heap_fix", &[&exe, &rec]));
+        lines.push(larp_core::i18n::format("advisor.nv_heap_fix", &[&cmd_exe, &rec]));
     }
     lines
 }
@@ -250,5 +274,34 @@ mod tests {
         assert_eq!(low_unk.len(), 2);
         assert!(low_unk[1].contains("rage-workshop-port.exe nv-profile --mb 1024"), "{low_unk:?}");
         assert!(nv_heap_advisories("rage-workshop-port.exe", Some(Some(2048)), None).is_empty());
+    }
+
+    #[test]
+    fn heap_command_quotes_spaces_dollars_backticks_and_single_quotes_safely() {
+        use super::{nv_heap_advisories, nv_heap_exe};
+
+        assert_eq!(
+            nv_heap_exe(r"D:\Games\Larp\bin\larp.exe"),
+            r"D:\Games\Larp\bin\larp.exe"
+        );
+        assert_eq!(
+            nv_heap_exe(r"C:\Games\My Larp\Larp\bin\larp.exe"),
+            r"& 'C:\Games\My Larp\Larp\bin\larp.exe'"
+        );
+        assert_eq!(
+            nv_heap_exe(r"D:\$old\O'Neil\larp.exe"),
+            r"& 'D:\$old\O''Neil\larp.exe'"
+        );
+        assert_eq!(
+            nv_heap_exe("D:\\a`b\\O\u{2019}s\\larp.exe"),
+            "& 'D:\\a`b\\O\u{2019}\u{2019}s\\larp.exe'"
+        );
+        assert_eq!(nv_heap_exe(""), "larp.exe");
+
+        let spaced = nv_heap_advisories(r"C:\Games\My Larp\bin\larp.exe", Some(None), Some(12_288));
+        assert!(
+            spaced[1].contains(r"& 'C:\Games\My Larp\bin\larp.exe' nv-profile --mb 2048"),
+            "{spaced:?}"
+        );
     }
 }

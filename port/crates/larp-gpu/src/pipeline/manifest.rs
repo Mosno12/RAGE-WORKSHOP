@@ -47,9 +47,13 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// runtime knobs, logging, stall and crash diagnostics, and this switch itself.
+const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
+    "LARP_PRELOAD_FLUSH_S",
+    "LARP_PRELOAD_THREADS",
+    "LARP_PREWARM_COLD",
+    "LARP_SHADER_CACHE_SYNC",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
@@ -59,11 +63,53 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
+    "LARP_SKIP_INTRO",
+    "LARP_NO_ADVISOR",
+    "LARP_NO_MODS",
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_SCALE",
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_FG_BACKEND",
+    "LARP_MFG_UNLOCKER",
+    "LARP_REFLEX",
+    "LARP_VRS",
+    "LARP_TITLE_PROFILE",
+    "LARP_RESOLUTION",
+    "LARP_FRAME_RATE",
+    "LARP_DISPLAY_MODE",
+    "LARP_LOD_SCALE",
+    "LARP_TEXTURE_DETAIL",
+    "LARP_DSP_REVERB",
+    "LARP_NO_TEARING",
+    "LARP_DLSS_PRESET",
+    "LARP_CONTROLS",
+    "LARP_CONTROLS_INI",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
+    "LARP_FRAME_PRIORITY",
     "LARP_LOG",
+    "LARP_HOSTMEM_LOG",
+    "LARP_CPU_PROFILE",
+    "LARP_OPT_HIRES_SLEEP",
+    "LARP_TRICKLE_COMPUTE",
+    "LARP_TRICKLE_PAUSE_3D",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_KEPT_MAX_MB",
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_TITLE_WATCHDOG",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    "LARP_OPT_FENCE_WAIT",
+    "LARP_INPUT_POLL_MS",
+    "LARP_ALLOW_TITLE_TIME_CRITICAL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -365,7 +411,7 @@ struct Parts {
     /// pipeline and every other compiled part.
     exe: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
-    /// and the package version are in [`Parts::exe`].
+    /// are in [`Parts::exe`].
     translation: [u8; 32],
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
@@ -441,18 +487,25 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 
 /// The settings a translation runs with, as the shader cache's identity
 /// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`larp_shader::sources`), its own source, the package version,
+/// sources (`larp_shader::sources`), its own source,
 /// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), every switch a translation reads
+/// (`host_uses_wave32`), whether the host is NVIDIA's (`host_nvidia`), the host's float lowering mode
+/// (`host_float_bits`), every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file and the package version are in the executable's hash
+/// file are in the executable's hash
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
+    translation_settings_for(larp_shader::emit::host_float_bits())
+}
+
+/// [`translation_settings`], with the host's float bits given so a test can
+/// prove they change the identity.
+fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -461,6 +514,10 @@ fn translation_settings() -> [u8; 32] {
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
+    // under another mode must not be reused.
+    hash.update(&float_bits.to_le_bytes());
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -488,8 +545,8 @@ fn exe_hash() -> io::Result<[u8; 32]> {
     Ok(*hash.finalize().as_bytes())
 }
 
-/// The loaded module `name`: its path, size and modification time, or that
-/// it is not loaded.
+/// The loaded module `name`: its path and the bytes of its file, or that it
+/// is not loaded.
 fn module(name: &str) -> Vec<u8> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -513,15 +570,26 @@ fn module(name: &str) -> Vec<u8> {
     let path = PathBuf::from(OsString::from_wide(path));
     out.extend_from_slice(b": ");
     out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            out.extend_from_slice(&meta.len().to_le_bytes());
-            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            out.extend_from_slice(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
+    match module_bytes(&path) {
+        Ok(identity) => {
+            out.push(1);
+            out.extend_from_slice(&identity);
         }
-        Err(e) => out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes()),
+        Err(e) => {
+            out.push(0);
+            out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
+        }
     }
     out
+}
+
+/// The bytes of the file at `path`, hashed: a replaced module changes this
+/// even when its size and modification time are put back.
+fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut file)?;
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
@@ -559,6 +627,43 @@ mod tests {
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
+    }
+
+    #[test]
+    fn a_host_float_mode_changes_the_translation_identity() {
+        // `shader_cache::build` hashes the same bits; a warm entry made under
+        // one mode must not be reused under another.
+        assert_ne!(translation_settings_for(0), translation_settings_for(1));
+        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
+        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+    }
+
+    #[test]
+    fn a_module_is_identified_by_its_bytes() {
+        // A replaced module with the same size and time must change this.
+        let dir = std::env::temp_dir().join(format!("larp-module-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("module.dll");
+        std::fs::write(&path, b"abcd").unwrap();
+        let first = module_bytes(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, b"abce").unwrap();
+        // The point of the test: the bytes change, the size and the time do
+        // not, so the old path/size/mtime identity would not see it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        let second = module_bytes(&path).unwrap();
+        assert_ne!(first, second);
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(first, module_bytes(&path).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -620,12 +725,120 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preset_switches_and_dev_toggles_reuse_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let runtime_changes = [
+            ("LARP_PREWARM_COLD", "compute"),
+            ("LARP_SHADER_CACHE_SYNC", "1"),
+            ("LARP_PRELOAD", "1"),
+            ("LARP_PRELOAD_FLUSH_S", "60"),
+            ("LARP_PRELOAD_THREADS", "high"),
+            ("LARP_SKIP_INTRO", "1"),
+            ("LARP_NO_ADVISOR", "1"),
+            ("LARP_NO_MODS", "1"),
+            ("LARP_UPSCALER", "dlss"),
+            ("LARP_UPSCALER_SCALE", "performance"),
+            ("LARP_FRAME_GENERATION", "on"),
+            ("LARP_FRAME_GENERATOR", "dlss"),
+            ("LARP_FG_BACKEND", "streamline"),
+            ("LARP_MFG_UNLOCKER", "1"),
+            ("LARP_REFLEX", "boost"),
+            ("LARP_VRS", "2x2"),
+            ("LARP_TITLE_PROFILE", "turbo"),
+            ("LARP_RESOLUTION", "1920x1080"),
+            ("LARP_FRAME_RATE", "120"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_LOD_SCALE", "0.75"),
+            ("LARP_TEXTURE_DETAIL", "high"),
+            ("LARP_DSP_REVERB", "off"),
+            ("LARP_NO_TEARING", "1"),
+            ("LARP_DLSS_PRESET", "k"),
+            ("LARP_CONTROLS", "keyboard"),
+            ("LARP_CONTROLS_INI", "controls.ini"),
+            ("LARP_PROMPTS", "pc"),
+            ("LARP_MOUSE_CAMERA", "1"),
+            ("LARP_KEYBOARD_DRIVING", "1"),
+            ("LARP_VEHICLE_AUTO_CENTER", "0"),
+            ("LARP_FRAME_PRIORITY", "high"),
+            ("LARP_LOG", "debug"),
+            ("LARP_HOSTMEM_LOG", "1"),
+            ("LARP_CPU_PROFILE", "1"),
+            ("LARP_OPT_HIRES_SLEEP", "0"),
+            ("LARP_TRICKLE_COMPUTE", "0"),
+            ("LARP_TRICKLE_PAUSE_3D", "1"),
+            ("LARP_SUBRENDER_WORKERS", "4"),
+            ("LARP_KEPT_MAX_MB", "512"),
+        ];
+        let mut switched = base.clone();
+        switched.env.extend(blob_env(
+            runtime_changes
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        let entries = decode(&bytes, &switched.identity())
+            .expect("preset switches, Dev Log, and Hi-Res Sleep must not invalidate the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+
+        // Description-affecting switches MUST still invalidate the manifest identity.
+        for key in [
+            "LARP_SHADER_REPLACE",
+            "LARP_MESH_LS32",
+            "LARP_NO_SHADER_CACHE",
+            "LARP_BYTEVIEWS",
+            "LARP_NO_PIPELINE_CACHE",
+        ] {
+            let mut altered = base.clone();
+            altered
+                .env
+                .extend(blob_env([(OsString::from(key), OsString::from("1"))].into_iter()));
+            assert!(
+                decode(&bytes, &altered.identity()).is_none(),
+                "{key} must invalidate the manifest identity"
+            );
+        }
+    }
+
+    /// The stall, stack-dump, watchdog, and runtime tuning switches do not
+    /// change pipeline descriptions, so setting them keeps the warm manifest.
+    #[test]
+    fn diagnostic_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_STALL_S", "20"),
+            ("LARP_STALL_S", "0"),
+            ("LARP_STACKS", "10,60"),
+            ("LARP_STACKS_AT_KILL", "1"),
+            ("LARP_TITLE_WATCHDOG", "0"),
+            ("LARP_RESIDENCY_ALIAS_POOL", "0"),
+            ("LARP_OPT_FENCE_WAIT", "1"),
+            ("LARP_INPUT_POLL_MS", "2"),
+            ("LARP_ALLOW_TITLE_TIME_CRITICAL", "1"),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_MESH_LS32", "1"))), base);
+    }
+
     /// No runtime knob, by name or prefix, leaves out of the identity a
     /// variable a blob's name follows from: the translator's switches, the
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        let inputs = larp_shader::SWITCHES.iter().copied().chain([
+            "LARP_SHADER_REPLACE",
+            "LARP_PIPELINE_BLOBS",
+            "LARP_NO_SHADER_CACHE",
+            "LARP_BYTEVIEWS",
+            "LARP_NO_PIPELINE_CACHE",
+        ]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");

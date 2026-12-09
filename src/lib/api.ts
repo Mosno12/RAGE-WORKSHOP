@@ -17,6 +17,7 @@ import type {
   PortDiskStatus,
   PortProfile,
   ProcessStatus,
+  RuDubStatus,
   SavesOverview,
   ScanResult,
   SettingsIniDoc,
@@ -47,6 +48,20 @@ export const api = {
   installVise: (taskId: string) => invoke<ViseStatus>('install_vise_cmd', { taskId }),
   uninstallVise: () => invoke<void>('uninstall_vise_cmd'),
 
+  getRuDubStatus: () => invoke<RuDubStatus>('get_ru_dub_status_cmd'),
+  backupRuDubGameFiles: (taskId: string) =>
+    invoke<RuDubStatus>('backup_ru_dub_game_files_cmd', { taskId }),
+  installRuDub: (params: {
+    sourceMode: 'download' | 'local_zip' | 'local_dir';
+    localPath: string | null;
+    autoBackup: boolean;
+    cleanupTemp: boolean;
+    taskId: string;
+  }) => invoke<RuDubStatus>('install_ru_dub_cmd', params),
+  uninstallRuDub: (taskId: string) => invoke<RuDubStatus>('uninstall_ru_dub_cmd', { taskId }),
+  cancelRuDub: () => invoke<void>('cancel_ru_dub_cmd'),
+  deleteRuDubBackup: () => invoke<RuDubStatus>('delete_ru_dub_backup_cmd'),
+
   upsertPort: (port: PortProfile, setActive: boolean) =>
     invoke<LauncherConfig>('upsert_port_cmd', { port, setActive }),
   removePort: (portId: string) => invoke<LauncherConfig>('remove_port_cmd', { portId }),
@@ -72,6 +87,9 @@ export const api = {
   saveSettingsXmlRaw: (rawXml: string) =>
     invoke<SettingsXmlDoc>('save_settings_xml_raw_cmd', { rawXml }),
   restoreSettingsXmlBackup: () => invoke<SettingsXmlDoc>('restore_settings_xml_backup_cmd'),
+  applyXmlGraphicsProfile: (profile: string) =>
+    invoke<SettingsXmlDoc>('apply_xml_graphics_profile_cmd', { profile }),
+  restoreSettingsXmlOriginal: () => invoke<SettingsXmlDoc>('restore_settings_xml_original_cmd'),
 
   loadSettingsIni: () => invoke<SettingsIniDoc>('load_settings_ini_cmd'),
   saveSettingsIni: (entries: IniEntry[]) =>
@@ -100,6 +118,8 @@ export const api = {
   }) => invoke<GithubInstallResult>('install_github_release_cmd', params),
 
   launchGame: () => invoke<ProcessStatus>('launch_game_cmd'),
+  compileAllShaders: () => invoke<ProcessStatus>('compile_all_shaders_cmd'),
+  cancelShaderCompile: () => invoke<ProcessStatus>('cancel_shader_compile_cmd'),
   stopGame: () => invoke<void>('stop_game_cmd'),
   getProcessStatus: () => invoke<ProcessStatus>('get_process_status_cmd'),
   getCacheStatus: () => invoke<CacheStatus>('get_cache_status_cmd'),
@@ -113,6 +133,10 @@ export const api = {
     invoke<string>('read_log_tail_cmd', { path, maxLines }),
 
   pickDirectory: async (title: string): Promise<string | null> => {
+    const selected = await openDialog({ directory: true, multiple: false, title });
+    return typeof selected === 'string' ? selected : null;
+  },
+  pickFolder: async (title?: string): Promise<string | null> => {
     const selected = await openDialog({ directory: true, multiple: false, title });
     return typeof selected === 'string' ? selected : null;
   },

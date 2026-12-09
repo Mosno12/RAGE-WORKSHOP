@@ -10,6 +10,7 @@ const A: WindowsIdentity = WindowsIdentity {
     adapter: [0xA1; 32],
     driver: 10,
     pix: false,
+    agility_sdk: 0,
 };
 const BLOB_A: &[u8] = b"driver blob made by A";
 const BLOB_B: &[u8] = b"driver blob made by B";
@@ -246,6 +247,81 @@ fn driver_change_preserves_both_blob_sets() {
 #[test]
 fn pix_change_preserves_both_blob_sets() {
     a_b_a(WindowsIdentity { pix: true, ..A });
+}
+
+#[test]
+fn agility_sdk_version_scopes_windows_blob_folder_and_preserves_sets() {
+    let scratch = Scratch::new();
+    let adapter_hex = blake3::Hash::from_bytes(A.adapter).to_string();
+
+    let legacy = disk(&scratch.0, WindowsIdentity { agility_sdk: 0, ..A });
+    assert_eq!(
+        legacy.entries.as_deref(),
+        Some(
+            scratch
+                .0
+                .join(format!("blobs-windows-v1-{adapter_hex}-{:016x}-plain", A.driver))
+                .as_path()
+        )
+    );
+
+    let sdk_620 = disk(&scratch.0, WindowsIdentity { agility_sdk: 620, ..A });
+    assert_eq!(
+        sdk_620.entries.as_deref(),
+        Some(
+            scratch
+                .0
+                .join(format!("blobs-windows-v1-{adapter_hex}-{:016x}-sdk620-plain", A.driver))
+                .as_path()
+        )
+    );
+
+    let sdk_621_pix = disk(
+        &scratch.0,
+        WindowsIdentity {
+            agility_sdk: 621,
+            pix: true,
+            ..A
+        },
+    );
+    assert_eq!(
+        sdk_621_pix.entries.as_deref(),
+        Some(
+            scratch
+                .0
+                .join(format!("blobs-windows-v1-{adapter_hex}-{:016x}-sdk621-pix", A.driver))
+                .as_path()
+        )
+    );
+
+    a_b_a(WindowsIdentity { agility_sdk: 621, ..A });
+}
+
+#[test]
+fn warmed_count_tracks_loaded_and_inserted_keys() {
+    let scratch = Scratch::new();
+    let id = WindowsIdentity { agility_sdk: 621, ..A };
+    let empty = disk(&scratch.0, id);
+    assert_eq!(empty.warmed_count(), 0);
+    // Global `warmed_count()` is safely 0 when uninitialized.
+    if store().is_none() {
+        assert_eq!(warmed_count(), 0);
+    }
+
+    let dir = empty.entries.as_deref().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    let k1 = "0123456789abcdef0123456789abcdef";
+    let k2 = "fedcba9876543210fedcba9876543210";
+    fs::write(
+        dir.join(warmed_keys_filename()),
+        format!("{k1}\n{k2}\ninvalid-line\n{k1}\n"),
+    )
+    .unwrap();
+
+    let reloaded = disk(&scratch.0, id);
+    assert_eq!(reloaded.warmed_count(), 2);
+    assert!(reloaded.has_warmed_key(k1));
+    assert!(reloaded.has_warmed_key(k2));
 }
 
 #[test]

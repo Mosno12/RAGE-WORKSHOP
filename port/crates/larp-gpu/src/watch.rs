@@ -729,6 +729,7 @@ fn probe_and_reset(site: u8, first: usize, last: usize, out_addrs: &mut Vec<usiz
         // SAFETY: `scratch.probe` holds at least `total_pages` slots.
         let failed = crate::vmcalls::timed(
             || unsafe {
+                crate::record_stats::watch();
                 GetWriteWatch(
                     0,
                     range_base as *const _,
@@ -787,6 +788,7 @@ fn probe_and_reset(site: u8, first: usize, last: usize, out_addrs: &mut Vec<usiz
             // SAFETY: `[r_start, r_end)` lies strictly inside the verified watched range.
             let r_failed = crate::vmcalls::timed(
                 || unsafe {
+                    crate::record_stats::watch();
                     GetWriteWatch(
                         WRITE_WATCH_FLAG_RESET,
                         r_start as *const _,
