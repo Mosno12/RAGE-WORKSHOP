@@ -21,7 +21,10 @@ import { adjustBudgetForConsole, applyPresetToOptions } from './lib/presets';
 import { t } from './i18n/translations';
 import { TitleBar } from './components/TitleBar';
 import { ToastContainer } from './components/ToastContainer';
-import { ForcedUpdateModal } from './components/ForcedUpdateModal';
+import {
+  ForcedUpdateModal,
+  formatFriendlyUpdateError,
+} from './components/ForcedUpdateModal';
 import { IntegrityModal } from './components/IntegrityModal';
 import { OnboardingWizard } from './views/OnboardingWizard';
 import { HeaderBar } from './views/HeaderBar';
@@ -56,6 +59,8 @@ export const App: React.FC = () => {
   const [githubCheck, setGithubCheck] = useState<GithubCheckResponse | null>(null);
   const [ghLoading, setGhLoading] = useState(false);
   const [forcingUpdate, setForcingUpdate] = useState(false);
+  const [forcedUpdateError, setForcedUpdateError] = useState<string | null>(null);
+  const [forcedUpdateDismissed, setForcedUpdateDismissed] = useState(false);
   const [installingPortId, setInstallingPortId] = useState<string | null>(null);
 
   const [integrityReport, setIntegrityReport] = useState<IntegrityReport | null>(null);
@@ -75,6 +80,7 @@ export const App: React.FC = () => {
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const startupCheckedRef = useRef(false);
+  const ghReqSeqRef = useRef(0);
   const pendingSaveRef = useRef<Promise<void>>(Promise.resolve());
   const saveSeqRef = useRef(0);
   const configRef = useRef<LauncherConfig | null>(null);
@@ -169,18 +175,25 @@ export const App: React.FC = () => {
 
   const checkGithub = useCallback(
     async (repoOverride?: string, channelOverride?: string) => {
+      const seq = ++ghReqSeqRef.current;
       setGhLoading(true);
       try {
         const res = await api.checkGithubUpdates(repoOverride, channelOverride);
+        if (seq !== ghReqSeqRef.current) return;
         setGithubCheck(res);
+        setForcedUpdateDismissed(false);
         void refreshWorkshopHealth(res);
       } catch (err) {
-        notify('error', String(err));
+        if (seq === ghReqSeqRef.current) {
+          notify('error', String(err));
+        }
       } finally {
-        setGhLoading(false);
+        if (seq === ghReqSeqRef.current) {
+          setGhLoading(false);
+        }
       }
     },
-    [notify]
+    [notify, refreshWorkshopHealth]
   );
 
   useEffect(() => {
@@ -515,25 +528,70 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleInstallOrUpdatePort = async (portId: string, targetTag?: string | null) => {
-    if (!config) return;
+  const handleInstallOrUpdatePort = async (
+    portId: string,
+    targetTag?: string | null,
+    stopRunning = false
+  ) => {
+    const current = configRef.current ?? config;
+    if (!current) return;
     setInstallingPortId(portId);
     setForcingUpdate(true);
+    setForcedUpdateError(null);
+    setDownloadProgress(null);
     try {
-      const updated = await api.installOrUpdatePort(portId, newTaskId('port'), targetTag);
+      const updated = await api.installOrUpdatePort(
+        portId,
+        newTaskId('port'),
+        targetTag,
+        stopRunning
+      );
       configRef.current = updated;
       setConfig(updated);
-      await refreshDiskStatus();
-      await checkGithub();
-      const port = updated.ports.find((p) => p.id === portId);
+      const installedPort = updated.ports.find((p) => p.id === portId);
+      const installedTagNorm = (installedPort?.installedVersion ?? '')
+        .trim()
+        .replace(/^[vV]+/, '')
+        .toLowerCase();
+
+      // Optimistically resolve ForcedUpdateModal immediately so UI never hangs on `v1.3.0 -> v1.3.0`
+      // while GitHub re-verification finishes quietly in the background.
+      if (portId === updated.activePortId) {
+        setGithubCheck((prev) => {
+          if (!prev?.latestRelease) return prev;
+          const latestNorm = prev.latestRelease.tagName
+            .trim()
+            .replace(/^[vV]+/, '')
+            .toLowerCase();
+          if (installedTagNorm && installedTagNorm === latestNorm) {
+            return {
+              ...prev,
+              hasUpdate: Boolean(prev.launcherUpdateAvailable),
+            };
+          }
+          return prev;
+        });
+      }
+
+      setDownloadProgress(null);
+      setInstallingPortId(null);
+      setForcingUpdate(false);
+      setForcedUpdateError(null);
+
       notify(
         'success',
-        config.language === 'ru'
-          ? `${port?.name ?? 'Порт'} (${port?.installedVersion ?? ''}) установлен и автоматически настроен!`
-          : `${port?.name ?? 'Port'} (${port?.installedVersion ?? ''}) installed and auto-configured!`
+        current.language === 'ru'
+          ? `${installedPort?.name ?? 'Порт'} (${installedPort?.installedVersion ?? ''}) установлен и автоматически настроен!`
+          : `${installedPort?.name ?? 'Port'} (${installedPort?.installedVersion ?? ''}) installed and auto-configured!`
       );
+
+      void refreshDiskStatusNow();
+      void checkGithub();
     } catch (err) {
-      notify('error', String(err));
+      const rawErr = String(err);
+      setForcedUpdateError(rawErr);
+      setDownloadProgress(null);
+      notify('error', formatFriendlyUpdateError(rawErr, current.language));
     } finally {
       setInstallingPortId(null);
       setForcingUpdate(false);
@@ -569,22 +627,26 @@ export const App: React.FC = () => {
   };
 
   const handleUninstallPort = async (portId: string) => {
-    if (!config) return;
+    const current = configRef.current ?? config;
+    if (!current) return;
     try {
-      const updated = await api.uninstallPort(portId);
+      const updated = await api.uninstallPort(portId, true);
       configRef.current = updated;
       setConfig(updated);
-      await refreshDiskStatus();
-      await checkGithub();
+      if (portId === current.activePortId) {
+        setProcessStatus((prev) => ({ ...prev, running: false, pid: null, compileMode: false }));
+      }
+      void refreshDiskStatusNow();
+      void checkGithub();
       const port = updated.ports.find((p) => p.id === portId);
       notify(
         'info',
-        config.language === 'ru'
+        current.language === 'ru'
           ? `${port?.name ?? 'Порт'} полностью удалён (файлы, кэш и сохранения порта очищены)`
           : `${port?.name ?? 'Port'} completely removed (files, cache & saves deleted)`
       );
     } catch (err) {
-      notify('error', String(err));
+      notify('error', formatFriendlyUpdateError(String(err), current.language));
     }
   };
 
@@ -594,8 +656,11 @@ export const App: React.FC = () => {
     assetName: string,
     sha256AssetUrl: string | null
   ) => {
-    if (!config || !activePort) return;
+    const current = configRef.current ?? config;
+    if (!current || !activePort) return;
     setForcingUpdate(true);
+    setForcedUpdateError(null);
+    setDownloadProgress(null);
     try {
       if (assetName.toLowerCase().endsWith('.exe')) {
         await api.selfUpdateLauncher({
@@ -617,31 +682,38 @@ export const App: React.FC = () => {
       const fresh = await api.getConfig();
       configRef.current = fresh;
       setConfig(fresh);
-      await refreshDiskStatus();
+      setDownloadProgress(null);
+      setForcingUpdate(false);
       const shaText =
         res.sha256Verified === true
-          ? t(config.language, 'ghShaVerified')
-          : t(config.language, 'ghShaComputed');
+          ? t(current.language, 'ghShaVerified')
+          : t(current.language, 'ghShaComputed');
       notify(
         'success',
         `${tagName}: ${res.filesExtracted} files • ${shaText} (${res.sha256.slice(0, 12)}...)`
       );
-      await checkGithub();
+      void refreshDiskStatusNow();
+      void checkGithub();
     } catch (err) {
-      notify('error', String(err));
+      const rawErr = String(err);
+      setDownloadProgress(null);
+      notify('error', formatFriendlyUpdateError(rawErr, current.language));
     } finally {
       setForcingUpdate(false);
     }
   };
 
-  const handleForcedUpdateNow = async () => {
-    if (!githubCheck?.latestRelease || !activePort) return;
+  const handleForcedUpdateNow = async (stopRunning = false) => {
+    const current = configRef.current ?? config;
+    if (!githubCheck?.latestRelease || !activePort || !current) return;
     if (
       githubCheck.launcherUpdateAvailable &&
       githubCheck.launcherAssetUrl &&
       githubCheck.launcherAssetName
     ) {
       setForcingUpdate(true);
+      setForcedUpdateError(null);
+      setDownloadProgress(null);
       try {
         await api.selfUpdateLauncher({
           assetUrl: githubCheck.launcherAssetUrl,
@@ -650,12 +722,14 @@ export const App: React.FC = () => {
           taskId: newTaskId('gh'),
         });
       } catch (err) {
-        notify('error', String(err));
+        setForcedUpdateError(String(err));
+        setDownloadProgress(null);
+        notify('error', formatFriendlyUpdateError(String(err), current.language));
         setForcingUpdate(false);
       }
       return;
     }
-    await handleInstallOrUpdatePort(activePort.id);
+    await handleInstallOrUpdatePort(activePort.id, null, stopRunning);
   };
 
   if (!config) {
@@ -806,14 +880,22 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      <ForcedUpdateModal
-        lang={config.language}
-        installedVersion={activePort?.installedVersion ?? 'local'}
-        githubCheck={githubCheck}
-        downloadProgress={downloadProgress}
-        updating={forcingUpdate}
-        onUpdateNow={() => void handleForcedUpdateNow()}
-      />
+      {!forcedUpdateDismissed && (
+        <ForcedUpdateModal
+          lang={config.language}
+          installedVersion={activePort?.installedVersion ?? 'local'}
+          githubCheck={githubCheck}
+          downloadProgress={downloadProgress}
+          updating={forcingUpdate}
+          errorMessage={forcedUpdateError}
+          onUpdateNow={(stopRunning) => void handleForcedUpdateNow(stopRunning)}
+          onSkipOffline={() => {
+            setForcedUpdateDismissed(true);
+            setForcedUpdateError(null);
+            setDownloadProgress(null);
+          }}
+        />
+      )}
 
       <IntegrityModal
         lang={config.language}

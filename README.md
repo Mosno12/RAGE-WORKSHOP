@@ -1,6 +1,6 @@
 <div align="center">
 
-# RAGE Workshop (`v1.3.0`)
+# RAGE Workshop (`v1.3.1`)
 
 **🇬🇧 English** &nbsp;|&nbsp; **🇷🇺 [Русский (README.ru.md)](README.ru.md)**
 
@@ -32,7 +32,19 @@
 
 ---
 
-## Patch Notes (`v1.3.0`)
+## Patch Notes (`v1.3.1`)
+
+**Fixed**
+- **Fixed `os error 32` (`file in use`) during updates**: detects running port/game processes before extraction, offers a 1-click **"Stop GTA 6 & Update"** action, safely renames/retries locked binaries, and cleanly stops port processes on full uninstall.
+- **Fixed Forced Update modal hanging at `100%` (`v1.3.0 -> v1.3.0`)**: closes immediately once installation finishes, prevents stale version loops and out-of-order GitHub check races, adds an offline skip fallback on errors, and runs ZIP extraction off the async runtime (`spawn_blocking`).
+- **Faster GitHub update checks & error handling**: added tight connect/read timeouts, concurrent HTML asset fallback, skipped redundant rate-limited `/commits` fetches, and ensured every failed task emits `done: true` so progress bars never stay frozen.
+
+---
+
+<details>
+<summary>Previous Release: v1.3.0</summary>
+
+### Patch Notes (`v1.3.0`)
 
 **Added**
 - **OptiScaler + Streamline + DLSS + Intel XeFG manager** in **Mods** (GitHub install, `.7z`/`.zip` picker, Downloads auto-detection, conditional GitHub update check, uninstall, `Insert` hotkey).
@@ -54,6 +66,8 @@
 - **Russian Dub nested `.rpf` discovery**: finds files inside `pack\<stem>\*.rpf` (`story000.rpf`, `story000_restofworld.rpf`, `shared_minigame000.rpf`).
 - Fixed `plugin:opener|open_path` ACL errors via native `open_folder_cmd`.
 - Fixed launcher self-update restart race and `.exe.old` swap retry on Windows.
+
+</details>
 
 ---
 

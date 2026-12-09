@@ -97,14 +97,20 @@ export const api = {
     invoke<LauncherConfig>('upsert_port_cmd', { port, setActive }),
   removePort: (portId: string) => invoke<LauncherConfig>('remove_port_cmd', { portId }),
   getPortsDiskStatus: () => invoke<PortDiskStatus[]>('get_ports_disk_status_cmd'),
-  installOrUpdatePort: (portId: string, taskId: string, targetTag?: string | null) =>
+  installOrUpdatePort: (
+    portId: string,
+    taskId: string,
+    targetTag?: string | null,
+    stopRunning?: boolean
+  ) =>
     invoke<LauncherConfig>('install_or_update_port_cmd', {
       portId,
       taskId,
       targetTag: targetTag ?? null,
+      stopRunning: stopRunning ?? false,
     }),
-  uninstallPort: (portId: string) =>
-    invoke<LauncherConfig>('uninstall_port_cmd', { portId }),
+  uninstallPort: (portId: string, stopRunning?: boolean) =>
+    invoke<LauncherConfig>('uninstall_port_cmd', { portId, stopRunning: stopRunning ?? false }),
   selfUpdateLauncher: (params: {
     assetUrl: string;
     assetName: string;
@@ -148,6 +154,7 @@ export const api = {
     assetName: string;
     sha256AssetUrl: string | null;
     taskId: string;
+    stopRunning?: boolean;
   }) => invoke<GithubInstallResult>('install_github_release_cmd', params),
 
   launchGame: () => invoke<ProcessStatus>('launch_game_cmd'),

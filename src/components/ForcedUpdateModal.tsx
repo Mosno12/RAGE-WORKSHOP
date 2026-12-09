@@ -10,7 +10,34 @@ interface ForcedUpdateModalProps {
   githubCheck: GithubCheckResponse | null;
   downloadProgress: TaskProgressEvent | null;
   updating: boolean;
-  onUpdateNow: () => void;
+  errorMessage: string | null;
+  onUpdateNow: (stopRunning?: boolean) => void;
+  onSkipOffline?: () => void;
+}
+
+function normalizeTag(tag: string | null | undefined): string {
+  return (tag ?? '').trim().replace(/^[vV]+/, '').toLowerCase();
+}
+
+export function isPortRunningError(err: string | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.includes('PORT_RUNNING:') ||
+    err.includes('os error 32') ||
+    err.toLowerCase().includes('занят другим процессом')
+  );
+}
+
+export function formatFriendlyUpdateError(err: string, lang: Language): string {
+  if (err.startsWith('PORT_RUNNING:')) {
+    const parts = err.split(':', 4);
+    const exeName = parts[1] || 'rage-workshop-port.exe';
+    const pids = parts[2] || '';
+    return lang === 'ru'
+      ? `Игра сейчас запущена (${exeName}${pids ? `, PID ${pids}` : ''}) и блокирует обновление файлов. Закройте GTA 6 или нажмите «Закрыть GTA 6 и обновить».`
+      : `GTA 6 is currently running (${exeName}${pids ? `, PID ${pids}` : ''}) and locking port files. Close the game or click "Stop GTA 6 & Update".`;
+  }
+  return err;
 }
 
 export const ForcedUpdateModal: React.FC<ForcedUpdateModalProps> = ({
@@ -19,7 +46,9 @@ export const ForcedUpdateModal: React.FC<ForcedUpdateModalProps> = ({
   githubCheck,
   downloadProgress,
   updating,
+  errorMessage,
   onUpdateNow,
+  onSkipOffline,
 }) => {
   if (!githubCheck?.reachable || !githubCheck.hasUpdate || !githubCheck.latestRelease) {
     return null;
@@ -27,6 +56,17 @@ export const ForcedUpdateModal: React.FC<ForcedUpdateModalProps> = ({
 
   const rel = githubCheck.latestRelease;
   const isLauncherSelfUpdate = githubCheck.launcherUpdateAvailable;
+
+  // Never trap the user in a `v1.3.0 -> v1.3.0` loop once the port is already on `rel.tagName`
+  // and no newer launcher binary is pending.
+  if (
+    !isLauncherSelfUpdate &&
+    installedVersion &&
+    normalizeTag(installedVersion) === normalizeTag(rel.tagName)
+  ) {
+    return null;
+  }
+
   const modeLabel = isLauncherSelfUpdate
     ? lang === 'ru'
       ? 'Обновление лаунчера (rage-workshop-launcher.exe)'
@@ -40,6 +80,8 @@ export const ForcedUpdateModal: React.FC<ForcedUpdateModalProps> = ({
         : 'Full port package (-FULL.zip)';
 
   const isDownloading = updating || (downloadProgress != null && !downloadProgress.done);
+  const effectiveError = errorMessage || (downloadProgress?.error ?? null);
+  const lockedByGame = isPortRunningError(effectiveError);
 
   return (
     <div
@@ -93,11 +135,42 @@ export const ForcedUpdateModal: React.FC<ForcedUpdateModalProps> = ({
             </div>
           )}
 
-          <div className="flex items-center justify-end pt-2">
+          {effectiveError && !isDownloading && (
+            <div className="p-3.5 rounded-lg bg-error-container/45 border border-error/50 text-xs text-on-surface leading-relaxed flex items-start gap-2.5">
+              <Icon name="error" size={18} className="text-error shrink-0 mt-0.5" />
+              <span>{formatFriendlyUpdateError(effectiveError, lang)}</span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+            {effectiveError && !isDownloading && onSkipOffline && (
+              <button
+                type="button"
+                onClick={onSkipOffline}
+                className="px-4 py-2.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-semibold text-on-surface-variant hover:text-on-surface"
+              >
+                {lang === 'ru' ? 'Пропустить сейчас' : 'Skip for now'}
+              </button>
+            )}
+
+            {lockedByGame && !isLauncherSelfUpdate && (
+              <button
+                type="button"
+                disabled={isDownloading}
+                onClick={() => onUpdateNow(true)}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-error text-white text-sm font-semibold hover:opacity-90 disabled:opacity-60"
+              >
+                <Icon name="power_settings_new" size={18} />
+                <span>
+                  {lang === 'ru' ? 'Закрыть GTA 6 и обновить' : 'Stop GTA 6 & Update'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               disabled={isDownloading}
-              onClick={onUpdateNow}
+              onClick={() => onUpdateNow(false)}
               className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-primary text-on-primary text-sm font-semibold hover:bg-primary-container disabled:opacity-60"
             >
               <Icon name="download" size={19} />
@@ -106,7 +179,11 @@ export const ForcedUpdateModal: React.FC<ForcedUpdateModalProps> = ({
                   ? lang === 'ru'
                     ? 'Загрузка и проверка SHA-256...'
                     : 'Downloading & verifying SHA-256...'
-                  : t(lang, 'updateNow')}
+                  : effectiveError
+                    ? lang === 'ru'
+                      ? 'Повторить обновление'
+                      : 'Retry Update'
+                    : t(lang, 'updateNow')}
               </span>
             </button>
           </div>

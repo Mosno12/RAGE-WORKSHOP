@@ -208,9 +208,14 @@ async fn install_or_update_port_cmd(
     port_id: String,
     task_id: String,
     target_tag: Option<String>,
+    stop_running: Option<bool>,
 ) -> Result<LauncherConfig, String> {
     if port_id != "my-port" && port_id != "analog-port" {
         return Err("Unsupported port id".into());
+    }
+    let force_stop = stop_running.unwrap_or(false);
+    if force_stop {
+        let _ = runner::stop_game(Arc::clone(&state.game));
     }
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
@@ -292,6 +297,7 @@ async fn install_or_update_port_cmd(
         &asset.name,
         rel.sha256_asset_url.as_deref(),
         is_update,
+        force_stop,
         &cfg.github_token,
         &task_id,
     )
@@ -320,20 +326,43 @@ async fn install_or_update_port_cmd(
 }
 
 #[tauri::command]
-fn uninstall_port_cmd(
+async fn uninstall_port_cmd(
     state: State<'_, AppState>,
     port_id: String,
+    stop_running: Option<bool>,
 ) -> Result<LauncherConfig, String> {
     if port_id != "my-port" && port_id != "analog-port" {
         return Err("Unsupported port id".into());
     }
-    let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
-    let managed_dir = config::managed_port_dir(&guard, &port_id);
-    // Safety guard: ONLY delete inside `<workshop_root>\ports\<slug>`
-    if managed_dir.is_dir() {
-        std::fs::remove_dir_all(&managed_dir)
-            .map_err(|e| format!("Failed to remove {}: {e}", managed_dir.display()))?;
+    let force_stop = stop_running.unwrap_or(false);
+    let managed_dir = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        config::managed_port_dir(&guard, &port_id)
+    };
+    if force_stop {
+        let _ = runner::stop_game(Arc::clone(&state.game));
     }
+    // Safety guard: ONLY delete inside `<workshop_root>\ports\<slug>`
+    let dir_for_task = managed_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        if !dir_for_task.is_dir() {
+            return Ok(());
+        }
+        let running = github::find_running_processes_in_dir(&dir_for_task);
+        if !running.is_empty() {
+            if force_stop {
+                github::stop_processes_in_dir(&dir_for_task);
+            } else {
+                return Err(github::format_port_running_error(&dir_for_task, &running));
+            }
+        }
+        std::fs::remove_dir_all(&dir_for_task)
+            .map_err(|e| format!("Failed to remove {}: {e}", dir_for_task.display()))
+    })
+    .await
+    .map_err(|e| format!("Uninstall task failed: {e}"))??;
+
+    let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
     if let Some(p) = guard.ports.iter_mut().find(|p| p.id == port_id) {
         p.exe_path = String::new();
         p.install_dir = String::new();
@@ -607,7 +636,12 @@ async fn install_github_release_cmd(
     asset_name: String,
     sha256_asset_url: Option<String>,
     task_id: String,
+    stop_running: Option<bool>,
 ) -> Result<GithubInstallResult, String> {
+    let force_stop = stop_running.unwrap_or(false);
+    if force_stop {
+        let _ = runner::stop_game(Arc::clone(&state.game));
+    }
     let (token, install_dir, downloads_dir, is_update) = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         let is_upd = asset_name.to_ascii_lowercase().contains("-update");
@@ -627,6 +661,7 @@ async fn install_github_release_cmd(
         &asset_name,
         sha256_asset_url.as_deref(),
         is_update,
+        force_stop,
         &token,
         &task_id,
     )
