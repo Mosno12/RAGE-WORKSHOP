@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { openPath, openUrl } from '@tauri-apps/plugin-opener';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
   CacheStatus,
   GithubCheckResponse,
@@ -24,7 +24,9 @@ import type {
   SettingsXmlDoc,
   SystemDiagnostics,
   TaskProgressEvent,
+  UpscalerStackStatus,
   ViseStatus,
+  WorkshopHealthSummary,
   XmlParam,
 } from '../types';
 
@@ -52,7 +54,7 @@ export const api = {
   backupRuDubGameFiles: (taskId: string) =>
     invoke<RuDubStatus>('backup_ru_dub_game_files_cmd', { taskId }),
   installRuDub: (params: {
-    sourceMode: 'download' | 'local_zip' | 'local_dir';
+    sourceMode: 'download' | 'download_server1' | 'download_server2' | 'local_zip' | 'local_dir';
     localPath: string | null;
     autoBackup: boolean;
     cleanupTemp: boolean;
@@ -61,6 +63,35 @@ export const api = {
   uninstallRuDub: (taskId: string) => invoke<RuDubStatus>('uninstall_ru_dub_cmd', { taskId }),
   cancelRuDub: () => invoke<void>('cancel_ru_dub_cmd'),
   deleteRuDubBackup: () => invoke<RuDubStatus>('delete_ru_dub_backup_cmd'),
+
+  getUpscalerStackStatus: () => invoke<UpscalerStackStatus>('get_upscaler_stack_status_cmd'),
+  checkOptiScalerUpdate: () => invoke<UpscalerStackStatus>('check_optiscaler_update_cmd'),
+  installOptiScaler: (params: {
+    localSource: string | null;
+    mode: string;
+    shortcutKey: string;
+    taskId: string;
+  }) => invoke<UpscalerStackStatus>('install_optiscaler_cmd', params),
+  installStreamlineArchives: (paths: string[]) =>
+    invoke<UpscalerStackStatus>('install_streamline_archives_cmd', { paths }),
+  configureOptiScaler: (mode: string, shortcutKey: string) =>
+    invoke<UpscalerStackStatus>('configure_optiscaler_cmd', { mode, shortcutKey }),
+  uninstallOptiScaler: () => invoke<UpscalerStackStatus>('uninstall_optiscaler_cmd'),
+
+  getWorkshopHealth: (params?: {
+    launcherUpToDate?: boolean | null;
+    latestLauncherTag?: string | null;
+    portUpToDate?: boolean | null;
+    latestPortTag?: string | null;
+    viseUpToDate?: boolean | null;
+  }) =>
+    invoke<WorkshopHealthSummary>('get_workshop_health_cmd', {
+      launcherUpToDate: params?.launcherUpToDate ?? null,
+      latestLauncherTag: params?.latestLauncherTag ?? null,
+      portUpToDate: params?.portUpToDate ?? null,
+      latestPortTag: params?.latestPortTag ?? null,
+      viseUpToDate: params?.viseUpToDate ?? null,
+    }),
 
   upsertPort: (port: PortProfile, setActive: boolean) =>
     invoke<LauncherConfig>('upsert_port_cmd', { port, setActive }),
@@ -101,6 +132,8 @@ export const api = {
   restoreSaveBackup: (sourcePath: string, isImport: boolean, taskId: string) =>
     invoke<SavesOverview>('restore_save_backup_cmd', { sourcePath, isImport, taskId }),
   install100Save: (taskId: string) => invoke<SavesOverview>('install_100_save_cmd', { taskId }),
+  installPrologueSave: (taskId: string) =>
+    invoke<SavesOverview>('install_prologue_save_cmd', { taskId }),
 
   checkGithubUpdates: (repo?: string, channel?: string, includePrereleases?: boolean) =>
     invoke<GithubCheckResponse>('check_github_updates_cmd', {
@@ -147,7 +180,7 @@ export const api = {
     const selected = await openDialog({ directory: false, multiple: false, title, filters });
     return typeof selected === 'string' ? selected : null;
   },
-  openFolder: (path: string) => openPath(path),
+  openFolder: (path: string) => invoke<void>('open_folder_cmd', { path }),
   openExternal: (url: string) => openUrl(url),
 
   onTaskProgress: (cb: (ev: TaskProgressEvent) => void): Promise<UnlistenFn> =>

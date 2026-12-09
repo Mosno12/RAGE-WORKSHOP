@@ -6,10 +6,12 @@ use chrono::Utc;
 use sysinfo::System;
 use tauri::{AppHandle, Emitter};
 
-use crate::config::{detect_local_game_dirs, detect_local_port_exes, infer_shader_replace_dir};
+use crate::config::{
+    app_config_dir, detect_local_game_dirs, detect_local_port_exes, infer_shader_replace_dir,
+};
 use crate::models::{
     GpuInfo, IntegrityCheckItem, IntegrityReport, LauncherConfig, NvProfileStatus, ScanResult,
-    SystemDiagnostics, TaskProgressEvent,
+    SystemDiagnostics, TaskProgressEvent, WorkshopHealthSummary,
 };
 use crate::runner::{check_nv_profile_sync, recommended_nv_heap_mb};
 
@@ -456,10 +458,274 @@ pub fn check_integrity(cfg: &LauncherConfig) -> IntegrityReport {
         });
     }
 
+    // 7. OptiScaler + Intel XeFG + Streamline / DLSS check
+    let up_stack = crate::optiscaler::get_upscaler_stack_status(cfg);
+    items.push(IntegrityCheckItem {
+        id: "optiscaler".into(),
+        label_ru: "OptiScaler + Intel XeFG (dxgi.dll + libxess_fg.dll)".into(),
+        label_en: "OptiScaler + Intel XeFG (dxgi.dll + libxess_fg.dll)".into(),
+        ok: up_stack.optiscaler_installed,
+        detail: if up_stack.optiscaler_installed {
+            format!(
+                "{} ({}), XeFG={}, FG={} -> {}",
+                up_stack.optiscaler_proxy_name.as_deref().unwrap_or("dxgi.dll"),
+                up_stack.optiscaler_version.as_deref().unwrap_or("installed"),
+                up_stack.xefg_ready,
+                up_stack.fg_input.as_deref().unwrap_or("auto"),
+                up_stack.fg_output.as_deref().unwrap_or("auto")
+            )
+        } else {
+            "OptiScaler not installed yet (optional — install in Mods tab)".into()
+        },
+        severity: if up_stack.optiscaler_installed { "ok" } else { "warn" }.into(),
+    });
+    items.push(IntegrityCheckItem {
+        id: "streamline_dlss".into(),
+        label_ru: "Streamline + NVIDIA DLSS / DLSS-G (streamline\\*.dll)".into(),
+        label_en: "Streamline + NVIDIA DLSS / DLSS-G (streamline\\*.dll)".into(),
+        ok: up_stack.streamline_ready,
+        detail: format!(
+            "DLLs: {} | Streamline={} | DLSS={} | DLSS-G={}",
+            up_stack.streamline_dll_count,
+            up_stack.streamline_version.as_deref().unwrap_or("—"),
+            up_stack.dlss_version.as_deref().unwrap_or("—"),
+            up_stack.dlssg_version.as_deref().unwrap_or("—"),
+        ),
+        severity: if up_stack.streamline_ready { "ok" } else { "warn" }.into(),
+    });
+
+    // 8. VISE Trainer
+    let vise_ok = port_exe
+        .parent()
+        .is_some_and(|d| d.join("XInput9_1_0.dll").is_file() || d.join("vise.asi").is_file());
+    items.push(IntegrityCheckItem {
+        id: "vise_trainer".into(),
+        label_ru: "Трейнер VISE".into(),
+        label_en: "VISE Trainer".into(),
+        ok: vise_ok,
+        detail: if vise_ok {
+            "Установлен рядом с exe порта".into()
+        } else {
+            "Не установлен (по желанию во вкладке Моды)".into()
+        },
+        severity: if vise_ok { "ok" } else { "warn" }.into(),
+    });
+
+    // 9. Russian Dub (MGV Dub) & backup verification
+    let dub_ctl = crate::ru_dub::RuDubControl::default();
+    let dub = crate::ru_dub::get_ru_dub_status(cfg, &dub_ctl);
+    let patched_cnt = dub.targets.iter().filter(|t| t.patched).count();
+    let existing_cnt = dub.targets.iter().filter(|t| t.exists_in_game).count();
+    items.push(IntegrityCheckItem {
+        id: "ru_dub".into(),
+        label_ru: "Русская озвучка (MGV Dub) и резервная копия".into(),
+        label_en: "Russian Dub (MGV Dub) & Backup".into(),
+        ok: dub.installed && dub.has_backup,
+        detail: format!(
+            "Файлов игры найдено: {existing_cnt}/{} | Патч: {patched_cnt}/{} | Бэкап: {}",
+            dub.targets.len(),
+            dub.targets.len(),
+            if dub.has_backup { "есть" } else { "нет" }
+        ),
+        severity: if dub.installed || existing_cnt == dub.targets.len() {
+            "ok"
+        } else {
+            "warn"
+        }
+        .into(),
+    });
+
+    // 10. User Mods (.asi / .dll)
+    let mod_dirs = crate::mods::mod_search_dirs(cfg);
+    let mod_entries = crate::mods::list_mods_in_dirs(&mod_dirs);
+    let enabled_mods = mod_entries.iter().filter(|m| m.enabled).count();
+    items.push(IntegrityCheckItem {
+        id: "mods_active".into(),
+        label_ru: "Моды (.asi / .dll)".into(),
+        label_en: "Mods (.asi / .dll)".into(),
+        ok: true,
+        detail: format!(
+            "Активно: {enabled_mods} из {} ({} папок)",
+            mod_entries.len(),
+            mod_dirs.len()
+        ),
+        severity: "ok".into(),
+    });
+
+    // 11. Saves & Backups
+    let saves_ov = crate::saves::get_saves_overview(cfg);
+    items.push(IntegrityCheckItem {
+        id: "saves_backup".into(),
+        label_ru: "Сохранения и резервные копии".into(),
+        label_en: "Saves & Backups".into(),
+        ok: saves_ov.exists && !saves_ov.backups.is_empty(),
+        detail: format!(
+            "Слотов: {} ({} файлов) | Бэкапов: {} | Последнее изменение: {}",
+            saves_ov.container_count,
+            saves_ov.file_count,
+            saves_ov.backups.len(),
+            saves_ov.modified_at.as_deref().unwrap_or("нет")
+        ),
+        severity: if saves_ov.exists { "ok" } else { "warn" }.into(),
+    });
+
     let all_ok = items.iter().all(|i| i.severity != "error");
     IntegrityReport {
         all_ok,
         items,
         checked_at: Utc::now().to_rfc3339(),
+    }
+}
+
+pub fn workshop_state_file_path() -> PathBuf {
+    app_config_dir().join("workshop-state.json")
+}
+
+pub fn load_persisted_health_summary() -> Option<WorkshopHealthSummary> {
+    let raw = fs::read_to_string(workshop_state_file_path()).ok()?;
+    serde_json::from_str::<WorkshopHealthSummary>(&raw).ok()
+}
+
+pub fn record_last_auto_pack_timestamp() {
+    let mut existing = match load_persisted_health_summary() {
+        Some(s) => s,
+        None => return,
+    };
+    existing.last_auto_pack_at = Some(Utc::now().to_rfc3339());
+    existing.updated_at = Utc::now().to_rfc3339();
+    if let Ok(json) = serde_json::to_string_pretty(&existing) {
+        let p = workshop_state_file_path();
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = p.with_extension("json.tmp");
+        if fs::write(&tmp, &json).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
+    }
+}
+
+pub fn build_and_persist_health_summary(
+    cfg: &LauncherConfig,
+    launcher_up_to_date: Option<bool>,
+    latest_launcher_tag: Option<String>,
+    port_up_to_date: Option<bool>,
+    latest_port_tag: Option<String>,
+    vise_up_to_date: Option<bool>,
+) -> WorkshopHealthSummary {
+    let prev = load_persisted_health_summary();
+    let active_port = cfg.ports.iter().find(|p| p.id == cfg.active_port_id);
+    let port_disk = active_port
+        .map(|p| crate::config::port_disk_status(cfg, p))
+        .unwrap_or(crate::models::PortDiskStatus {
+            port_id: cfg.active_port_id.clone(),
+            installed: false,
+            managed: false,
+            install_dir: String::new(),
+            exe_exists: false,
+            total_size_bytes: 0,
+            data_dir: String::new(),
+            cache_dir: String::new(),
+        });
+    let game_dir_ok = !cfg.game_dir.trim().is_empty()
+        && Path::new(cfg.game_dir.trim())
+            .join("game_scarlett_master.exe")
+            .is_file();
+
+    let runner_dir = active_port
+        .and_then(|p| Path::new(p.exe_path.trim()).parent())
+        .map(Path::to_path_buf);
+    let vise_installed = runner_dir.as_ref().is_some_and(|d| {
+        d.join("XInput9_1_0.dll").is_file() || d.join("vise.asi").is_file()
+    });
+    let vise_version = runner_dir.as_ref().and_then(|d| {
+        crate::optiscaler::read_pe_file_version(&d.join("XInput9_1_0.dll"))
+            .or_else(|| vise_installed.then(|| "installed".into()))
+    });
+
+    let dub_ctl = crate::ru_dub::RuDubControl::default();
+    let dub = crate::ru_dub::get_ru_dub_status(cfg, &dub_ctl);
+    let up_stack = crate::optiscaler::get_upscaler_stack_status(cfg);
+    let mod_entries = crate::mods::list_mods_in_dirs(&crate::mods::mod_search_dirs(cfg));
+    let saves_ov = crate::saves::get_saves_overview(cfg);
+    let cache = crate::runner::get_cache_status(cfg);
+    let state_path = workshop_state_file_path();
+
+    let summary = WorkshopHealthSummary {
+        updated_at: Utc::now().to_rfc3339(),
+        state_file_path: state_path.to_string_lossy().to_string(),
+        launcher_version: format!("v{}", env!("CARGO_PKG_VERSION")),
+        launcher_up_to_date: launcher_up_to_date
+            .or_else(|| prev.as_ref().and_then(|p| p.launcher_up_to_date)),
+        latest_launcher_tag: latest_launcher_tag
+            .or_else(|| prev.as_ref().and_then(|p| p.latest_launcher_tag.clone())),
+        port_id: cfg.active_port_id.clone(),
+        port_installed: port_disk.installed && port_disk.exe_exists,
+        port_version: active_port
+            .map(|p| p.installed_version.clone())
+            .unwrap_or_default(),
+        port_up_to_date: port_up_to_date
+            .or_else(|| prev.as_ref().and_then(|p| p.port_up_to_date)),
+        latest_port_tag: latest_port_tag
+            .or_else(|| prev.as_ref().and_then(|p| p.latest_port_tag.clone())),
+        game_dir_ok,
+        vise_installed,
+        vise_version,
+        vise_up_to_date: vise_up_to_date
+            .or_else(|| prev.as_ref().and_then(|p| p.vise_up_to_date)),
+        ru_dub_installed: dub.installed,
+        ru_dub_has_backup: dub.has_backup,
+        ru_dub_patched_count: dub.targets.iter().filter(|t| t.patched).count(),
+        ru_dub_total_targets: dub.targets.len(),
+        optiscaler_installed: up_stack.optiscaler_installed,
+        streamline_ready: up_stack.streamline_ready,
+        xefg_ready: up_stack.xefg_ready,
+        mods_total: mod_entries.len(),
+        mods_enabled: mod_entries.iter().filter(|m| m.enabled).count(),
+        saves_exists: saves_ov.exists,
+        saves_container_count: saves_ov.container_count,
+        saves_file_count: saves_ov.file_count,
+        saves_total_bytes: saves_ov.total_size_bytes,
+        saves_modified_at: saves_ov.modified_at.clone(),
+        saves_backup_count: saves_ov.backups.len(),
+        last_save_backup_at: saves_ov.backups.first().map(|b| b.modified_at.clone()),
+        shader_cache_warmed: cache.is_warmed,
+        packed_shader_count: cache.packed_shader_count,
+        packed_blob_count: cache.packed_blob_count,
+        loose_cache_files: cache.loose_shader_files + cache.loose_blob_files,
+        last_auto_pack_at: prev.and_then(|p| p.last_auto_pack_at),
+    };
+
+    if let Some(parent) = state_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&summary) {
+        let tmp = state_path.with_extension("json.tmp");
+        if fs::write(&tmp, &json).is_ok() {
+            let _ = fs::rename(&tmp, &state_path);
+        }
+    }
+
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workshop_health_summary_populates_fields() {
+        let cfg = crate::config::default_config();
+        let summary = build_and_persist_health_summary(
+            &cfg,
+            Some(true),
+            Some("v1.3.0".into()),
+            Some(true),
+            Some("v1.3.0".into()),
+            None,
+        );
+        assert_eq!(summary.launcher_up_to_date, Some(true));
+        assert_eq!(summary.port_id, cfg.active_port_id);
+        assert!(Path::new(&summary.state_file_path).file_name().is_some());
     }
 }

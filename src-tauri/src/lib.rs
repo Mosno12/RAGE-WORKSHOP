@@ -4,12 +4,14 @@ mod diagnostics;
 mod github;
 mod models;
 mod mods;
+mod optiscaler;
 mod ru_dub;
 mod runner;
 mod saves;
 mod vise;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Manager, State};
@@ -18,7 +20,8 @@ use crate::models::{
     CacheStatus, GithubCheckResponse, GithubInstallResult, IniEntry, IntegrityReport,
     LaunchPresetInfo, LauncherConfig, LogFileInfo, ModEntry, ModInstallResult, NvProfileStatus,
     PortDiskStatus, PortProfile, ProcessStatus, RuDubStatus, SavesOverview, ScanResult,
-    SettingsIniDoc, SettingsXmlDoc, SystemDiagnostics, ViseStatus, XmlParam,
+    SettingsIniDoc, SettingsXmlDoc, SystemDiagnostics, UpscalerStackStatus, ViseStatus,
+    WorkshopHealthSummary, XmlParam,
 };
 use crate::runner::RunningGame;
 
@@ -26,6 +29,8 @@ pub struct AppState {
     pub config: Mutex<LauncherConfig>,
     pub game: Arc<Mutex<RunningGame>>,
     pub ru_dub: Arc<ru_dub::RuDubControl>,
+    pub bg_finalize_active: Arc<AtomicBool>,
+    pub pending_close_exit: Arc<AtomicBool>,
 }
 
 #[tauri::command]
@@ -92,22 +97,28 @@ async fn scan_for_game_cmd(app: AppHandle, task_id: String) -> Result<ScanResult
 }
 
 #[tauri::command]
-fn check_integrity_cmd(state: State<'_, AppState>) -> Result<IntegrityReport, String> {
+async fn check_integrity_cmd(state: State<'_, AppState>) -> Result<IntegrityReport, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    Ok(diagnostics::check_integrity(&cfg))
+    tauri::async_runtime::spawn_blocking(move || diagnostics::check_integrity(&cfg))
+        .await
+        .map_err(|e| format!("Integrity check task failed: {e}"))
 }
 
 #[tauri::command]
-fn list_mods_cmd(state: State<'_, AppState>) -> Result<Vec<ModEntry>, String> {
+async fn list_mods_cmd(state: State<'_, AppState>) -> Result<Vec<ModEntry>, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    let dirs = mods::mod_search_dirs(&cfg);
-    Ok(mods::list_mods_in_dirs(&dirs))
+    tauri::async_runtime::spawn_blocking(move || {
+        let dirs = mods::mod_search_dirs(&cfg);
+        mods::list_mods_in_dirs(&dirs)
+    })
+    .await
+    .map_err(|e| format!("List mods task failed: {e}"))
 }
 
 #[tauri::command]
@@ -175,16 +186,19 @@ fn upsert_port_cmd(
 }
 
 #[tauri::command]
-fn get_ports_disk_status_cmd(state: State<'_, AppState>) -> Result<Vec<PortDiskStatus>, String> {
+async fn get_ports_disk_status_cmd(state: State<'_, AppState>) -> Result<Vec<PortDiskStatus>, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    Ok(cfg
-        .ports
-        .iter()
-        .map(|p| config::port_disk_status(&cfg, p))
-        .collect())
+    tauri::async_runtime::spawn_blocking(move || {
+        cfg.ports
+            .iter()
+            .map(|p| config::port_disk_status(&cfg, p))
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("Port status task failed: {e}"))
 }
 
 #[tauri::command]
@@ -371,13 +385,17 @@ fn remove_port_cmd(state: State<'_, AppState>, port_id: String) -> Result<Launch
 }
 
 #[tauri::command]
-fn load_settings_xml_cmd(state: State<'_, AppState>) -> Result<SettingsXmlDoc, String> {
+async fn load_settings_xml_cmd(state: State<'_, AppState>) -> Result<SettingsXmlDoc, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    let path = configs::resolve_settings_xml_path(&cfg);
-    configs::load_settings_xml(&path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = configs::resolve_settings_xml_path(&cfg);
+        configs::load_settings_xml(&path)
+    })
+    .await
+    .map_err(|e| format!("Load XML failed: {e}"))?
 }
 
 #[tauri::command]
@@ -440,13 +458,17 @@ fn restore_settings_xml_original_cmd(
 }
 
 #[tauri::command]
-fn load_settings_ini_cmd(state: State<'_, AppState>) -> Result<SettingsIniDoc, String> {
+async fn load_settings_ini_cmd(state: State<'_, AppState>) -> Result<SettingsIniDoc, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    let path = configs::resolve_settings_ini_path(&cfg);
-    configs::load_settings_ini(&path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = configs::resolve_settings_ini_path(&cfg);
+        configs::load_settings_ini(&path)
+    })
+    .await
+    .map_err(|e| format!("Load INI failed: {e}"))?
 }
 
 #[tauri::command]
@@ -463,12 +485,27 @@ fn save_settings_ini_cmd(
 }
 
 #[tauri::command]
-fn get_saves_overview_cmd(state: State<'_, AppState>) -> Result<SavesOverview, String> {
+async fn get_saves_overview_cmd(state: State<'_, AppState>) -> Result<SavesOverview, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    Ok(saves::get_saves_overview(&cfg))
+    tauri::async_runtime::spawn_blocking(move || saves::get_saves_overview(&cfg))
+        .await
+        .map_err(|e| format!("Saves overview failed: {e}"))
+}
+
+#[tauri::command]
+async fn install_prologue_save_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<SavesOverview, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    saves::install_prologue_save_with_events(&app, &cfg, &task_id).await
 }
 
 #[tauri::command]
@@ -615,7 +652,7 @@ async fn install_github_release_cmd(
 }
 
 #[tauri::command]
-fn launch_game_cmd(
+async fn launch_game_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ProcessStatus, String> {
@@ -623,11 +660,18 @@ fn launch_game_cmd(
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    runner::launch_game(app, state.game.clone(), &cfg)
+    let game = Arc::clone(&state.game);
+    let bg = Arc::clone(&state.bg_finalize_active);
+    let pending = Arc::clone(&state.pending_close_exit);
+    tauri::async_runtime::spawn_blocking(move || {
+        runner::launch_game_with_bg(app, game, &cfg, bg, pending)
+    })
+    .await
+    .map_err(|e| format!("Launch task failed: {e}"))?
 }
 
 #[tauri::command]
-fn compile_all_shaders_cmd(
+async fn compile_all_shaders_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ProcessStatus, String> {
@@ -635,7 +679,14 @@ fn compile_all_shaders_cmd(
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    runner::launch_shader_compile(app, state.game.clone(), &cfg)
+    let game = Arc::clone(&state.game);
+    let bg = Arc::clone(&state.bg_finalize_active);
+    let pending = Arc::clone(&state.pending_close_exit);
+    tauri::async_runtime::spawn_blocking(move || {
+        runner::launch_shader_compile_with_bg(app, game, &cfg, bg, pending)
+    })
+    .await
+    .map_err(|e| format!("Compile task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -655,12 +706,14 @@ fn get_process_status_cmd(state: State<'_, AppState>) -> Result<ProcessStatus, S
 }
 
 #[tauri::command]
-fn get_cache_status_cmd(state: State<'_, AppState>) -> Result<CacheStatus, String> {
+async fn get_cache_status_cmd(state: State<'_, AppState>) -> Result<CacheStatus, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    Ok(runner::get_cache_status(&cfg))
+    tauri::async_runtime::spawn_blocking(move || runner::get_cache_status(&cfg))
+        .await
+        .map_err(|e| format!("Cache status failed: {e}"))
 }
 
 #[tauri::command]
@@ -702,7 +755,7 @@ async fn run_zip_logs_cmd(state: State<'_, AppState>) -> Result<String, String> 
 }
 
 #[tauri::command]
-fn check_nv_profile_cmd(state: State<'_, AppState>) -> Result<NvProfileStatus, String> {
+async fn check_nv_profile_cmd(state: State<'_, AppState>) -> Result<NvProfileStatus, String> {
     let exe = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard
@@ -712,11 +765,15 @@ fn check_nv_profile_cmd(state: State<'_, AppState>) -> Result<NvProfileStatus, S
             .map(|p| p.exe_path.clone())
             .unwrap_or_default()
     };
-    let gpus = diagnostics::query_gpus();
-    let primary = gpus.first();
-    let is_nvidia = primary.is_some_and(|g| g.vendor_id == 0x10DE);
-    let vram_mib = primary.map(|g| g.vram_mib).unwrap_or(0);
-    Ok(runner::check_nv_profile_sync(&exe, is_nvidia, vram_mib))
+    tauri::async_runtime::spawn_blocking(move || {
+        let gpus = diagnostics::query_gpus();
+        let primary = gpus.first();
+        let is_nvidia = primary.is_some_and(|g| g.vendor_id == 0x10DE);
+        let vram_mib = primary.map(|g| g.vram_mib).unwrap_or(0);
+        runner::check_nv_profile_sync(&exe, is_nvidia, vram_mib)
+    })
+    .await
+    .map_err(|e| format!("NV profile check failed: {e}"))
 }
 
 #[tauri::command]
@@ -805,12 +862,15 @@ fn read_log_tail_cmd(path: String, max_lines: Option<usize>) -> Result<String, S
 }
 
 #[tauri::command]
-fn get_ru_dub_status_cmd(state: State<'_, AppState>) -> Result<RuDubStatus, String> {
+async fn get_ru_dub_status_cmd(state: State<'_, AppState>) -> Result<RuDubStatus, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         guard.clone()
     };
-    Ok(ru_dub::get_ru_dub_status(&cfg, &state.ru_dub))
+    let control = Arc::clone(&state.ru_dub);
+    tauri::async_runtime::spawn_blocking(move || ru_dub::get_ru_dub_status(&cfg, &control))
+        .await
+        .map_err(|e| format!("RU dub status failed: {e}"))
 }
 
 #[tauri::command]
@@ -899,12 +959,183 @@ async fn delete_ru_dub_backup_cmd(state: State<'_, AppState>) -> Result<RuDubSta
         .map_err(|e| format!("RU dub delete backup task failed: {e}"))?
 }
 
+#[tauri::command]
+fn open_folder_cmd(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Путь не задан".into());
+    }
+    let p = Path::new(trimmed);
+    let target = if p.exists() {
+        p.to_path_buf()
+    } else if p.extension().is_none() {
+        let _ = std::fs::create_dir_all(p);
+        p.to_path_buf()
+    } else if let Some(parent) = p.parent() {
+        parent.to_path_buf()
+    } else {
+        return Err(format!("Путь не найден: {trimmed}"));
+    };
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if target.is_file() {
+            cmd.arg(format!("/select,{}", target.display()));
+        } else {
+            cmd.arg(&target);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_upscaler_stack_status_cmd(state: State<'_, AppState>) -> Result<UpscalerStackStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || optiscaler::get_upscaler_stack_status(&cfg))
+        .await
+        .map_err(|e| format!("Upscaler status failed: {e}"))
+}
+
+#[tauri::command]
+async fn check_optiscaler_update_cmd(state: State<'_, AppState>) -> Result<UpscalerStackStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    Ok(optiscaler::check_optiscaler_update(&cfg).await)
+}
+
+#[tauri::command]
+async fn install_optiscaler_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    local_source: Option<String>,
+    mode: String,
+    shortcut_key: String,
+    task_id: String,
+) -> Result<UpscalerStackStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    optiscaler::install_optiscaler(
+        Some(&app),
+        &cfg,
+        local_source.as_deref(),
+        &mode,
+        &shortcut_key,
+        &task_id,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn install_streamline_archives_cmd(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<UpscalerStackStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || optiscaler::install_streamline_archives(&cfg, &paths))
+        .await
+        .map_err(|e| format!("Streamline install task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn configure_optiscaler_cmd(
+    state: State<'_, AppState>,
+    mode: String,
+    shortcut_key: String,
+) -> Result<UpscalerStackStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || optiscaler::configure_optiscaler(&cfg, &mode, &shortcut_key))
+        .await
+        .map_err(|e| format!("OptiScaler config task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn uninstall_optiscaler_cmd(state: State<'_, AppState>) -> Result<UpscalerStackStatus, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || optiscaler::uninstall_optiscaler(&cfg))
+        .await
+        .map_err(|e| format!("OptiScaler uninstall task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_workshop_health_cmd(
+    state: State<'_, AppState>,
+    launcher_up_to_date: Option<bool>,
+    latest_launcher_tag: Option<String>,
+    port_up_to_date: Option<bool>,
+    latest_port_tag: Option<String>,
+    vise_up_to_date: Option<bool>,
+) -> Result<WorkshopHealthSummary, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::build_and_persist_health_summary(
+            &cfg,
+            launcher_up_to_date,
+            latest_launcher_tag,
+            port_up_to_date,
+            latest_port_tag,
+            vise_up_to_date,
+        )
+    })
+    .await
+    .map_err(|e| format!("Health summary task failed: {e}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    github::cleanup_self_update_artifacts();
     let initial_cfg = config::load_config();
+    let _ = diagnostics::build_and_persist_health_summary(&initial_cfg, None, None, None, None, None);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                let game_running = state
+                    .game
+                    .lock()
+                    .map(|mut g| g.status().running)
+                    .unwrap_or(false);
+                let bg_active = state.bg_finalize_active.load(Ordering::SeqCst);
+                if game_running || bg_active {
+                    api.prevent_close();
+                    state.pending_close_exit.store(true, Ordering::SeqCst);
+                    let _ = window.hide();
+                    let still_running = state
+                        .game
+                        .lock()
+                        .map(|mut g| g.status().running)
+                        .unwrap_or(false);
+                    let still_bg = state.bg_finalize_active.load(Ordering::SeqCst);
+                    if !still_running && !still_bg {
+                        window.app_handle().exit(0);
+                    }
+                }
+            }
+        })
         .setup(|app| {
             #[cfg(windows)]
             if let Some(win) = app.get_webview_window("main") {
@@ -925,6 +1156,8 @@ pub fn run() {
             config: Mutex::new(initial_cfg),
             game: Arc::new(Mutex::new(RunningGame::default())),
             ru_dub: Arc::new(ru_dub::RuDubControl::default()),
+            bg_finalize_active: Arc::new(AtomicBool::new(false)),
+            pending_close_exit: Arc::new(AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
@@ -961,6 +1194,7 @@ pub fn run() {
             create_save_backup_cmd,
             restore_save_backup_cmd,
             install_100_save_cmd,
+            install_prologue_save_cmd,
             check_github_updates_cmd,
             install_github_release_cmd,
             launch_game_cmd,
@@ -981,6 +1215,14 @@ pub fn run() {
             uninstall_ru_dub_cmd,
             cancel_ru_dub_cmd,
             delete_ru_dub_backup_cmd,
+            open_folder_cmd,
+            get_upscaler_stack_status_cmd,
+            check_optiscaler_update_cmd,
+            install_optiscaler_cmd,
+            install_streamline_archives_cmd,
+            configure_optiscaler_cmd,
+            uninstall_optiscaler_cmd,
+            get_workshop_health_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RAGE Workshop");

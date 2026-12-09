@@ -19,7 +19,10 @@ use crate::config::resolve_workshop_root;
 use crate::models::{LauncherConfig, RuDubStatus, RuDubTargetFileStatus, TaskProgressEvent};
 use crate::runner::RunningGame;
 
-pub const RUSSIA_MOD_URL: &str = "https://files.slasher1337.ru/russiamod.zip";
+pub const RUSSIA_MOD_DOKPUB_URL: &str =
+    "https://getfile.dokpub.com/yandex/get/https://disk.yandex.ru/d/5zEgyPHbzqfRoA";
+pub const RUSSIA_MOD_MIRROR_URL: &str = "https://files.slasher1337.ru/russiamod.zip";
+pub const RUSSIA_MOD_URL: &str = RUSSIA_MOD_DOKPUB_URL;
 
 const BACKUP_MANIFEST_FILE: &str = "backup-manifest.json";
 const GAME_INSTALL_MARKER_FILE: &str = ".rage-workshop-ru-dub.json";
@@ -113,6 +116,8 @@ impl Drop for OwnedBusyGuard {
 #[serde(rename_all = "camelCase")]
 struct BackupFileRecord {
     file_name: String,
+    #[serde(default)]
+    rel_path: String,
     size_bytes: u64,
     sha256: String,
 }
@@ -309,6 +314,68 @@ fn regular_nonempty_size(path: &Path) -> Option<u64> {
     }
 }
 
+/// Resolves a game `.rpf` target anywhere inside `game_dir`:
+/// 1) Direct root (`<game_dir>/<rpf_name>`),
+/// 2) Standard `pack/<stem>/<rpf_name>` subfolder (`pack\story000\story000.rpf`, etc.),
+/// 3) Bounded case-insensitive search up to depth 4 (skipping backup/temp folders).
+fn resolve_game_rpf_path(game_dir: &Path, rpf_name: &str) -> Option<(PathBuf, String, u64)> {
+    if game_dir.as_os_str().is_empty() || !game_dir.is_dir() {
+        return None;
+    }
+    let root_candidate = game_dir.join(rpf_name);
+    if let Some(sz) = regular_nonempty_size(&root_candidate) {
+        return Some((root_candidate, rpf_name.to_string(), sz));
+    }
+
+    let stem = Path::new(rpf_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !stem.is_empty() {
+        let pack_candidate = game_dir.join("pack").join(stem).join(rpf_name);
+        if let Some(sz) = regular_nonempty_size(&pack_candidate) {
+            let rel = format!("pack/{stem}/{rpf_name}");
+            return Some((pack_candidate, rel, sz));
+        }
+    }
+
+    let walker = walkdir::WalkDir::new(game_dir)
+        .max_depth(4)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let lower = e.file_name().to_string_lossy().to_ascii_lowercase();
+                return !matches!(
+                    lower.as_str(),
+                    "_backup" | "backups" | "_work" | "_stage" | "_downloads" | "mods" | "cache"
+                );
+            }
+            true
+        });
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(rpf_name) {
+            let p = entry.path().to_path_buf();
+            if let Some(sz) = regular_nonempty_size(&p) {
+                let rel = p
+                    .strip_prefix(game_dir)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| rpf_name.to_string());
+                return Some((p, rel, sz));
+            }
+        }
+    }
+
+    None
+}
+
 fn read_verified_backup_manifest(backup_dir: &Path) -> (Option<BackupManifest>, bool) {
     let manifest_path = backup_dir.join(BACKUP_MANIFEST_FILE);
     let Ok(raw) = fs::read_to_string(&manifest_path) else {
@@ -394,10 +461,14 @@ pub fn get_ru_dub_status(cfg: &LauncherConfig, control: &RuDubControl) -> RuDubS
     let mut backup_total_bytes = 0u64;
 
     for stage in RU_DUB_STAGES {
-        let game_size = if game_dir_exists {
-            regular_nonempty_size(&game_path.join(stage.rpf_name)).unwrap_or(0)
+        let found = if game_dir_exists {
+            resolve_game_rpf_path(&game_path, stage.rpf_name)
         } else {
-            0
+            None
+        };
+        let (rel_path, game_size) = match found {
+            Some((_, rel, sz)) => (rel, sz),
+            None => (stage.rpf_name.to_string(), 0),
         };
         let exists_in_game = game_size > 0;
         if exists_in_game {
@@ -426,6 +497,7 @@ pub fn get_ru_dub_status(cfg: &LauncherConfig, control: &RuDubControl) -> RuDubS
         targets.push(RuDubTargetFileStatus {
             file_name: stage.rpf_name.to_string(),
             stage_name: stage.set_name.to_string(),
+            rel_path,
             exists_in_game,
             game_size_bytes: game_size,
             backed_up,
@@ -456,7 +528,9 @@ pub fn get_ru_dub_status(cfg: &LauncherConfig, control: &RuDubControl) -> RuDubS
     let (cached_archive_path, partial_archive_bytes) = find_cached_archive(cfg, &backup_dir);
 
     RuDubStatus {
-        download_url: RUSSIA_MOD_URL.to_string(),
+        download_url: RUSSIA_MOD_DOKPUB_URL.to_string(),
+        primary_url: RUSSIA_MOD_DOKPUB_URL.to_string(),
+        mirror_url: RUSSIA_MOD_MIRROR_URL.to_string(),
         game_dir: game_dir_str,
         game_dir_valid,
         game_drive_free_bytes,
@@ -493,19 +567,31 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
     })
 }
 
-fn validate_game_dir_targets(game_dir: &Path) -> Result<Vec<(StageDescriptor, u64)>, String> {
+struct ResolvedGameTarget {
+    stage: StageDescriptor,
+    full_path: PathBuf,
+    rel_path: String,
+    size_bytes: u64,
+}
+
+fn validate_game_dir_targets(game_dir: &Path) -> Result<Vec<ResolvedGameTarget>, String> {
     if game_dir.as_os_str().is_empty() || !game_dir.is_dir() {
         return Err("Папка GTA 6 не указана или не существует. Выберите папку игры в настройках.".into());
     }
     let mut found = Vec::new();
     for &stage in RU_DUB_STAGES {
-        if let Some(sz) = regular_nonempty_size(&game_dir.join(stage.rpf_name)) {
-            found.push((stage, sz));
+        if let Some((full_path, rel_path, size_bytes)) = resolve_game_rpf_path(game_dir, stage.rpf_name) {
+            found.push(ResolvedGameTarget {
+                stage,
+                full_path,
+                rel_path,
+                size_bytes,
+            });
         }
     }
     if found.is_empty() {
         return Err(format!(
-            "В папке {} не найден ни один целевой .rpf файл (data.rpf, audio.rpf и др.).",
+            "В папке {} не найден ни один целевой .rpf файл (data.rpf, audio.rpf, pack/story000/*.rpf и др.).",
             game_dir.display()
         ));
     }
@@ -617,10 +703,10 @@ fn backup_game_files_inner(
         )
     })?;
 
-    let total_required: u64 = targets.iter().map(|(_, sz)| *sz).sum();
+    let total_required: u64 = targets.iter().map(|t| t.size_bytes).sum();
     let already_present_backup_bytes: u64 = targets
         .iter()
-        .filter_map(|(st, _)| regular_nonempty_size(&backup_dir.join(st.rpf_name)))
+        .filter_map(|t| regular_nonempty_size(&backup_dir.join(t.stage.rpf_name)))
         .sum();
     let free_bytes = free_disk_bytes(&backup_dir);
     if free_bytes > 0
@@ -652,20 +738,20 @@ fn backup_game_files_inner(
     let mut records = Vec::with_capacity(targets.len());
     let mut completed_bytes = 0u64;
 
-    for (stage, size) in &targets {
+    for target in &targets {
         if control.cancel.load(Ordering::SeqCst) {
             return Err("Операция отменена пользователем.".into());
         }
-        let src = game_dir.join(stage.rpf_name);
-        let tmp_dst = backup_dir.join(format!("{}.tmp", stage.rpf_name));
-        let final_dst = backup_dir.join(stage.rpf_name);
+        let src = &target.full_path;
+        let tmp_dst = backup_dir.join(format!("{}.tmp", target.stage.rpf_name));
+        let final_dst = backup_dir.join(target.stage.rpf_name);
         let _ = fs::remove_file(&tmp_dst);
 
-        let file_name = stage.rpf_name;
+        let file_name = target.stage.rpf_name;
         let res = stream_copy_with_sha256(
-            &src,
+            src,
             &tmp_dst,
-            *size,
+            target.size_bytes,
             &control.cancel,
             &mut |file_copied, speed_mb| {
                 let total_copied = completed_bytes.saturating_add(file_copied);
@@ -709,7 +795,8 @@ fn backup_game_files_inner(
 
         completed_bytes = completed_bytes.saturating_add(copied);
         records.push(BackupFileRecord {
-            file_name: stage.rpf_name.to_string(),
+            file_name: target.stage.rpf_name.to_string(),
+            rel_path: target.rel_path.clone(),
             size_bytes: copied,
             sha256,
         });
@@ -858,7 +945,7 @@ fn validate_zip_has_ru_dub_contents(zip_path: &Path, game_dir: &Path) -> Result<
     }
 
     let has_any_stage = RU_DUB_STAGES.iter().any(|st| {
-        let in_game = regular_nonempty_size(&game_dir.join(st.rpf_name)).is_some();
+        let in_game = resolve_game_rpf_path(game_dir, st.rpf_name).is_some();
         if !in_game {
             return false;
         }
@@ -906,7 +993,7 @@ pub fn extract_ru_dub_zip(
     let needed_stages: Vec<StageDescriptor> = RU_DUB_STAGES
         .iter()
         .copied()
-        .filter(|st| regular_nonempty_size(&game_dir.join(st.rpf_name)).is_some())
+        .filter(|st| resolve_game_rpf_path(game_dir, st.rpf_name).is_some())
         .collect();
     if needed_stages.is_empty() {
         return Err("В папке игры не найден ни один целевой .rpf файл.".into());
@@ -1135,7 +1222,7 @@ fn validate_local_pack_dir(pack_dir: &Path, game_dir: &Path) -> Result<Vec<Stage
         .iter()
         .copied()
         .filter(|st| {
-            regular_nonempty_size(&game_dir.join(st.rpf_name)).is_some()
+            resolve_game_rpf_path(game_dir, st.rpf_name).is_some()
                 && regular_nonempty_size(
                     &pack_dir
                         .join(st.sub_dir)
@@ -1164,10 +1251,12 @@ fn parse_total_from_content_range(val: &str) -> Option<u64> {
     total_part.trim().parse::<u64>().ok()
 }
 
-async fn download_russiamod_zip(
+async fn download_russiamod_zip_from_url(
     app: Option<&AppHandle>,
     control: &RuDubControl,
     download_dir: &Path,
+    url: &str,
+    source_label: &str,
     task_id: &str,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(download_dir).map_err(|e| {
@@ -1179,9 +1268,17 @@ async fn download_russiamod_zip(
 
     let final_path = download_dir.join(ARCHIVE_FILE_NAME);
     let part_path = download_dir.join(ARCHIVE_PART_NAME);
+    let meta_url_path = download_dir.join("russiamod.source_url");
+
+    // Do not mix partial .part bytes from two different mirrors/servers
+    let prev_url = fs::read_to_string(&meta_url_path).unwrap_or_default();
+    if !prev_url.trim().is_empty() && prev_url.trim() != url {
+        let _ = fs::remove_file(&part_path);
+    }
+    let _ = fs::write(&meta_url_path, url);
 
     let client = reqwest::Client::builder()
-        .user_agent("RAGE-Workshop/1.2")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RAGE-Workshop/1.3")
         .connect_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("Ошибка инициализации HTTP-клиента: {e}"))?;
@@ -1193,23 +1290,23 @@ async fn download_russiamod_zip(
         .unwrap_or(0);
 
     let mut resp = {
-        let mut req = client.get(RUSSIA_MOD_URL);
+        let mut req = client.get(url);
         if existing_len > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
         }
         req.send()
             .await
-            .map_err(|e| format!("Не удалось подключиться к {RUSSIA_MOD_URL}: {e}"))?
+            .map_err(|e| format!("Не удалось подключиться к {source_label} ({url}): {e}"))?
     };
 
     if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
         let _ = fs::remove_file(&part_path);
         existing_len = 0;
         resp = client
-            .get(RUSSIA_MOD_URL)
+            .get(url)
             .send()
             .await
-            .map_err(|e| format!("Повторный запрос загрузки не удался: {e}"))?;
+            .map_err(|e| format!("Повторный запрос загрузки ({source_label}) не удался: {e}"))?;
     }
 
     if !resp.status().is_success() {
@@ -1222,15 +1319,14 @@ async fn download_russiamod_zip(
             _ => String::new(),
         };
         if status_code == 530 || snippet.to_ascii_lowercase().contains("error code: 1033") {
-            return Err(
-                "Сервер files.slasher1337.ru временно недоступен (Cloudflare 530 / 1033). Выберите локальный архив (.zip) или распакованную папку с озвучкой."
-                    .into(),
-            );
+            return Err(format!(
+                "Сервер {source_label} временно недоступен (Cloudflare 530 / 1033)."
+            ));
         }
         return Err(if snippet.is_empty() {
-            format!("Ошибка загрузки архива: сервер вернул HTTP {status_code}.")
+            format!("Ошибка загрузки архива ({source_label}): сервер вернул HTTP {status_code}.")
         } else {
-            format!("Ошибка загрузки архива: HTTP {status_code} — {snippet}")
+            format!("Ошибка загрузки архива ({source_label}): HTTP {status_code} — {snippet}")
         });
     }
 
@@ -1372,7 +1468,57 @@ async fn download_russiamod_zip(
         None,
     );
 
+    let _ = fs::remove_file(&meta_url_path);
     Ok(final_path)
+}
+
+async fn download_russiamod_zip(
+    app: Option<&AppHandle>,
+    control: &RuDubControl,
+    download_dir: &Path,
+    preferred_source: &str,
+    task_id: &str,
+) -> Result<(PathBuf, String), String> {
+    let urls: [(&str, &str); 2] =
+        if preferred_source == "download_mirror" || preferred_source == "download_server2" {
+            [
+                (RUSSIA_MOD_MIRROR_URL, "Server 2"),
+                (RUSSIA_MOD_DOKPUB_URL, "Server 1"),
+            ]
+        } else {
+            [
+                (RUSSIA_MOD_DOKPUB_URL, "Server 1"),
+                (RUSSIA_MOD_MIRROR_URL, "Server 2"),
+            ]
+        };
+
+    let mut last_err = String::new();
+    for (idx, (url, label)) in urls.iter().enumerate() {
+        match download_russiamod_zip_from_url(app, control, download_dir, url, label, task_id).await {
+            Ok(p) => return Ok((p, (*url).to_string())),
+            Err(err) => {
+                if control.cancel.load(Ordering::SeqCst) {
+                    return Err(err);
+                }
+                last_err = err;
+                if idx + 1 < urls.len() {
+                    emit_task_step(
+                        app,
+                        task_id,
+                        "downloading",
+                        2.0,
+                        format!("{label} недоступен — пробуем запасное зеркало {}...", urls[idx + 1].1),
+                        None,
+                        false,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    Err(format!(
+        "{last_err} Попробуйте выбрать локальный архив (.zip) или распакованную папку с озвучкой."
+    ))
 }
 
 fn spawn_pipe_tail_thread<R: Read + Send + 'static>(pipe: R) -> thread::JoinHandle<Vec<String>> {
@@ -1570,8 +1716,14 @@ fn run_patch_stages(
         if control.cancel.load(Ordering::SeqCst) {
             return Err("Установка озвучки отменена пользователем.".into());
         }
-        let game_rpf = game_dir.join(stage.rpf_name);
-        let orig_size = regular_nonempty_size(&game_rpf).unwrap_or(1);
+        let (game_rpf, _, orig_size) = resolve_game_rpf_path(game_dir, stage.rpf_name).ok_or_else(|| {
+            format!(
+                "Целевой файл {} не найден в папке игры {} (и подпапках pack/).",
+                stage.rpf_name,
+                game_dir.display()
+            )
+        })?;
+        let rpf_parent_dir = game_rpf.parent().unwrap_or(game_dir);
         let data_dir = pack_dir.join(stage.sub_dir);
         let staged_rpf = stage_dir.join(stage.rpf_name);
         let _ = fs::remove_file(&staged_rpf);
@@ -1597,7 +1749,7 @@ fn run_patch_stages(
         let mut cmd = Command::new(&patcher_exe);
         cmd.args([
             "--game",
-            &game_dir.to_string_lossy(),
+            &rpf_parent_dir.to_string_lossy(),
             "--output",
             &stage_dir.to_string_lossy(),
             "--data",
@@ -1724,7 +1876,7 @@ fn run_patch_stages(
         let maybe_sha = move_or_copy_file_into_game(
             &staged_rpf,
             &game_rpf,
-            game_dir,
+            rpf_parent_dir,
             has_valid_backup,
             true,
             None,
@@ -1760,7 +1912,13 @@ pub async fn install_ru_dub(
     let _guard = OwnedBusyGuard::acquire(Arc::clone(&control))?;
 
     let mode = source_mode.trim().to_ascii_lowercase();
-    if mode != "download" && mode != "local_zip" && mode != "local_dir" {
+    if mode != "download"
+        && mode != "download_server1"
+        && mode != "download_server2"
+        && mode != "download_mirror"
+        && mode != "local_zip"
+        && mode != "local_dir"
+    {
         return Err(format!("Неизвестный режим источника озвучки: {source_mode}"));
     }
 
@@ -1831,8 +1989,9 @@ pub async fn install_ru_dub(
     let (_, has_valid_backup) = read_verified_backup_manifest(&backup_dir);
 
     let mut downloaded_archive_to_clean: Option<PathBuf> = None;
+    let mut download_used_url: Option<String> = None;
     let zip_to_extract: Option<PathBuf> = match mode.as_str() {
-        "download" => {
+        "download" | "download_server1" | "download_server2" | "download_mirror" => {
             let (existing_cached, _) = find_cached_archive(cfg, &backup_dir);
             let usable_cached = existing_cached.filter(|p| {
                 validate_zip_has_ru_dub_contents(p, &game_dir).is_ok()
@@ -1848,6 +2007,13 @@ pub async fn install_ru_dub(
                     false,
                     None,
                 );
+                download_used_url = Some(
+                    if mode == "download_mirror" || mode == "download_server2" {
+                        RUSSIA_MOD_MIRROR_URL.to_string()
+                    } else {
+                        RUSSIA_MOD_DOKPUB_URL.to_string()
+                    },
+                );
                 cached
             } else {
                 let dl_dir = resolve_download_dir(&backup_dir);
@@ -1855,8 +2021,11 @@ pub async fn install_ru_dub(
                 if stale.exists() {
                     let _ = fs::remove_file(&stale);
                 }
-                match download_russiamod_zip(app, &control, &dl_dir, task_id).await {
-                    Ok(p) => p,
+                match download_russiamod_zip(app, &control, &dl_dir, &mode, task_id).await {
+                    Ok((p, used_url)) => {
+                        download_used_url = Some(used_url);
+                        p
+                    }
                     Err(err) => {
                         emit_task_step(
                             app,
@@ -1928,7 +2097,9 @@ pub async fn install_ru_dub(
         let (installed_files, sha256_by_file) = patch_res?;
 
         let source_used = match mode_clone.as_str() {
-            "download" => RUSSIA_MOD_URL.to_string(),
+            "download" | "download_mirror" => download_used_url
+                .clone()
+                .unwrap_or_else(|| RUSSIA_MOD_DOKPUB_URL.to_string()),
             _ => local_clone,
         };
         let marker = InstallStateMarker {
@@ -2025,7 +2196,17 @@ fn uninstall_ru_dub_inner(
             return Err("Восстановление отменено пользователем.".into());
         }
         let src_backup = backup_dir.join(&rec.file_name);
-        let dst_game = game_dir.join(&rec.file_name);
+        let dst_game = if !rec.rel_path.trim().is_empty() {
+            game_dir.join(&rec.rel_path)
+        } else if let Some((existing_path, _, _)) = resolve_game_rpf_path(&game_dir, &rec.file_name) {
+            existing_path
+        } else {
+            game_dir.join(&rec.file_name)
+        };
+        if let Some(parent) = dst_game.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let dst_parent = dst_game.parent().unwrap_or(&game_dir);
         let base_pct = if total_restore_bytes > 0 {
             (restored_bytes as f64 / total_restore_bytes as f64) * 98.0
         } else {
@@ -2035,7 +2216,7 @@ fn uninstall_ru_dub_inner(
         move_or_copy_file_into_game(
             &src_backup,
             &dst_game,
-            &game_dir,
+            dst_parent,
             true,
             false,
             Some(&rec.sha256),
@@ -2424,5 +2605,42 @@ mod tests {
         );
         let work4 = tmp.path().join("work4");
         assert!(extract_ru_dub_zip(&no_patches_zip, &game_dir, &work4, &cancel, None, "z4").is_err());
+    }
+
+    #[test]
+    fn resolves_backup_and_restores_nested_pack_rpf_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game_dir = tmp.path().join("game");
+        let backup_dir = tmp.path().join("backup");
+        fs::create_dir_all(game_dir.join("pack").join("story000")).unwrap();
+        fs::create_dir_all(game_dir.join("pack").join("story000_restofworld")).unwrap();
+        fs::create_dir_all(game_dir.join("pack").join("shared_minigame000")).unwrap();
+
+        let orig_data = b"ROOT_DATA_RPF";
+        let orig_story = b"PACK_STORY000_RPF";
+        let orig_row = b"PACK_RESTOFWORLD_RPF";
+        let orig_mini = b"PACK_MINIGAME000_RPF";
+        fs::write(game_dir.join("data.rpf"), orig_data).unwrap();
+        fs::write(game_dir.join("pack/story000/story000.rpf"), orig_story).unwrap();
+        fs::write(game_dir.join("pack/story000_restofworld/story000_restofworld.rpf"), orig_row).unwrap();
+        fs::write(game_dir.join("pack/shared_minigame000/shared_minigame000.rpf"), orig_mini).unwrap();
+
+        let cfg = make_test_cfg(&game_dir, &backup_dir);
+        let control = Arc::new(RuDubControl::default());
+        let game = Arc::new(Mutex::new(RunningGame::default()));
+
+        let status = get_ru_dub_status(&cfg, &control);
+        assert!(status.game_dir_valid);
+        let found_count = status.targets.iter().filter(|t| t.exists_in_game).count();
+        assert_eq!(found_count, 4);
+        let st_story = status.targets.iter().find(|t| t.file_name == "story000.rpf").unwrap();
+        assert_eq!(st_story.rel_path, "pack/story000/story000.rpf");
+
+        let backed = backup_game_files(None, Arc::clone(&control), Arc::clone(&game), &cfg, "b_pack").unwrap();
+        assert!(backed.has_backup);
+
+        fs::write(game_dir.join("pack/story000/story000.rpf"), b"MODDED").unwrap();
+        uninstall_ru_dub(None, Arc::clone(&control), Arc::clone(&game), &cfg, "u_pack").unwrap();
+        assert_eq!(fs::read(game_dir.join("pack/story000/story000.rpf")).unwrap(), orig_story);
     }
 }

@@ -14,6 +14,7 @@ import type {
   TaskProgressEvent,
   ThemeMode,
   ToastItem,
+  WorkshopHealthSummary,
 } from './types';
 import { api, newTaskId } from './lib/api';
 import { adjustBudgetForConsole, applyPresetToOptions } from './lib/presets';
@@ -67,7 +68,9 @@ export const App: React.FC = () => {
   const [modProgress, setModProgress] = useState<TaskProgressEvent | null>(null);
   const [viseProgress, setViseProgress] = useState<TaskProgressEvent | null>(null);
   const [ruDubProgress, setRuDubProgress] = useState<TaskProgressEvent | null>(null);
+  const [optiscalerProgress, setOptiscalerProgress] = useState<TaskProgressEvent | null>(null);
   const [saveProgress, setSaveProgress] = useState<TaskProgressEvent | null>(null);
+  const [workshopHealth, setWorkshopHealth] = useState<WorkshopHealthSummary | null>(null);
 
   const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -102,7 +105,31 @@ export const App: React.FC = () => {
     root.lang = config.language;
   }, [config]);
 
-  const refreshDiskStatus = useCallback(async () => {
+  const refreshWorkshopHealth = useCallback(
+    async (ghOverride?: GithubCheckResponse | null) => {
+      try {
+        const gh = ghOverride !== undefined ? ghOverride : githubCheck;
+        const summary = await api.getWorkshopHealth(
+          gh && gh.reachable
+            ? {
+                launcherUpToDate: !gh.launcherUpdateAvailable,
+                latestLauncherTag: gh.latestRelease?.tagName ?? null,
+                portUpToDate: !gh.hasUpdate,
+                latestPortTag: gh.latestRelease?.tagName ?? null,
+              }
+            : undefined
+        );
+        setWorkshopHealth(summary);
+      } catch {
+        // non-fatal
+      }
+    },
+    [githubCheck]
+  );
+
+  const refreshDiskTimerRef = useRef<number | null>(null);
+
+  const refreshDiskStatusNow = useCallback(async () => {
     try {
       const [disk, cache, pr] = await Promise.all([
         api.getPortsDiskStatus(),
@@ -112,10 +139,21 @@ export const App: React.FC = () => {
       setPortsDisk(disk);
       setCacheStatus(cache);
       setPresets(pr);
+      void refreshWorkshopHealth();
     } catch {
       // non-fatal
     }
-  }, []);
+  }, [refreshWorkshopHealth]);
+
+  const refreshDiskStatus = useCallback(() => {
+    if (refreshDiskTimerRef.current !== null) {
+      window.clearTimeout(refreshDiskTimerRef.current);
+    }
+    refreshDiskTimerRef.current = window.setTimeout(() => {
+      refreshDiskTimerRef.current = null;
+      void refreshDiskStatusNow();
+    }, 300);
+  }, [refreshDiskStatusNow]);
 
   const loadDiagnostics = useCallback(async () => {
     setDiagLoading(true);
@@ -135,6 +173,7 @@ export const App: React.FC = () => {
       try {
         const res = await api.checkGithubUpdates(repoOverride, channelOverride);
         setGithubCheck(res);
+        void refreshWorkshopHealth(res);
       } catch (err) {
         notify('error', String(err));
       } finally {
@@ -208,6 +247,7 @@ export const App: React.FC = () => {
         if (ev.taskId.startsWith('mod-')) setModProgress(ev);
         if (ev.taskId.startsWith('vise-')) setViseProgress(ev);
         if (ev.taskId.startsWith('rudub-')) setRuDubProgress(ev);
+        if (ev.taskId.startsWith('opti-')) setOptiscalerProgress(ev);
         if (ev.taskId.startsWith('save-')) setSaveProgress(ev);
       });
       const u2 = await api.onGameLog((line) => {
@@ -264,7 +304,7 @@ export const App: React.FC = () => {
               if (saved.onboardingCompleted) {
                 setShowWizard(false);
               }
-              await refreshDiskStatus();
+              refreshDiskStatus();
             }
           } catch (err) {
             notify('error', String(err));
@@ -664,6 +704,7 @@ export const App: React.FC = () => {
               githubCheck={githubCheck}
               ghLoading={ghLoading}
               installingPortId={installingPortId}
+              workshopHealth={workshopHealth}
               globalTask={globalTask}
               compileProgress={compileProgress}
               activeTab={activeTab}
@@ -691,8 +732,10 @@ export const App: React.FC = () => {
                   installProgress={modProgress}
                   viseProgress={viseProgress}
                   ruDubProgress={ruDubProgress}
+                  optiscalerProgress={optiscalerProgress}
                   gameRunning={processStatus.running}
                   onUpdateConfig={persistConfig}
+                  onRefreshHealth={() => void refreshWorkshopHealth()}
                   onNotify={notify}
                 />
               )}

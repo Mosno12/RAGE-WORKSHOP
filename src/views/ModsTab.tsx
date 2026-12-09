@@ -6,6 +6,7 @@ import type {
   RuDubStatus,
   RuDubTargetFileStatus,
   TaskProgressEvent,
+  UpscalerStackStatus,
   ViseStatus,
 } from '../types';
 import { api, formatBytes, formatDate, newTaskId } from '../lib/api';
@@ -20,8 +21,10 @@ interface ModsTabProps {
   installProgress: TaskProgressEvent | null;
   viseProgress: TaskProgressEvent | null;
   ruDubProgress: TaskProgressEvent | null;
+  optiscalerProgress: TaskProgressEvent | null;
   gameRunning: boolean;
   onUpdateConfig: (next: LauncherConfig) => Promise<void>;
+  onRefreshHealth?: () => void;
   onNotify: (kind: 'info' | 'success' | 'warning' | 'error', msg: string) => void;
 }
 
@@ -73,8 +76,10 @@ export const ModsTab: React.FC<ModsTabProps> = ({
   installProgress,
   viseProgress,
   ruDubProgress,
+  optiscalerProgress,
   gameRunning,
   onUpdateConfig,
+  onRefreshHealth,
   onNotify,
 }) => {
   const [mods, setMods] = useState<ModEntry[]>([]);
@@ -100,6 +105,15 @@ export const ModsTab: React.FC<ModsTabProps> = ({
   const [confirmDeleteRuDubBackup, setConfirmDeleteRuDubBackup] = useState(false);
   const ruDubAutoBackupTouchedRef = useRef(false);
 
+  // OptiScaler + Streamline + XeFG state
+  const [upscalerStack, setUpscalerStack] = useState<UpscalerStackStatus | null>(null);
+  const [optiBusy, setOptiBusy] = useState(false);
+  const [optiMode, setOptiMode] = useState<string>('dlss_xefg_2x');
+  const [optiShortcutKey, setOptiShortcutKey] = useState<string>('0x2D');
+  const [confirmUninstallOpti, setConfirmUninstallOpti] = useState(false);
+  const [optiCheckingUpdate, setOptiCheckingUpdate] = useState(false);
+  const [showRuDubServerModal, setShowRuDubServerModal] = useState(false);
+
   const applyRuDubStatus = useCallback((status: RuDubStatus) => {
     setRuDubStatus(status);
     if (!ruDubAutoBackupTouchedRef.current) {
@@ -116,14 +130,31 @@ export const ModsTab: React.FC<ModsTabProps> = ({
     }
   }, [applyRuDubStatus]);
 
+  const applyUpscalerStatus = useCallback((st: UpscalerStackStatus) => {
+    setUpscalerStack(st);
+    if (st.shortcutKey) setOptiShortcutKey(st.shortcutKey);
+    if (st.fgOutput === 'xefg') {
+      if (st.xefgInterpolation === '2') setOptiMode('dlss_xefg_3x');
+      else if (st.xefgInterpolation === '3') setOptiMode('dlss_xefg_4x');
+      else setOptiMode('dlss_xefg_2x');
+    } else if (st.fgOutput === 'fsrfg') {
+      setOptiMode('dlss_fsrfg');
+    } else if (st.fgInput === 'nukems') {
+      setOptiMode('dlss_nukems');
+    } else if (st.optiscalerInstalled && st.fgOutput === 'nofg') {
+      setOptiMode('upscaler_only');
+    }
+  }, []);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [list, dir, vise, ruDub] = await Promise.all([
+      const [list, dir, vise, ruDub, upStack] = await Promise.all([
         api.listMods(),
         api.getModsDir(),
         api.getViseStatus(),
         api.getRuDubStatus().catch(() => null),
+        api.getUpscalerStackStatus().catch(() => null),
       ]);
       setMods(list);
       setModsDir(dir);
@@ -131,6 +162,15 @@ export const ModsTab: React.FC<ModsTabProps> = ({
       if (ruDub) {
         applyRuDubStatus(ruDub);
       }
+      if (upStack) {
+        applyUpscalerStatus(upStack);
+        // Non-blocking background update check so mods UI loads instantaneously
+        void api
+          .checkOptiScalerUpdate()
+          .then((checked) => applyUpscalerStatus(checked))
+          .catch(() => undefined);
+      }
+      onRefreshHealth?.();
       setSelectedId((prev) => {
         if (prev && list.some((m) => m.id === prev)) return prev;
         return list[0]?.id ?? null;
@@ -140,7 +180,7 @@ export const ModsTab: React.FC<ModsTabProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [applyRuDubStatus, onNotify]);
+  }, [applyRuDubStatus, applyUpscalerStatus, onNotify, onRefreshHealth]);
 
   useEffect(() => {
     void loadAll();
@@ -245,8 +285,9 @@ export const ModsTab: React.FC<ModsTabProps> = ({
   };
 
   const handleInstallRuDub = async (
-    sourceMode: 'download' | 'local_zip' | 'local_dir'
+    sourceMode: 'download' | 'download_server1' | 'download_server2' | 'local_zip' | 'local_dir'
   ) => {
+    setShowRuDubServerModal(false);
     let localPath: string | null = null;
     if (sourceMode === 'local_zip') {
       localPath = await api.pickFile(
@@ -434,6 +475,163 @@ export const ModsTab: React.FC<ModsTabProps> = ({
     }
   };
 
+  const handleInstallOptiScaler = async (fromLocal: boolean) => {
+    let localSource: string | null = null;
+    if (fromLocal) {
+      localSource = await api.pickFile(
+        lang === 'ru'
+          ? 'Выберите архив OptiScaler (.7z / .zip)'
+          : 'Select OptiScaler archive (.7z / .zip)',
+        [{ name: 'OptiScaler (.7z, .zip)', extensions: ['7z', 'zip'] }]
+      );
+      if (!localSource) return;
+    }
+    setOptiBusy(true);
+    try {
+      const updated = await api.installOptiScaler({
+        localSource,
+        mode: optiMode,
+        shortcutKey: optiShortcutKey,
+        taskId: newTaskId('opti'),
+      });
+      applyUpscalerStatus(updated);
+      onRefreshHealth?.();
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? `OptiScaler + Intel XeFG установлен (${updated.optiscalerVersion ?? 'dxgi.dll'})!`
+          : `OptiScaler + Intel XeFG installed (${updated.optiscalerVersion ?? 'dxgi.dll'})!`
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setOptiBusy(false);
+    }
+  };
+
+  const handleImportStreamlineArchives = async (presetPaths?: string[]) => {
+    let paths = presetPaths;
+    if (!paths || paths.length === 0) {
+      const picked = await api.pickFile(
+        lang === 'ru'
+          ? 'Выберите ZIP Streamline SDK / nvngx_dlss / nvngx_dlssg'
+          : 'Select Streamline SDK / nvngx_dlss / nvngx_dlssg ZIP',
+        [{ name: 'ZIP archives (.zip)', extensions: ['zip'] }]
+      );
+      if (!picked) return;
+      paths = [picked];
+    }
+    setOptiBusy(true);
+    try {
+      const updated = await api.installStreamlineArchives(paths);
+      applyUpscalerStatus(updated);
+      onRefreshHealth?.();
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? `DLL скопированы в streamline\\ (${updated.streamlineDllCount} шт.) и синхронизированы`
+          : `Copied ${updated.streamlineDllCount} DLL(s) to streamline\\ and synced`
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setOptiBusy(false);
+    }
+  };
+
+  const handleOneClickDownloadsStack = async () => {
+    const detected = upscalerStack?.detectedArchives ?? [];
+    if (detected.length === 0) return;
+    setOptiBusy(true);
+    try {
+      const optiArch = detected.find((a) => a.kind === 'optiscaler');
+      const slPaths = detected.filter((a) => a.kind !== 'optiscaler').map((a) => a.path);
+      let latest: UpscalerStackStatus | null = null;
+      if (slPaths.length > 0) {
+        latest = await api.installStreamlineArchives(slPaths);
+      }
+      latest = await api.installOptiScaler({
+        localSource: optiArch ? optiArch.path : null,
+        mode: optiMode,
+        shortcutKey: optiShortcutKey,
+        taskId: newTaskId('opti'),
+      });
+      if (latest) {
+        applyUpscalerStatus(latest);
+      }
+      onRefreshHealth?.();
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? 'Стек OptiScaler + Streamline + DLSS/DLSS-G + XeFG полностью установлен и настроен!'
+          : 'OptiScaler + Streamline + DLSS/DLSS-G + XeFG stack installed and configured!'
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setOptiBusy(false);
+    }
+  };
+
+  const handleApplyOptiConfig = async (nextMode = optiMode, nextKey = optiShortcutKey) => {
+    setOptiBusy(true);
+    try {
+      const updated = await api.configureOptiScaler(nextMode, nextKey);
+      applyUpscalerStatus(updated);
+      onRefreshHealth?.();
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? 'OptiScaler.ini обновлён под DLSS (Streamline) + Intel XeFG'
+          : 'OptiScaler.ini updated for DLSS (Streamline) + Intel XeFG'
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setOptiBusy(false);
+    }
+  };
+
+  const handleUninstallOptiScaler = async () => {
+    setOptiBusy(true);
+    try {
+      const updated = await api.uninstallOptiScaler();
+      setConfirmUninstallOpti(false);
+      applyUpscalerStatus(updated);
+      onRefreshHealth?.();
+      onNotify(
+        'info',
+        lang === 'ru' ? 'OptiScaler удалён из bin/' : 'OptiScaler removed from bin/'
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setOptiBusy(false);
+    }
+  };
+
+  const handleCheckOptiUpdate = async () => {
+    setOptiCheckingUpdate(true);
+    try {
+      const checked = await api.checkOptiScalerUpdate();
+      applyUpscalerStatus(checked);
+      onNotify(
+        checked.optiscalerUpdateAvailable ? 'info' : 'success',
+        checked.optiscalerUpdateAvailable
+          ? lang === 'ru'
+            ? `Доступно обновление OptiScaler: ${checked.optiscalerLatestVersion}`
+            : `OptiScaler update available: ${checked.optiscalerLatestVersion}`
+          : lang === 'ru'
+            ? 'У вас установлена актуальная версия OptiScaler'
+            : 'OptiScaler is up to date'
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setOptiCheckingUpdate(false);
+    }
+  };
+
   const viseHasUpdate =
     viseStatus?.installed &&
     viseStatus.latestVersion &&
@@ -446,7 +644,9 @@ export const ModsTab: React.FC<ModsTabProps> = ({
     Boolean(ruDubProgress && !ruDubProgress.done);
 
   const renderRuDubTargetTooltip = (target: RuDubTargetFileStatus): string => {
-    const parts: string[] = [`${target.fileName} (${target.stageName})`];
+    const parts: string[] = [
+      `${target.relPath || target.fileName} (${target.stageName})`,
+    ];
     parts.push(
       target.existsInGame
         ? `${lang === 'ru' ? 'В игре' : 'In game'}: ${formatGbOrBytes(target.gameSizeBytes, lang)}`
@@ -474,136 +674,337 @@ export const ModsTab: React.FC<ModsTabProps> = ({
   };
 
   return (
-    <div className="animate-panel-enter flex flex-col gap-4">
-      {/* Featured Card: VISE (VI Script Extender — letilav0/VISE) */}
-      <div className="bg-surface-container-lowest border border-secondary/45 rounded-xl p-5 flex flex-col gap-3.5 shadow-xs">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex items-start gap-3 min-w-0">
-            <span className="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-secondary text-on-secondary shrink-0">
-              <Icon name="deployed_code" size={22} filled />
+    <div className="animate-panel-enter flex flex-col gap-3">
+      {/* Compact Card: OptiScaler + Streamline + DLSS + Intel XeFG */}
+      <div className="bg-surface-container-lowest border border-primary/40 rounded-xl p-3.5 flex flex-col gap-2.5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-primary text-on-primary shrink-0">
+              <Icon name="auto_fix_high" size={18} filled />
             </span>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-headline text-base font-bold text-on-surface">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h2 className="font-headline text-sm font-bold text-on-surface">
+                  OptiScaler + Streamline + DLSS + XeFG
+                </h2>
+                {upscalerStack?.optiscalerInstalled ? (
+                  <span className="px-2 py-0.5 rounded-full bg-success-container text-on-success-container font-mono text-[10px] font-semibold">
+                    {upscalerStack.optiscalerVersion ? `v${upscalerStack.optiscalerVersion}` : '✓'}
+                    {!upscalerStack.optiscalerUpdateAvailable &&
+                      upscalerStack.optiscalerLatestVersion &&
+                      (lang === 'ru' ? ' • Актуальна' : ' • Latest')}
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full bg-surface-container border border-outline-variant text-on-surface-variant text-[10px] font-semibold">
+                    {lang === 'ru' ? 'Не установлен' : 'Not installed'}
+                  </span>
+                )}
+                {upscalerStack?.optiscalerInstalled && upscalerStack.optiscalerStandby && (
+                  <Tooltip
+                    text={
+                      lang === 'ru'
+                        ? 'Автоматически включается только при запуске с OptiScaler-пресетом (или выбором режима OptiScaler в Конфигах). На обычном DLSS/FSR/Stock не запускается.'
+                        : 'Activates automatically ONLY when launching an OptiScaler preset (or explicit OptiScaler mode in Configs).'
+                    }
+                  >
+                    <span className="px-2 py-0.5 rounded-full bg-surface-container border border-outline-variant text-on-surface-variant text-[10px] font-semibold">
+                      {lang === 'ru' ? 'В ожидании (по пресету)' : 'Standby (per preset)'}
+                    </span>
+                  </Tooltip>
+                )}
+                {upscalerStack?.xefgReady && (
+                  <span className="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-mono text-[10px] font-semibold">
+                    XeFG {upscalerStack.xefgVersion ?? '✓'}
+                  </span>
+                )}
+                <span
+                  className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold ${
+                    upscalerStack?.streamlineReady
+                      ? 'bg-success-container/75 text-on-success-container'
+                      : 'bg-warning-container/80 text-on-warning-container'
+                  }`}
+                >
+                  SL {upscalerStack?.streamlineDllCount ?? 0} DLL
+                  {upscalerStack?.dlssVersion ? ` • DLSS ${upscalerStack.dlssVersion}` : ''}
+                </span>
+              </div>
+              <p className="text-[11px] text-on-surface-variant mt-0.5 truncate">
+                {lang === 'ru'
+                  ? 'Запускается только с пресетами OptiScaler (оверлей: Insert). Режимы настраиваются во вкладке Конфиги.'
+                  : 'Loads only with OptiScaler presets (overlay: Insert). Configure modes in the Configs tab.'}
+              </p>
+            </div>
+          </div>
+
+          {upscalerStack?.binDir && (
+            <button
+              type="button"
+              onClick={() => void handleOpenFolder(upscalerStack.binDir)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-semibold text-on-surface hover:bg-surface-container shrink-0"
+            >
+              <Icon name="folder_open" size={15} />
+              <span>bin/</span>
+            </button>
+          )}
+        </div>
+
+        {/* Detected Downloads Auto-Setup Bar (deduplicated) */}
+        {upscalerStack && upscalerStack.detectedArchives.length > 0 && (
+          <div className="px-3 py-2 rounded-lg bg-secondary-container/40 border border-secondary/35 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <Icon name="inventory_2" size={15} className="text-secondary shrink-0" />
+              <span className="font-semibold text-on-surface">
+                {lang === 'ru' ? 'Найдено в Загрузках:' : 'Downloads:'}
+              </span>
+              {upscalerStack.detectedArchives.map((arch) => (
+                <span
+                  key={arch.path}
+                  className="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant font-mono text-[10px] text-on-surface"
+                  title={arch.path}
+                >
+                  {arch.fileName}
+                </span>
+              ))}
+            </div>
+            <button
+              type="button"
+              disabled={optiBusy || gameRunning}
+              onClick={() => void handleOneClickDownloadsStack()}
+              className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+            >
+              <Icon name="bolt" size={14} filled />
+              <span>
+                {lang === 'ru' ? 'Установить всё в 1 клик' : '1-Click Install'}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* Compact Actions Row */}
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Overlay key"
+            value={optiShortcutKey}
+            onChange={(e) => {
+              const k = e.target.value;
+              setOptiShortcutKey(k);
+              if (upscalerStack?.optiscalerInstalled) {
+                void handleApplyOptiConfig(optiMode, k);
+              }
+            }}
+            className="px-2 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low font-mono text-xs text-on-surface"
+          >
+            <option value="0x2D">Menu: Insert ★</option>
+            <option value="0x24">Menu: Home</option>
+            <option value="0x7A">Menu: F11</option>
+            <option value="0x23">Menu: End</option>
+          </select>
+
+          {(!upscalerStack?.optiscalerInstalled || upscalerStack.optiscalerUpdateAvailable) && (
+            <button
+              type="button"
+              disabled={optiBusy || gameRunning}
+              onClick={() => void handleInstallOptiScaler(false)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-on-primary text-xs font-semibold hover:bg-primary-container disabled:opacity-50"
+            >
+              <Icon name={upscalerStack?.optiscalerUpdateAvailable ? 'upgrade' : 'download'} size={15} />
+              <span>
+                {upscalerStack?.optiscalerUpdateAvailable
+                  ? lang === 'ru'
+                    ? `Обновить OptiScaler (${upscalerStack.optiscalerLatestVersion})`
+                    : `Update OptiScaler (${upscalerStack.optiscalerLatestVersion})`
+                  : lang === 'ru'
+                    ? 'Установить OptiScaler'
+                    : 'Install OptiScaler'}
+              </span>
+            </button>
+          )}
+
+          {upscalerStack?.optiscalerInstalled && !upscalerStack.optiscalerUpdateAvailable && (
+            <button
+              type="button"
+              disabled={optiCheckingUpdate || optiBusy}
+              onClick={() => void handleCheckOptiUpdate()}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-xs font-semibold text-on-surface hover:bg-surface-container-low disabled:opacity-50"
+            >
+              <Icon name="refresh" size={14} />
+              <span>
+                {optiCheckingUpdate
+                  ? '...'
+                  : lang === 'ru'
+                    ? 'Проверить обновление'
+                    : 'Check update'}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={optiBusy || gameRunning}
+            onClick={() => void handleInstallOptiScaler(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-xs font-semibold text-on-surface hover:bg-surface-container-low disabled:opacity-50"
+          >
+            <Icon name="folder_zip" size={15} />
+            <span>{lang === 'ru' ? 'Из .7z / .zip' : 'From .7z/.zip'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={optiBusy || gameRunning}
+            onClick={() => void handleImportStreamlineArchives()}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-xs font-semibold text-on-surface hover:bg-surface-container-low disabled:opacity-50"
+          >
+            <Icon name="extension" size={15} />
+            <span>+ Streamline / DLSS</span>
+          </button>
+
+          {upscalerStack?.optiscalerInstalled && (
+            <div className="ml-auto flex items-center gap-1.5">
+              {confirmUninstallOpti ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={optiBusy || gameRunning}
+                    onClick={() => void handleUninstallOptiScaler()}
+                    className="px-3 py-1.5 rounded-lg bg-error text-white text-xs font-semibold"
+                  >
+                    {t(lang, 'ruDubConfirm')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmUninstallOpti(false)}
+                    className="px-2 py-1.5 rounded-lg border border-outline-variant text-xs font-semibold text-on-surface-variant"
+                  >
+                    {t(lang, 'ruDubCancel')}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={optiBusy || gameRunning}
+                  onClick={() => setConfirmUninstallOpti(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-error/40 text-error hover:bg-error-container/50 text-xs font-semibold disabled:opacity-50"
+                >
+                  <Icon name="delete" size={14} />
+                  <span>{lang === 'ru' ? 'Удалить' : 'Uninstall'}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {(optiBusy || (optiscalerProgress && !optiscalerProgress.done)) && optiscalerProgress && (
+          <div className="pt-2 border-t border-outline-variant animate-slide-down">
+            <ProgressBar
+              percent={optiscalerProgress.percent}
+              label={optiscalerProgress.message}
+              speedMbS={optiscalerProgress.speedMbS}
+              accent="primary"
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Compact Card: VISE (VI Script Extender — letilav0/VISE) */}
+      <div className="bg-surface-container-lowest border border-secondary/40 rounded-xl p-3.5 flex flex-col gap-2.5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-secondary text-on-secondary shrink-0">
+              <Icon name="deployed_code" size={18} filled />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h2 className="font-headline text-sm font-bold text-on-surface">
                   VISE — VI Script Extender
                 </h2>
                 {viseStatus?.installed ? (
-                  <span className="px-2.5 py-0.5 rounded-full bg-success-container text-on-success-container font-mono text-[11px] font-semibold">
+                  <span className="px-2 py-0.5 rounded-full bg-success-container text-on-success-container font-mono text-[10px] font-semibold">
                     {lang === 'ru' ? 'Установлен' : 'Installed'}
                     {viseStatus.installedVersion ? ` • ${viseStatus.installedVersion}` : ''}
                   </span>
                 ) : (
-                  <span className="px-2.5 py-0.5 rounded-full bg-surface-container border border-outline-variant text-on-surface-variant text-[11px] font-semibold">
+                  <span className="px-2 py-0.5 rounded-full bg-surface-container border border-outline-variant text-on-surface-variant text-[10px] font-semibold">
                     {lang === 'ru' ? 'Не установлен' : 'Not installed'}
                   </span>
                 )}
                 {viseStatus?.latestVersion && (
-                  <span className="font-mono text-[11px] text-secondary">
+                  <span className="font-mono text-[10px] text-secondary">
                     GitHub: {viseStatus.latestVersion}
                   </span>
                 )}
               </div>
-              <p className="text-xs text-on-surface-variant mt-1 leading-relaxed">
+              <p className="text-[11px] text-on-surface-variant mt-0.5 truncate">
                 {lang === 'ru'
-                  ? 'Официальный загрузчик скриптов Luau / .asi и встроенное меню-трейнер (открывается в игре на F4 или Insert) от letilav0/VISE. Ставится рядом с портом без изменения файлов игры; конфликтующие vise-mnk.asi и демо-скрипт F5–F10 отключаются автоматически, чтобы сохранить нативные бинды порта (F10 → Controls).'
-                  : 'Official Luau / .asi script extender and built-in trainer menu (press F4 or Insert in-game) from letilav0/VISE. Installs beside the port binary without touching game files; conflicting vise-mnk.asi and F5-F10 demo script are auto-disabled so native port controls (F10 -> Controls) stay intact.'}
+                  ? 'Загрузчик Luau / .asi и меню-трейнер (F4 / Insert). Конфликтные бинды отключаются автоматически.'
+                  : 'Luau / .asi script extender and trainer menu (F4 / Insert). Conflicting binds auto-disabled.'}
               </p>
-              {viseStatus?.runnerDir && (
-                <div className="font-mono text-[11px] text-on-surface-variant mt-1 truncate">
-                  {lang === 'ru' ? 'Папка установки:' : 'Target folder:'} {viseStatus.runnerDir}
-                </div>
-              )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <Tooltip
-              text={
-                lang === 'ru'
-                  ? 'Скачать последний релиз VISE-Runner-Bundle с GitHub (letilav0/VISE), проверить SHA-256 и установить рядом с исполняемым файлом порта (сохраняя vise.ini)'
-                  : 'Download latest VISE-Runner-Bundle from letilav0/VISE, verify SHA-256, and install beside your port binary (preserving vise.ini)'
-              }
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={viseBusy || !viseStatus?.runnerDir}
+              onClick={() => void handleInstallVise()}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 disabled:opacity-50"
             >
-              <button
-                type="button"
-                disabled={viseBusy || !viseStatus?.runnerDir}
-                onClick={() => void handleInstallVise()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-secondary text-on-secondary text-sm font-semibold hover:opacity-90 disabled:opacity-50"
-              >
-                <Icon name={viseHasUpdate ? 'upgrade' : 'download'} size={18} />
-                <span>
-                  {viseBusy
-                    ? '...'
-                    : viseHasUpdate
+              <Icon name={viseHasUpdate ? 'upgrade' : 'download'} size={15} />
+              <span>
+                {viseBusy
+                  ? '...'
+                  : viseHasUpdate
+                    ? lang === 'ru'
+                      ? `Обновить (${viseStatus?.latestVersion})`
+                      : `Update (${viseStatus?.latestVersion})`
+                    : viseStatus?.installed
                       ? lang === 'ru'
-                        ? `Обновить VISE (${viseStatus?.latestVersion})`
-                        : `Update VISE (${viseStatus?.latestVersion})`
-                      : viseStatus?.installed
-                        ? lang === 'ru'
-                          ? 'Переустановить VISE'
-                          : 'Reinstall VISE'
-                        : lang === 'ru'
-                          ? 'Установить VISE'
-                          : 'Install VISE'}
-                </span>
-              </button>
-            </Tooltip>
+                        ? 'Переустановить'
+                        : 'Reinstall'
+                      : lang === 'ru'
+                        ? 'Установить VISE'
+                        : 'Install VISE'}
+              </span>
+            </button>
 
             {viseStatus?.installed &&
               (confirmUninstallVise ? (
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1">
                   <button
                     type="button"
                     disabled={viseBusy}
                     onClick={() => void handleUninstallVise()}
-                    className="px-3 py-2 rounded-lg bg-error text-white text-xs font-semibold"
+                    className="px-2.5 py-1.5 rounded-lg bg-error text-white text-xs font-semibold"
                   >
-                    {lang === 'ru' ? 'Удалить VISE' : 'Confirm'}
+                    {lang === 'ru' ? 'Удалить' : 'Confirm'}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmUninstallVise(false)}
-                    className="px-2.5 py-2 rounded-lg border border-outline-variant text-xs font-semibold text-on-surface-variant"
+                    className="px-2 py-1.5 rounded-lg border border-outline-variant text-xs font-semibold text-on-surface-variant"
                   >
                     {lang === 'ru' ? 'Отмена' : 'Cancel'}
                   </button>
                 </div>
               ) : (
-                <Tooltip
-                  text={
-                    lang === 'ru'
-                      ? 'Аккуратно удалить файлы VISE и восстановить резервную копию xinput1_4.dll, если она была'
-                      : 'Cleanly remove VISE files and restore any backed-up xinput1_4.dll'
-                  }
+                <button
+                  type="button"
+                  disabled={viseBusy}
+                  onClick={() => setConfirmUninstallVise(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-error/40 text-error hover:bg-error-container/50 text-xs font-semibold"
                 >
-                  <button
-                    type="button"
-                    disabled={viseBusy}
-                    onClick={() => setConfirmUninstallVise(true)}
-                    className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-error/40 text-error hover:bg-error-container/50 text-xs font-semibold"
-                  >
-                    <Icon name="delete" size={16} />
-                    <span>{lang === 'ru' ? 'Удалить' : 'Uninstall'}</span>
-                  </button>
-                </Tooltip>
+                  <Icon name="delete" size={14} />
+                  <span>{lang === 'ru' ? 'Удалить' : 'Uninstall'}</span>
+                </button>
               ))}
 
-            <Tooltip
-              text={
-                lang === 'ru'
-                  ? 'Открыть страницу релизов VISE на GitHub в браузере'
-                  : 'Open letilav0/VISE releases page on GitHub'
-              }
+            <button
+              type="button"
+              onClick={() => void api.openExternal('https://github.com/letilav0/VISE/releases')}
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-semibold text-on-surface-variant hover:text-on-surface"
             >
-              <button
-                type="button"
-                onClick={() => void api.openExternal('https://github.com/letilav0/VISE/releases')}
-                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-semibold text-on-surface-variant hover:text-on-surface"
-              >
-                <Icon name="open_in_new" size={16} />
-                <span>GitHub</span>
-              </button>
-            </Tooltip>
+              <Icon name="open_in_new" size={14} />
+              <span>GitHub</span>
+            </button>
           </div>
         </div>
 
@@ -619,64 +1020,46 @@ export const ModsTab: React.FC<ModsTabProps> = ({
         )}
       </div>
 
-      {/* Featured Card: GTA 6 Russian Voiceover (MGV Dub — Auto-Installer) */}
-      <div className="bg-surface-container-lowest border border-primary/45 rounded-xl p-5 flex flex-col gap-3.5 shadow-xs">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex items-start gap-3 min-w-0 flex-1">
-            <span className="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-primary text-on-primary shrink-0">
-              <Icon name="record_voice_over" size={22} filled />
+      {/* Compact Card: GTA 6 Russian Voiceover (MGV Dub — Auto-Installer) */}
+      <div className="bg-surface-container-lowest border border-primary/40 rounded-xl p-3.5 flex flex-col gap-2.5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-primary text-on-primary shrink-0">
+              <Icon name="record_voice_over" size={18} filled />
             </span>
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-headline text-base font-bold text-on-surface">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h2 className="font-headline text-sm font-bold text-on-surface">
                   {t(lang, 'ruDubTitle')}
                 </h2>
 
                 {ruDubStatus?.installed ? (
-                  <span className="px-2.5 py-0.5 rounded-full bg-success-container text-on-success-container font-mono text-[11px] font-semibold">
+                  <span className="px-2 py-0.5 rounded-full bg-success-container text-on-success-container font-mono text-[10px] font-semibold">
                     {t(lang, 'ruDubInstalled')}
-                    {ruDubStatus.installedFiles.length > 0
-                      ? ` • ${ruDubStatus.installedFiles.join(', ')}`
-                      : ''}
                   </span>
                 ) : (
-                  <span className="px-2.5 py-0.5 rounded-full bg-surface-container border border-outline-variant text-on-surface-variant text-[11px] font-semibold">
+                  <span className="px-2 py-0.5 rounded-full bg-surface-container border border-outline-variant text-on-surface-variant text-[10px] font-semibold">
                     {t(lang, 'ruDubNotInstalled')}
                   </span>
                 )}
 
                 {ruDubStatus?.hasBackup ? (
-                  <span className="px-2.5 py-0.5 rounded-full bg-success-container text-on-success-container font-mono text-[11px] font-semibold">
+                  <span className="px-2 py-0.5 rounded-full bg-success-container text-on-success-container font-mono text-[10px] font-semibold">
                     {t(lang, 'ruDubBackupReady')} • {formatGbOrBytes(ruDubStatus.backupTotalBytes, lang)}
                   </span>
                 ) : (
-                  <span className="px-2.5 py-0.5 rounded-full bg-warning-container text-on-warning-container font-mono text-[11px] font-semibold">
+                  <span className="px-2 py-0.5 rounded-full bg-warning-container text-on-warning-container font-mono text-[10px] font-semibold">
                     {t(lang, 'ruDubBackupMissing')}
                   </span>
                 )}
 
                 {ruDubStatus?.hasBackup && !ruDubStatus.backupMatchesGameDir && (
-                  <Tooltip
-                    text={
-                      lang === 'ru'
-                        ? 'Текущий бэкап был создан для другой папки игры — при смене сборки пересоздайте бэкап.'
-                        : 'Current backup was created for a different game folder — recreate backup if switching builds.'
-                    }
-                  >
-                    <span className="px-2 py-0.5 rounded-full bg-warning-container/80 border border-warning/40 text-on-warning-container text-[11px] font-semibold">
-                      {lang === 'ru' ? 'Другая папка игры' : 'Different game folder'}
-                    </span>
-                  </Tooltip>
-                )}
-
-                {gameRunning && (
-                  <span className="px-2 py-0.5 rounded-full bg-warning-container text-on-warning-container text-[11px] font-semibold">
-                    {lang === 'ru' ? 'GTA 6 запущена' : 'GTA 6 running'}
+                  <span className="px-2 py-0.5 rounded-full bg-warning-container/80 border border-warning/40 text-on-warning-container text-[10px] font-semibold">
+                    {lang === 'ru' ? 'Другая папка игры' : 'Different game folder'}
                   </span>
                 )}
               </div>
-
-              <p className="text-xs text-on-surface-variant mt-1 leading-relaxed">
+              <p className="text-[11px] text-on-surface-variant mt-0.5 truncate">
                 {t(lang, 'ruDubSubtitle')}
               </p>
             </div>
@@ -954,15 +1337,15 @@ export const ModsTab: React.FC<ModsTabProps> = ({
 
           <Tooltip
             text={
-              ruDubStatus?.downloadUrl
-                ? `${lang === 'ru' ? 'Сервер' : 'Server'}: ${ruDubStatus.downloadUrl}`
-                : 'https://files.slasher1337.ru/russiamod.zip'
+              lang === 'ru'
+                ? 'Выбрать сервер загрузки (Server 1 / Server 2) и автоматически установить русскую озвучку'
+                : 'Choose a download server (Server 1 / Server 2) and auto-install Russian voiceover'
             }
           >
             <button
               type="button"
               disabled={ruDubBusyEffective || gameRunning || !ruDubStatus?.gameDirValid}
-              onClick={() => void handleInstallRuDub('download')}
+              onClick={() => setShowRuDubServerModal(true)}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-on-primary text-xs font-semibold hover:bg-primary-container disabled:opacity-50"
             >
               <Icon name="download" size={17} />
@@ -1386,6 +1769,87 @@ export const ModsTab: React.FC<ModsTabProps> = ({
           )}
         </aside>
       </div>
+
+      {/* Server Selection Modal for Russian Dub Download */}
+      {showRuDubServerModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
+          onClick={() => setShowRuDubServerModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-outline-variant bg-surface-container-lowest p-5 shadow-xl flex flex-col gap-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-headline text-base font-bold text-on-surface">
+                  {lang === 'ru' ? 'Выбор сервера загрузки' : 'Select Download Server'}
+                </h3>
+                <p className="text-xs text-on-surface-variant mt-1">
+                  {lang === 'ru'
+                    ? 'Выберите сервер для скачивания архива русской озвучки.'
+                    : 'Choose which server to download the voiceover archive from.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRuDubServerModal(false)}
+                className="p-1 rounded-lg text-on-surface-variant hover:text-on-surface"
+              >
+                <Icon name="close" size={18} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => void handleInstallRuDub('download_server1')}
+                className="p-3.5 rounded-xl border border-primary/50 bg-primary/10 hover:bg-primary/20 text-left flex flex-col gap-1 transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-headline text-sm font-bold text-primary">
+                    Server 1
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-success-container text-on-success-container font-mono text-[10px] font-semibold">
+                    {lang === 'ru' ? 'Рекомендуется' : 'Recommended'}
+                  </span>
+                </div>
+                <span className="text-[11px] text-on-surface-variant">
+                  {lang === 'ru' ? 'Основной быстрый канал' : 'Primary fast server'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleInstallRuDub('download_server2')}
+                className="p-3.5 rounded-xl border border-outline-variant bg-surface-container-low hover:bg-surface-container text-left flex flex-col gap-1 transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-headline text-sm font-bold text-on-surface">
+                    Server 2
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant text-on-surface-variant font-mono text-[10px] font-semibold">
+                    {lang === 'ru' ? 'Зеркало' : 'Mirror'}
+                  </span>
+                </div>
+                <span className="text-[11px] text-on-surface-variant">
+                  {lang === 'ru' ? 'Запасной сервер загрузки' : 'Backup mirror server'}
+                </span>
+              </button>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowRuDubServerModal(false)}
+                className="px-3.5 py-1.5 rounded-lg border border-outline-variant text-xs font-semibold text-on-surface-variant hover:text-on-surface"
+              >
+                {t(lang, 'ruDubCancel')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

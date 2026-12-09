@@ -391,6 +391,8 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
         custom_f10_mode: false,
         hires_sleep: true,
         dev_log: false,
+        optiscaler_mode: "auto".into(),
+        shader_compile_mode: "precompile_all".into(),
     };
 
     let mut presets = vec![
@@ -537,6 +539,102 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
                 upscaler: "dlss".into(),
                 upscaler_scale: "quality".into(),
                 reflex: "on".into(),
+                ..stock_base.clone()
+            },
+        },
+        // ======================== OPTISCALER + STREAMLINE + XeFG ========================
+        LaunchPresetInfo {
+            id: "OptiStreamlineXeFG2x".into(),
+            name_ru: "OptiScaler: DLSS Q + Streamline + XeFG 2× (Рекомендуется)".into(),
+            name_en: "OptiScaler: DLSS Q + Streamline + XeFG 2× (Recommended)".into(),
+            desc_ru: "Идеальная связка: DLSS Quality (Streamline) + Intel XeFG 2× без дёрганий камеры и без артефактов HUD (Insert = меню)".into(),
+            desc_en: "Zero-HUD-artifact combo: DLSS Quality via Streamline + OptiScaler Intel XeFG 2× with smooth camera motion (Insert = overlay)".into(),
+            badge: "OPTI XeFG".into(),
+            category: "optiscaler".into(),
+            preferred_console: None,
+            target_gpu_ru: "NVIDIA RTX 20 / 30 / 40 / 50 (8+ ГБ VRAM)".into(),
+            target_gpu_en: "NVIDIA RTX 20 / 30 / 40 / 50 (8+ GB VRAM)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "75–105 FPS (XeFG 2× без артефактов)".into(),
+            expected_fps_en: "75–105 FPS (XeFG 2× smooth)".into(),
+            recommended_xml_profile: Some("high".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "OptiStreamlineXeFG2x".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "quality".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "streamline".into(),
+                reflex: "on".into(),
+                vrs: "foveated".into(),
+                title_profile: "balanced".into(),
+                dlss_preset: "K".into(),
+                optiscaler_mode: "dlss_xefg_2x".into(),
+                fast_replace_shaders: true,
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "OptiStreamlineXeFG3x".into(),
+            name_ru: "OptiScaler: DLSS Balanced + Streamline + XeFG 3×".into(),
+            name_en: "OptiScaler: DLSS Balanced + Streamline + XeFG 3×".into(),
+            desc_ru: "Ультра-плавность 105–145 FPS: DLSS Balanced (Streamline) + Intel XeFG 3×, Reflex Boost и быстрые шейдеры".into(),
+            desc_en: "Ultra-smooth 105–145 FPS: DLSS Balanced via Streamline + OptiScaler Intel XeFG 3×, Reflex Boost, fast shaders".into(),
+            badge: "OPTI 3X".into(),
+            category: "optiscaler".into(),
+            preferred_console: None,
+            target_gpu_ru: "NVIDIA RTX 30 / 40 / 50 (8+ ГБ VRAM)".into(),
+            target_gpu_en: "NVIDIA RTX 30 / 40 / 50 (8+ GB VRAM)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "105–145 FPS (XeFG 3× Streamline)".into(),
+            expected_fps_en: "105–145 FPS (XeFG 3× Streamline)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "OptiStreamlineXeFG3x".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "balanced".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "streamline".into(),
+                reflex: "boost".into(),
+                vrs: "foveated".into(),
+                title_profile: "turbo".into(),
+                dlss_preset: "K".into(),
+                optiscaler_mode: "dlss_xefg_3x".into(),
+                fast_replace_shaders: true,
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "OptiUltraClarity1440p".into(),
+            name_ru: "OptiScaler Ultra 1440p: DLSS Q + XeFG 2×".into(),
+            name_en: "OptiScaler Ultra 1440p: DLSS Q + XeFG 2×".into(),
+            desc_ru: "Максимальное качество в 1440p (Series X, полные текстуры, DLSS Preset K + Intel XeFG 2× через Streamline)".into(),
+            desc_en: "Crisp 1440p fidelity (Series X, full textures, DLSS Preset K + OptiScaler Intel XeFG 2× via Streamline)".into(),
+            badge: "OPTI 1440P".into(),
+            category: "optiscaler".into(),
+            preferred_console: Some(ConsoleModel::SeriesX),
+            target_gpu_ru: "NVIDIA RTX 4070 / 4080 / 5070+ (12+ ГБ VRAM)".into(),
+            target_gpu_en: "NVIDIA RTX 4070 / 4080 / 5070+ (12+ GB VRAM)".into(),
+            min_vram_gb: 12,
+            expected_fps_ru: "70–100 FPS (1440p XeFG 2×)".into(),
+            expected_fps_en: "70–100 FPS (1440p XeFG 2×)".into(),
+            recommended_xml_profile: Some("ultra".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "OptiUltraClarity1440p".into(),
+                console: ConsoleModel::SeriesX,
+                resolution: "2560x1440".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "quality".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "streamline".into(),
+                reflex: "boost".into(),
+                dlss_preset: "K".into(),
+                optiscaler_mode: "dlss_xefg_2x".into(),
                 ..stock_base.clone()
             },
         },
@@ -844,6 +942,136 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
                 ..stock_base.clone()
             },
         },
+        // ======================== BOOST & CLARITY ========================
+        LaunchPresetInfo {
+            id: "CpuLatencyBoost".into(),
+            name_ru: "Буст CPU + Минимальный инпут-лаг".into(),
+            name_en: "CPU + Ultra-Low Input Latency Boost".into(),
+            desc_ru: "Ускоренный отклик камеры и мыши: 6 воркеров рендера, Reflex Boost, hi-res sleep, без тяжёлого DSP-реверба и Foveated VRS".into(),
+            desc_en: "Snappy camera response: 6 subrender workers, Reflex Boost, hi-res sleep, DSP reverb off, Foveated VRS, fast shaders".into(),
+            badge: "CPU BOOST".into(),
+            category: "boost".into(),
+            preferred_console: Some(ConsoleModel::SeriesS),
+            target_gpu_ru: "Любой 6+ ядерный CPU + RTX GPU (8+ ГБ)".into(),
+            target_gpu_en: "6+ core CPU + NVIDIA RTX GPU (8+ GB)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "55–85 FPS (отзывчивое управление)".into(),
+            expected_fps_en: "55–85 FPS (low latency)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "CpuLatencyBoost".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "quality".into(),
+                reflex: "boost".into(),
+                vrs: "foveated".into(),
+                title_profile: "turbo".into(),
+                subrender_workers: 6,
+                kept_max_mb: 768,
+                dsp_reverb: false,
+                fast_replace_shaders: true,
+                hires_sleep: true,
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "GpuStutterFreeBoost".into(),
+            name_ru: "Буст без фризов (Smooth Streamline 2×)".into(),
+            name_en: "Stutter-Free Boost (Smooth Streamline 2×)".into(),
+            desc_ru: "Ровный фрейм-тайм без дёргания персонажа: DLSS Balanced + Streamline 2× + расширенный кэш 1024 МБ + Turbo".into(),
+            desc_en: "Zero-stutter frametimes: DLSS Balanced + Streamline 2× + 1024 MB retained view cache + Turbo + fast shaders".into(),
+            badge: "NO STUTTER".into(),
+            category: "boost".into(),
+            preferred_console: Some(ConsoleModel::SeriesS),
+            target_gpu_ru: "NVIDIA RTX 30 / 40 / 50 (8+ ГБ VRAM)".into(),
+            target_gpu_en: "NVIDIA RTX 30 / 40 / 50 (8+ GB VRAM)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "70–95 FPS (ровный фреймтайм)".into(),
+            expected_fps_en: "70–95 FPS (flat frametime)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "GpuStutterFreeBoost".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "balanced".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "streamline".into(),
+                reflex: "on".into(),
+                vrs: "foveated".into(),
+                title_profile: "turbo".into(),
+                kept_max_mb: 1024,
+                dlss_preset: "K".into(),
+                fast_replace_shaders: true,
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "MaxClarity1080p".into(),
+            name_ru: "Максимальная чёткость (DLAA + Preset K)".into(),
+            name_en: "Maximum Clarity (DLAA Native + Preset K)".into(),
+            desc_ru: "Кристальная картинка без мыла: нативное разрешение DLAA, DLSS Preset K, полные текстуры, VRS выключен, XeFG 2× при наличии OptiScaler".into(),
+            desc_en: "Crystal-sharp image: native DLAA, DLSS Preset K, full textures, VRS off, plus XeFG 2× when OptiScaler is installed".into(),
+            badge: "DLAA K".into(),
+            category: "boost".into(),
+            preferred_console: None,
+            target_gpu_ru: "NVIDIA RTX 3070 / 4070 / 5070+ (8+ ГБ VRAM)".into(),
+            target_gpu_en: "NVIDIA RTX 3070 / 4070 / 5070+ (8+ GB VRAM)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "55–85 FPS (эталон чёткости)".into(),
+            expected_fps_en: "55–85 FPS (peak sharpness)".into(),
+            recommended_xml_profile: Some("high".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "MaxClarity1080p".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "native".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "streamline".into(),
+                reflex: "on".into(),
+                vrs: "off".into(),
+                title_profile: "off".into(),
+                dlss_preset: "K".into(),
+                optiscaler_mode: "auto".into(),
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
+            id: "EsportsMaxFPSBoost".into(),
+            name_ru: "Буст Максимум FPS (936p + Ultra Perf + Turbo)".into(),
+            name_en: "Max FPS Boost (936p + Ultra Perf + Turbo)".into(),
+            desc_ru: "Предельный FPS на слабых GPU или 144+ Гц мониторах: 1664×936, DLSS Ultra Perf, VRS 2×2, текстуры −2 ур., Turbo и XeFG 3×".into(),
+            desc_en: "Ceiling FPS for lighter GPUs or high-Hz displays: 1664×936, DLSS Ultra Perf, VRS 2×2, -2 textures, Turbo, XeFG 3×".into(),
+            badge: "MAX FPS".into(),
+            category: "boost".into(),
+            preferred_console: Some(ConsoleModel::SeriesS),
+            target_gpu_ru: "Любой RTX (6+ ГБ VRAM) / High-Hz мониторы".into(),
+            target_gpu_en: "Any RTX (6+ GB VRAM) / High-Hz displays".into(),
+            min_vram_gb: 6,
+            expected_fps_ru: "110–170+ FPS".into(),
+            expected_fps_en: "110–170+ FPS".into(),
+            recommended_xml_profile: Some("low".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "EsportsMaxFPSBoost".into(),
+                resolution: "1664x936".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "ultra performance".into(),
+                frame_gen: "2x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "streamline".into(),
+                reflex: "boost".into(),
+                vrs: "2x2".into(),
+                title_profile: "turbo".into(),
+                texture_detail: "2 levels down".into(),
+                kept_max_mb: 1536,
+                dsp_reverb: false,
+                fast_replace_shaders: true,
+                optiscaler_mode: "auto".into(),
+                ..stock_base.clone()
+            },
+        },
         // ======================== LOW VRAM ========================
         LaunchPresetInfo {
             id: "LowVramPotato".into(),
@@ -1049,7 +1277,7 @@ pub fn default_config() -> LauncherConfig {
         .options;
 
     LauncherConfig {
-        version: 4,
+        version: 5,
         onboarding_completed: false,
         language: Language::Ru,
         theme: ThemeMode::Light,
@@ -1199,15 +1427,21 @@ pub fn normalize_ports(cfg: &mut LauncherConfig) {
         if cfg.launch_options.lod_scale.trim().is_empty() {
             cfg.launch_options.lod_scale = "default".into();
         }
-        cfg.version = 4;
+        cfg.version = 5;
     }
     // Always migrate legacy preset id `FirstLaunchCompile` -> `CompileAllShaders`
-    // and ensure `preload_threads` carries a valid default.
+    // and ensure `preload_threads`, `optiscaler_mode`, and `shader_compile_mode` carry valid defaults.
     if cfg.launch_options.preset_id == "FirstLaunchCompile" {
         cfg.launch_options.preset_id = "CompileAllShaders".into();
     }
     if cfg.launch_options.preload_threads.trim().is_empty() {
         cfg.launch_options.preload_threads = "auto".into();
+    }
+    if cfg.launch_options.optiscaler_mode.trim().is_empty() {
+        cfg.launch_options.optiscaler_mode = "auto".into();
+    }
+    if cfg.launch_options.shader_compile_mode.trim().is_empty() {
+        cfg.launch_options.shader_compile_mode = "precompile_all".into();
     }
     if cfg.launch_options.resolution == "1600x900" {
         cfg.launch_options.resolution = "1664x936".into();
@@ -1377,11 +1611,11 @@ mod tests {
     }
 
     #[test]
-    fn builtin_preset_catalog_has_all_17_plus_1_dittosr_and_invariants() {
+    fn builtin_preset_catalog_has_all_presets_and_invariants() {
         let base = builtin_launch_presets_for_port(false);
         let with_ditto = builtin_launch_presets_for_port(true);
-        assert_eq!(base.len(), 17, "17 shipped presets without dittosr");
-        assert_eq!(with_ditto.len(), 18, "18 presets with conditional DittoSRBalanced");
+        assert_eq!(base.len(), 24, "24 shipped presets without dittosr");
+        assert_eq!(with_ditto.len(), 25, "25 presets with conditional DittoSRBalanced");
         assert!(!base.iter().any(|p| p.id == "DittoSRBalanced"));
         assert!(with_ditto.iter().any(|p| p.id == "DittoSRBalanced"));
 
@@ -1392,6 +1626,9 @@ mod tests {
             "BalancedFPS",
             "UltraFPS1080",
             "QualityVisual",
+            "OptiStreamlineXeFG2x",
+            "OptiStreamlineXeFG3x",
+            "OptiUltraClarity1440p",
             "DLSSBalanced2x",
             "DLSS3x",
             "DLSS4xMax",
@@ -1402,6 +1639,10 @@ mod tests {
             "DittoSRBalanced",
             "Visual1440pDLSS",
             "SeriesXUltra1440",
+            "CpuLatencyBoost",
+            "GpuStutterFreeBoost",
+            "MaxClarity1080p",
+            "EsportsMaxFPSBoost",
             "LowVramPotato",
             "CompileAllShaders",
         ];
@@ -1418,9 +1659,10 @@ mod tests {
             assert!(!p.options.dev_log, "dev_log must default OFF in {}", p.id);
             assert!(p.options.hires_sleep, "hires_sleep must default ON in {}", p.id);
             assert_eq!(p.options.preload_threads, "auto");
-            assert_eq!(
-                p.options.fg_backend, "ngx",
-                "all presets must default to ngx backend ({})",
+            assert!(
+                p.options.fg_backend == "ngx" || p.options.fg_backend == "streamline",
+                "unexpected fg_backend {} in {}",
+                p.options.fg_backend,
                 p.id
             );
             assert!(!p.target_gpu_ru.is_empty() && !p.target_gpu_en.is_empty());
@@ -1571,25 +1813,25 @@ mod tests {
         v1.launch_options.cpu_profile = true;
         save_config_to(&path, &v1).unwrap();
         let migrated = load_config_from(&path);
-        assert_eq!(migrated.version, 4);
+        assert_eq!(migrated.version, 5);
         assert!(migrated.launch_options.trickle_pause_3d);
         assert!(!migrated.launch_options.cpu_profile);
         let raw_on_disk = fs::read_to_string(&path).unwrap();
         let persisted: LauncherConfig = serde_json::from_str(&raw_on_disk).unwrap();
-        assert_eq!(persisted.version, 4);
+        assert_eq!(persisted.version, 5);
         assert!(persisted.launch_options.trickle_pause_3d);
         assert!(!persisted.launch_options.cpu_profile);
 
-        // v2 with cpu_profile=true -> migrated to v4 with cpu_profile=false.
+        // v2 with cpu_profile=true -> migrated to v5 with cpu_profile=false.
         let mut v2 = default_config();
         v2.version = 2;
         v2.launch_options.cpu_profile = true;
         save_config_to(&path, &v2).unwrap();
         let migrated_v2 = load_config_from(&path);
-        assert_eq!(migrated_v2.version, 4);
+        assert_eq!(migrated_v2.version, 5);
         assert!(!migrated_v2.launch_options.cpu_profile);
 
-        // Once on v4, explicit user overrides are preserved.
+        // Once on v5, explicit user overrides are preserved.
         let mut v4_custom = migrated_v2;
         v4_custom.launch_options.trickle_pause_3d = false;
         v4_custom.launch_options.cpu_profile = true;
@@ -1598,7 +1840,7 @@ mod tests {
         v4_custom.launch_options.fast_replace_shaders = true;
         save_config_to(&path, &v4_custom).unwrap();
         let reloaded = load_config_from(&path);
-        assert_eq!(reloaded.version, 4);
+        assert_eq!(reloaded.version, 5);
         assert!(!reloaded.launch_options.trickle_pause_3d);
         assert!(reloaded.launch_options.cpu_profile);
         assert!(!reloaded.launch_options.dsp_reverb);
@@ -1633,7 +1875,7 @@ mod tests {
         fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
 
         let loaded = load_config_from(&path);
-        assert_eq!(loaded.version, 4);
+        assert_eq!(loaded.version, 5);
         // Legacy v3 tokens normalized
         assert_eq!(loaded.launch_options.fg_backend, "ngx");
         assert_eq!(loaded.launch_options.upscaler_scale, "ultra performance");
@@ -1655,7 +1897,7 @@ mod tests {
         // Confirm migrated v4 schema persisted cleanly to disk
         let persisted: LauncherConfig =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(persisted.version, 4);
+        assert_eq!(persisted.version, 5);
         assert_eq!(persisted.launch_options.fg_backend, "ngx");
         assert_eq!(persisted.launch_options.upscaler_scale, "ultra performance");
 

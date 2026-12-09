@@ -87,6 +87,72 @@ fn is_launcher_exe_asset(name: &str) -> bool {
     l.ends_with(".exe") && (l.contains("launcher") || l == "rage-workshop.exe")
 }
 
+/// Compares two semantic version tags (`v1.2.0` vs `1.3.0`).
+/// Returns `true` when `candidate` is strictly newer than `current`.
+pub fn is_version_newer(current: &str, candidate: &str) -> bool {
+    let parse_nums = |s: &str| -> Option<(Vec<u32>, bool)> {
+        let trimmed = s.trim().trim_start_matches(['v', 'V']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (core, is_pre) = match trimmed.split_once('-') {
+            Some((c, _)) => (c, true),
+            None => (trimmed, false),
+        };
+        let parts: Vec<u32> = core
+            .split('.')
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some((parts, is_pre))
+        }
+    };
+
+    match (parse_nums(current), parse_nums(candidate)) {
+        (Some((mut a, a_pre)), Some((mut b, b_pre))) => {
+            let len = a.len().max(b.len());
+            a.resize(len, 0);
+            b.resize(len, 0);
+            if b != a {
+                return b > a;
+            }
+            // Same numeric core: stable (pre=false) is newer than pre-release (pre=true)
+            a_pre && !b_pre
+        }
+        _ => {
+            let a = current.trim().trim_start_matches(['v', 'V']);
+            let b = candidate.trim().trim_start_matches(['v', 'V']);
+            !b.is_empty() && !a.eq_ignore_ascii_case(b)
+        }
+    }
+}
+
+/// Removes leftover `.old` and temp updater directories after a clean self-update restart.
+pub fn cleanup_self_update_artifacts() {
+    if let Ok(cur) = std::env::current_exe() {
+        let old_sibling = cur.with_extension("exe.old");
+        if old_sibling.is_file() {
+            let _ = fs::remove_file(&old_sibling);
+        }
+        if let Some(parent) = cur.parent() {
+            if let Ok(rd) = fs::read_dir(parent) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("rage-workshop") && name.ends_with(".old") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    let tmp_dir = std::env::temp_dir().join("rage-workshop-selfupdate");
+    if tmp_dir.is_dir() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}
+
 pub fn is_launcher_self_repo(repo: &str) -> bool {
     repo.eq_ignore_ascii_case("Mosno12/RAGE-WORKSHOP")
 }
@@ -590,9 +656,7 @@ pub async fn check_github_updates(
                 && !is_non_windows_nvidia_tag(&r.tag_name)
         });
         if let Some(rel) = stable_launcher_rel {
-            let tag_ver = rel.tag_name.trim().trim_start_matches('v');
-            let cur_ver = current_launcher_version.trim().trim_start_matches('v');
-            if !tag_ver.is_empty() && !tag_ver.eq_ignore_ascii_case(cur_ver) {
+            if is_version_newer(current_launcher_version, &rel.tag_name) {
                 if let Some(la) = rel.assets.iter().find(|a| is_launcher_exe_asset(&a.name)) {
                     launcher_update_available = true;
                     launcher_asset_name = Some(la.name.clone());
@@ -602,15 +666,13 @@ pub async fn check_github_updates(
         }
     }
 
-    // Trigger mandatory update ONLY when installed port is outdated (never trap uninstalled port!)
-    // or when a newer launcher binary is available.
+    // Trigger mandatory update ONLY when installed port is strictly outdated (never trap uninstalled port
+    // or a newer local build!) or when a strictly newer launcher binary is available.
     let port_update_needed = port_installed_on_disk
         && !installed_version.eq_ignore_ascii_case("local")
         && !installed_version.eq_ignore_ascii_case("not-installed")
         && latest_release.as_ref().is_some_and(|rel| {
-            let cur = installed_version.trim().trim_start_matches('v');
-            let tag = rel.tag_name.trim().trim_start_matches('v');
-            !tag.is_empty() && !cur.eq_ignore_ascii_case(tag) && recommended_asset.is_some()
+            is_version_newer(installed_version, &rel.tag_name) && recommended_asset.is_some()
         });
     let has_update = port_update_needed || launcher_update_available;
 
@@ -1016,11 +1078,53 @@ pub async fn self_update_launcher(
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid = std::process::id();
         let cmd_path = tmp_dir.join("apply-update.cmd");
         let cur_str = current_exe.to_string_lossy();
+        let old_str = current_exe.with_extension("exe.old");
+        let old_str = old_str.to_string_lossy();
         let new_str = new_exe.to_string_lossy();
+        let cur_dir = current_exe
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+
+        // Wait until this process (and its WebView2 file lock) exits, safely swap
+        // cross-volume if TEMP is on another drive, verify the new exe is in place,
+        // and launch the updated binary cleanly without breaking the pending IPC return.
         let script = format!(
-            "@echo off\r\nping 127.0.0.1 -n 2 > nul\r\nmove /Y \"{new_str}\" \"{cur_str}\" > nul\r\nstart \"\" \"{cur_str}\"\r\ndel \"%~f0\"\r\n"
+            "@echo off\r\n\
+             setlocal EnableExtensions\r\n\
+             set \"PID={pid}\"\r\n\
+             set /a TRIES=0\r\n\
+             :wait_pid\r\n\
+             tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n\
+             if not errorlevel 1 (\r\n\
+               set /a TRIES+=1\r\n\
+               if %TRIES% LSS 30 (\r\n\
+                 powershell -NoProfile -Command \"Start-Sleep -Milliseconds 350\" >nul 2>&1\r\n\
+                 goto wait_pid\r\n\
+               )\r\n\
+             )\r\n\
+             set /a SWAPS=0\r\n\
+             :do_swap\r\n\
+             if exist \"{old_str}\" del /F /Q \"{old_str}\" >nul 2>&1\r\n\
+             if exist \"{cur_str}\" move /Y \"{cur_str}\" \"{old_str}\" >nul 2>&1\r\n\
+             copy /Y \"{new_str}\" \"{cur_str}\" >nul 2>&1\r\n\
+             if exist \"{cur_str}\" (\r\n\
+               del /F /Q \"{new_str}\" >nul 2>&1\r\n\
+               del /F /Q \"{old_str}\" >nul 2>&1\r\n\
+               start \"\" /D \"{cur_dir}\" \"{cur_str}\"\r\n\
+               del \"%~f0\" >nul 2>&1\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             set /a SWAPS+=1\r\n\
+             if %SWAPS% LSS 15 (\r\n\
+               powershell -NoProfile -Command \"Start-Sleep -Milliseconds 400\" >nul 2>&1\r\n\
+               goto do_swap\r\n\
+             )\r\n\
+             if exist \"{old_str}\" move /Y \"{old_str}\" \"{cur_str}\" >nul 2>&1\r\n\
+             del \"%~f0\" >nul 2>&1\r\n"
         );
         fs::write(&cmd_path, script).map_err(|e| format!("Write update script: {e}"))?;
         std::process::Command::new("cmd.exe")
@@ -1028,7 +1132,12 @@ pub async fn self_update_launcher(
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Spawn updater: {e}"))?;
-        app.exit(0);
+
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(260));
+            app_handle.exit(0);
+        });
     }
 
     Ok(())

@@ -119,7 +119,7 @@ export const translations = {
     // Russian Voiceover (MGV Dub)
     ruDubTitle: 'Русская озвучка GTA 6 (MGV Dub — Автоустановка)',
     ruDubSubtitle:
-      'Автоматическое резервное копирование оригинальных .rpf, скачивание russiamod.zip (или выбор локального архива/папки) и безопасное восстановление оригинала.',
+      'Автоматическое резервное копирование оригинальных .rpf, загрузка с выбранного сервера и безопасное восстановление оригинала.',
     ruDubInstalled: 'Установлена',
     ruDubNotInstalled: 'Не установлена',
     ruDubBackupReady: 'Бэкап создан',
@@ -135,7 +135,7 @@ export const translations = {
     ruDubCleanupTempLabel:
       'Удалить временные файлы / архив после установки (освободить ~21–28 ГБ)',
     ruDubBackupBtn: 'Сделать резервную копию файлов игры',
-    ruDubDownloadInstallBtn: 'Скачать и установить (russiamod.zip)',
+    ruDubDownloadInstallBtn: 'Скачать и установить',
     ruDubLocalZipBtn: 'Из локального .zip',
     ruDubLocalDirBtn: 'Из папки',
     ruDubUninstallBtn: 'Удалить озвучку (восстановить оригинал)',
@@ -293,6 +293,13 @@ export const translations = {
     ghSelectVersion: 'Версия релиза',
     ghPrereleaseBadge: 'PRE-RELEASE',
     ghInstallSelectedTag: 'Установить выбранный тег',
+    shaderCompileModeTitle: 'Режим компиляции шейдеров (Cold PSO)',
+    shaderCompileModePrecompile: 'Скомпилировать всё сразу (Рекомендуется — минимум фризов)',
+    shaderCompileModeOnTheFly: 'Как раньше — компиляция по ходу игры (on-the-fly)',
+    optiscalerModeLabel: 'Режим OptiScaler (dxgi.dll)',
+    ruDubRecommendedBadge: 'Рекомендуется (Яндекс.Диск / Dokpub)',
+    ruDubPrimaryLabel: 'Основная ссылка (Yandex / Dokpub)',
+    ruDubMirrorLabel: 'Зеркало (slasher1337.ru)',
   },
   en: {
     brand: 'RAGE Workshop',
@@ -423,7 +430,7 @@ export const translations = {
     ruDubCleanupTempLabel:
       'Delete temporary files / archive after install (free ~21–28 GB)',
     ruDubBackupBtn: 'Backup Game Files',
-    ruDubDownloadInstallBtn: 'Download & Install (russiamod.zip)',
+    ruDubDownloadInstallBtn: 'Download & Install',
     ruDubLocalZipBtn: 'From local .zip',
     ruDubLocalDirBtn: 'From folder',
     ruDubUninstallBtn: 'Uninstall Voiceover',
@@ -577,6 +584,13 @@ export const translations = {
     ghSelectVersion: 'Release version',
     ghPrereleaseBadge: 'PRE-RELEASE',
     ghInstallSelectedTag: 'Install selected tag',
+    shaderCompileModeTitle: 'Shader Compilation Mode (Cold PSO)',
+    shaderCompileModePrecompile: 'Precompile all at once (Recommended — fewest stutters)',
+    shaderCompileModeOnTheFly: 'Legacy — compile on-the-fly during gameplay',
+    optiscalerModeLabel: 'OptiScaler Mode (dxgi.dll)',
+    ruDubRecommendedBadge: 'Recommended (Yandex.Disk / Dokpub)',
+    ruDubPrimaryLabel: 'Primary link (Yandex / Dokpub)',
+    ruDubMirrorLabel: 'Mirror (slasher1337.ru)',
   },
 } as const;
 

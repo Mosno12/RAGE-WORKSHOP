@@ -24,6 +24,20 @@ export const PRESET_CATEGORIES: PresetCategoryMeta[] = [
     pillEn: 'FPS',
   },
   {
+    id: 'optiscaler',
+    groupRu: 'OptiScaler + Streamline + XeFG',
+    groupEn: 'OptiScaler + Streamline + XeFG',
+    pillRu: 'OptiScaler + XeFG',
+    pillEn: 'OptiScaler + XeFG',
+  },
+  {
+    id: 'boost',
+    groupRu: 'Бусты FPS / Latency / Чёткость',
+    groupEn: 'FPS / Latency / Clarity Boosts',
+    pillRu: 'Бусты',
+    pillEn: 'Boosts',
+  },
+  {
     id: 'dlss',
     groupRu: 'NVIDIA DLSS и MFG',
     groupEn: 'NVIDIA DLSS & MFG',
@@ -116,6 +130,7 @@ export function applyPresetToOptions(
     preloadThreads: prev.preloadThreads,
     mfgUnlocker: preset.options.mfgUnlocker || prev.mfgUnlocker,
     noTearing: prev.noTearing,
+    shaderCompileMode: prev.shaderCompileMode || preset.options.shaderCompileMode || 'precompile_all',
   };
 }
 

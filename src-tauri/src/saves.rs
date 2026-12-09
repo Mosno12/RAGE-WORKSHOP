@@ -14,6 +14,9 @@ use crate::models::{LauncherConfig, SaveBackupEntry, SavesOverview, TaskProgress
 
 const SAVE_100_GITHUB_URL: &str =
     "https://raw.githubusercontent.com/Mosno12/RAGE-WORKSHOP/main/assets/GTA6_saves_100.zip";
+const SAVE_PROLOGUE_GITHUB_URL: &str =
+    "https://raw.githubusercontent.com/Mosno12/RAGE-WORKSHOP/main/assets/GTA6_saves_prologue.zip";
+const EMBEDDED_PROLOGUE_SAVE: &[u8] = include_bytes!("../../assets/GTA6_saves_prologue.zip");
 
 fn dir_stats(dir: &Path) -> (u64, u64, Option<String>) {
     if !dir.is_dir() {
@@ -192,15 +195,23 @@ pub fn zip_directory(
 }
 
 fn sanitize_rel(name: &str) -> Option<PathBuf> {
-    // Skip non-save documentation files packaged at archive root
-    if name.eq_ignore_ascii_case("readme.txt") {
+    let norm = name.replace('\\', "/");
+    let file_lower = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if file_lower == "readme.txt" {
         return None;
     }
-    // Strip optional leading "saves/" wrapper from external archives
-    let stripped = name
-        .strip_prefix("saves/")
-        .or_else(|| name.strip_prefix("saves\\"))
-        .unwrap_or(name);
+    // Strip leading wrappers like "saves/" or "victory/data/7952987A/saves/" from external archives
+    let stripped = if let Some(idx) = norm.to_ascii_lowercase().find("/saves/") {
+        &norm[idx + "/saves/".len()..]
+    } else if let Some(rest) = norm.strip_prefix("saves/").or_else(|| norm.strip_prefix("SAVES/")) {
+        rest
+    } else {
+        &norm
+    };
     let mut clean = PathBuf::new();
     for c in Path::new(stripped).components() {
         match c {
@@ -406,17 +417,17 @@ pub fn restore_save_with_events(
     Ok(get_saves_overview_for_dir(tid, &title_dir))
 }
 
-fn find_local_100_save_asset() -> Option<PathBuf> {
+fn find_local_save_asset(file_name: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("assets").join("GTA6_saves_100.zip"));
+            candidates.push(dir.join("assets").join(file_name));
             if let Some(p1) = dir.parent() {
-                candidates.push(p1.join("assets").join("GTA6_saves_100.zip"));
+                candidates.push(p1.join("assets").join(file_name));
                 if let Some(p2) = p1.parent() {
-                    candidates.push(p2.join("assets").join("GTA6_saves_100.zip"));
+                    candidates.push(p2.join("assets").join(file_name));
                     if let Some(p3) = p2.parent() {
-                        candidates.push(p3.join("assets").join("GTA6_saves_100.zip"));
+                        candidates.push(p3.join("assets").join(file_name));
                     }
                 }
             }
@@ -425,9 +436,13 @@ fn find_local_100_save_asset() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-pub async fn install_100_percent_save_with_events(
+async fn install_packaged_save_with_events(
     app: &AppHandle,
     cfg: &LauncherConfig,
+    asset_file_name: &str,
+    github_url: &str,
+    backup_label: &str,
+    embedded_bytes: Option<&[u8]>,
     task_id: &str,
 ) -> Result<SavesOverview, String> {
     let emit = |phase: &str, pct: f64, msg: String, speed: Option<f64>, done: bool| {
@@ -445,53 +460,53 @@ pub async fn install_100_percent_save_with_events(
         );
     };
 
-    emit("downloading", 5.0, "Downloading 100% save from GitHub (Mosno12/RAGE-WORKSHOP)...".into(), Some(0.0), false);
-
-    let tmp_dir = std::env::temp_dir().join("rage-workshop-save100");
+    let tmp_dir = std::env::temp_dir().join("rage-workshop-savepack");
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("Create temp dir: {e}"))?;
-    let archive_path = tmp_dir.join("GTA6_saves_100.zip");
-    let mut downloaded_ok = false;
+    let archive_path = tmp_dir.join(asset_file_name);
 
-    if let Ok(client) = reqwest::Client::builder()
-        .user_agent("RAGE-Workshop/1.0")
-        .timeout(Duration::from_secs(60))
-        .build()
-    {
-        if let Ok(resp) = client.get(SAVE_100_GITHUB_URL).send().await {
-            if resp.status().is_success() {
-                let total = resp.content_length().unwrap_or(0);
-                let mut f = File::create(&archive_path).map_err(|e| format!("Create zip: {e}"))?;
-                let mut stream = resp.bytes_stream();
-                let mut got = 0u64;
-                let started = Instant::now();
-                let mut last_emit = Instant::now();
-                while let Some(chunk_res) = stream.next().await {
-                    let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
-                    f.write_all(&chunk).map_err(|e| format!("Write chunk: {e}"))?;
-                    got += chunk.len() as u64;
-                    if last_emit.elapsed() >= Duration::from_millis(80) {
-                        let speed = (got as f64 / 1_048_576.0) / started.elapsed().as_secs_f64().max(0.001);
-                        let pct = if total > 0 { 5.0 + (got as f64 / total as f64) * 50.0 } else { 30.0 };
-                        emit("downloading", pct, "Downloading 100% save archive...".into(), Some((speed * 10.0).round() / 10.0), false);
-                        last_emit = Instant::now();
+    let source_zip = if let Some(local) = find_local_save_asset(asset_file_name) {
+        emit("downloading", 50.0, format!("Подготовка локального сохранения ({asset_file_name})..."), None, false);
+        local
+    } else if let Some(raw) = embedded_bytes {
+        emit("downloading", 50.0, format!("Распаковка встроенного сохранения ({asset_file_name})..."), None, false);
+        fs::write(&archive_path, raw).map_err(|e| format!("Write embedded save: {e}"))?;
+        archive_path.clone()
+    } else {
+        emit("downloading", 5.0, format!("Загрузка сохранения {asset_file_name}..."), Some(0.0), false);
+        let mut downloaded_ok = false;
+        if let Ok(client) = reqwest::Client::builder()
+            .user_agent("RAGE-Workshop/1.3")
+            .timeout(Duration::from_secs(60))
+            .build()
+        {
+            if let Ok(resp) = client.get(github_url).send().await {
+                if resp.status().is_success() {
+                    let total = resp.content_length().unwrap_or(0);
+                    let mut f = File::create(&archive_path).map_err(|e| format!("Create zip: {e}"))?;
+                    let mut stream = resp.bytes_stream();
+                    let mut got = 0u64;
+                    let started = Instant::now();
+                    let mut last_emit = Instant::now();
+                    while let Some(chunk_res) = stream.next().await {
+                        let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
+                        f.write_all(&chunk).map_err(|e| format!("Write chunk: {e}"))?;
+                        got += chunk.len() as u64;
+                        if last_emit.elapsed() >= Duration::from_millis(80) {
+                            let speed = (got as f64 / 1_048_576.0) / started.elapsed().as_secs_f64().max(0.001);
+                            let pct = if total > 0 { 5.0 + (got as f64 / total as f64) * 50.0 } else { 30.0 };
+                            emit("downloading", pct, format!("Загрузка {asset_file_name}..."), Some((speed * 10.0).round() / 10.0), false);
+                            last_emit = Instant::now();
+                        }
                     }
+                    f.flush().ok();
+                    downloaded_ok = true;
                 }
-                f.flush().ok();
-                downloaded_ok = true;
             }
         }
-    }
-
-    let source_zip = if downloaded_ok {
+        if !downloaded_ok {
+            return Err(format!("Архив сохранения {asset_file_name} недоступен онлайн и не найден локально."));
+        }
         archive_path.clone()
-    } else if let Some(local) = find_local_100_save_asset() {
-        emit("downloading", 55.0, "Using local assets/GTA6_saves_100.zip...".into(), None, false);
-        local
-    } else {
-        return Err(
-            "100% save archive is not yet published at github.com/Mosno12/RAGE-WORKSHOP (assets/GTA6_saves_100.zip) and no local copy was found."
-                .into(),
-        );
     };
 
     let data_override = cfg
@@ -502,16 +517,156 @@ pub async fn install_100_percent_save_with_events(
         .unwrap_or("");
     let (tid, title_dir) = resolve_larp_title_data_dir(cfg, data_override);
 
-    restore_or_import_into_saves(&title_dir, &source_zip, "pre-100pct", |pct, msg| {
+    restore_or_import_into_saves(&title_dir, &source_zip, backup_label, |pct, msg| {
         let mapped = 55.0 + (pct / 100.0) * 45.0;
         emit("installing", mapped, msg.to_string(), None, mapped >= 100.0);
     })?;
 
-    if downloaded_ok {
+    if archive_path.is_file() {
         let _ = fs::remove_file(&archive_path);
     }
 
     Ok(get_saves_overview_for_dir(tid, &title_dir))
+}
+
+pub async fn install_100_percent_save_with_events(
+    app: &AppHandle,
+    cfg: &LauncherConfig,
+    task_id: &str,
+) -> Result<SavesOverview, String> {
+    install_packaged_save_with_events(
+        app,
+        cfg,
+        "GTA6_saves_100.zip",
+        SAVE_100_GITHUB_URL,
+        "pre-100pct",
+        None,
+        task_id,
+    )
+    .await
+}
+
+pub async fn install_prologue_save_with_events(
+    app: &AppHandle,
+    cfg: &LauncherConfig,
+    task_id: &str,
+) -> Result<SavesOverview, String> {
+    install_packaged_save_with_events(
+        app,
+        cfg,
+        "GTA6_saves_prologue.zip",
+        SAVE_PROLOGUE_GITHUB_URL,
+        "pre-prologue",
+        Some(EMBEDDED_PROLOGUE_SAVE),
+        task_id,
+    )
+    .await
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoBackupState {
+    file_count: u64,
+    total_size_bytes: u64,
+    modified_at: Option<String>,
+    backup_zip: String,
+    backed_up_at: String,
+}
+
+/// Automatically snapshots `saves/` into `saves_backups/saves-auto-<stamp>.zip`
+/// if saves exist and changed since the previous auto-snapshot (keeping at most 3 auto snapshots),
+/// and writes `.bak` safety copies of `settings.xml` and `menu_style.ini` when present.
+pub fn create_session_auto_backup_if_changed(cfg: &LauncherConfig) -> Result<Option<String>, String> {
+    let data_override = cfg
+        .ports
+        .iter()
+        .find(|p| p.id == cfg.active_port_id)
+        .map(|p| p.data_dir.as_str())
+        .unwrap_or("");
+    let (_, title_dir) = resolve_larp_title_data_dir(cfg, data_override);
+    let saves_dir = title_dir.join("saves");
+    let backups_dir = title_dir.join("saves_backups");
+
+    // Also keep `.bak` copies of port/game config files up to date.
+    if let Some(port) = cfg.ports.iter().find(|p| p.id == cfg.active_port_id) {
+        if let Some(bin_dir) = Path::new(port.exe_path.trim()).parent() {
+            for cfg_name in ["settings.xml", "menu_style.ini", "OptiScaler.ini"] {
+                let src = bin_dir.join(cfg_name);
+                if src.is_file() {
+                    let bak = bin_dir.join(format!("{cfg_name}.bak"));
+                    let _ = fs::copy(&src, &bak);
+                }
+            }
+        }
+    }
+    let title_xml = title_dir.join("settings.xml");
+    if title_xml.is_file() {
+        let _ = fs::copy(&title_xml, title_dir.join("settings.xml.bak"));
+    }
+
+    if !saves_dir.is_dir() {
+        return Ok(None);
+    }
+    let (total_size_bytes, file_count, modified_at) = dir_stats(&saves_dir);
+    if file_count == 0 {
+        return Ok(None);
+    }
+
+    let state_path = backups_dir.join(".rage-workshop-save-state.json");
+    if let Ok(raw) = fs::read_to_string(&state_path) {
+        if let Ok(prev) = serde_json::from_str::<AutoBackupState>(&raw) {
+            if prev.file_count == file_count
+                && prev.total_size_bytes == total_size_bytes
+                && prev.modified_at == modified_at
+                && Path::new(&prev.backup_zip).is_file()
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    fs::create_dir_all(&backups_dir).map_err(|e| format!("Create backups dir: {e}"))?;
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let dest = backups_dir.join(format!("saves-auto-{stamp}.zip"));
+    zip_directory(&saves_dir, &dest, |_, _| {})?;
+
+    // Prune older `saves-auto-*.zip` archives, keeping newest 3.
+    if let Ok(rd) = fs::read_dir(&backups_dir) {
+        let mut auto_zips: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if p.is_file() && name.starts_with("saves-auto-") && name.ends_with(".zip") {
+                    let mod_t = e
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    Some((mod_t, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        auto_zips.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old_path) in auto_zips.into_iter().skip(3) {
+            let _ = fs::remove_file(old_path);
+        }
+    }
+
+    let state = AutoBackupState {
+        file_count,
+        total_size_bytes,
+        modified_at,
+        backup_zip: dest.to_string_lossy().to_string(),
+        backed_up_at: Utc::now().to_rfc3339(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&state) {
+        let _ = fs::write(&state_path, json);
+    }
+
+    Ok(Some(dest.to_string_lossy().to_string()))
 }
 
 #[cfg(test)]

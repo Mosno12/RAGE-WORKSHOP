@@ -54,6 +54,8 @@ export interface LaunchOptions {
   customF10Mode: boolean;
   hiresSleep: boolean;
   devLog: boolean;
+  optiscalerMode: string;
+  shaderCompileMode: string;
 }
 
 export interface LauncherConfig {
@@ -80,7 +82,17 @@ export interface LaunchPresetInfo {
   descRu: string;
   descEn: string;
   badge: string;
-  category: 'stock' | 'fps' | 'dlss' | 'fsr' | 'visual' | 'low_vram' | 'maintenance' | string;
+  category:
+    | 'stock'
+    | 'fps'
+    | 'optiscaler'
+    | 'dlss'
+    | 'fsr'
+    | 'visual'
+    | 'boost'
+    | 'low_vram'
+    | 'maintenance'
+    | string;
   preferredConsole: ConsoleModel | null;
   targetGpuRu: string;
   targetGpuEn: string;
@@ -354,6 +366,7 @@ export interface ViseStatus {
 export interface RuDubTargetFileStatus {
   fileName: string;
   stageName: string;
+  relPath: string;
   existsInGame: boolean;
   gameSizeBytes: number;
   backedUp: boolean;
@@ -363,6 +376,8 @@ export interface RuDubTargetFileStatus {
 
 export interface RuDubStatus {
   downloadUrl: string;
+  primaryUrl: string;
+  mirrorUrl: string;
   gameDir: string;
   gameDirValid: boolean;
   gameDriveFreeBytes: number;
@@ -382,4 +397,79 @@ export interface RuDubStatus {
   partialArchiveBytes: number;
   busy: boolean;
   targets: RuDubTargetFileStatus[];
+}
+
+export interface DetectedDownloadArchive {
+  kind: 'optiscaler' | 'streamline' | 'dlss' | 'dlssg' | string;
+  fileName: string;
+  path: string;
+  sizeBytes: number;
+}
+
+export interface UpscalerStackStatus {
+  binDir: string;
+  optiscalerInstalled: boolean;
+  optiscalerStandby?: boolean;
+  optiscalerProxyName: string | null;
+  optiscalerVersion: string | null;
+  optiscalerReleaseTag?: string | null;
+  optiscalerLatestVersion?: string | null;
+  optiscalerUpdateAvailable?: boolean;
+  optiscalerIniExists: boolean;
+  fgInput: string | null;
+  fgOutput: string | null;
+  dx12Upscaler: string | null;
+  xefgInterpolation: string | null;
+  shortcutKey: string | null;
+  streamlineDir: string;
+  streamlineReady: boolean;
+  streamlineDllCount: number;
+  streamlineVersion: string | null;
+  dlssVersion: string | null;
+  dlssgVersion: string | null;
+  dlssdVersion: string | null;
+  xefgReady: boolean;
+  xefgVersion: string | null;
+  xessVersion: string | null;
+  fakenvapiPresent: boolean;
+  nukemPresent: boolean;
+  detectedArchives: DetectedDownloadArchive[];
+}
+
+export interface WorkshopHealthSummary {
+  updatedAt: string;
+  stateFilePath: string;
+  launcherVersion: string;
+  launcherUpToDate: boolean | null;
+  latestLauncherTag: string | null;
+  portId: string;
+  portInstalled: boolean;
+  portVersion: string;
+  portUpToDate: boolean | null;
+  latestPortTag: string | null;
+  gameDirOk: boolean;
+  viseInstalled: boolean;
+  viseVersion: string | null;
+  viseUpToDate: boolean | null;
+  ruDubInstalled: boolean;
+  ruDubHasBackup: boolean;
+  ruDubPatchedCount: number;
+  ruDubTotalTargets: number;
+  optiscalerInstalled: boolean;
+  streamlineReady: boolean;
+  xefgReady: boolean;
+  modsTotal: number;
+  modsEnabled: number;
+  savesExists: boolean;
+  savesContainerCount: number;
+  savesFileCount: number;
+  savesTotalBytes: number;
+  savesModifiedAt: string | null;
+  savesBackupCount: number;
+  lastSaveBackupAt: string | null;
+  shaderCacheWarmed: boolean;
+  packedShaderCount: number;
+  packedBlobCount: number;
+  looseCacheFiles: number;
+  lastAutoPackAt: string | null;
 }

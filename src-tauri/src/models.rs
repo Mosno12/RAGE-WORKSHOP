@@ -75,6 +75,14 @@ fn default_preload_threads() -> String {
     "auto".into()
 }
 
+fn default_optiscaler_mode() -> String {
+    "auto".into()
+}
+
+fn default_shader_compile_mode() -> String {
+    "precompile_all".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchOptions {
@@ -119,6 +127,10 @@ pub struct LaunchOptions {
     pub hires_sleep: bool,
     #[serde(default)]
     pub dev_log: bool,
+    #[serde(default = "default_optiscaler_mode")]
+    pub optiscaler_mode: String, // "auto" | "off" | "dlss_xefg_2x" | "dlss_xefg_3x" | "dlss_fsrfg" | "dlss_nukems"
+    #[serde(default = "default_shader_compile_mode")]
+    pub shader_compile_mode: String, // "precompile_all" | "on_the_fly"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,6 +477,8 @@ pub struct ViseStatus {
 pub struct RuDubTargetFileStatus {
     pub file_name: String,
     pub stage_name: String,
+    #[serde(default)]
+    pub rel_path: String,
     pub exists_in_game: bool,
     pub game_size_bytes: u64,
     pub backed_up: bool,
@@ -476,6 +490,10 @@ pub struct RuDubTargetFileStatus {
 #[serde(rename_all = "camelCase")]
 pub struct RuDubStatus {
     pub download_url: String,
+    #[serde(default)]
+    pub primary_url: String,
+    #[serde(default)]
+    pub mirror_url: String,
     pub game_dir: String,
     pub game_dir_valid: bool,
     pub game_drive_free_bytes: u64,
@@ -495,4 +513,89 @@ pub struct RuDubStatus {
     pub partial_archive_bytes: u64,
     pub busy: bool,
     pub targets: Vec<RuDubTargetFileStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedDownloadArchive {
+    pub kind: String, // "optiscaler" | "streamline" | "dlss" | "dlssg"
+    pub file_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpscalerStackStatus {
+    pub bin_dir: String,
+    pub optiscaler_installed: bool,
+    #[serde(default)]
+    pub optiscaler_standby: bool,
+    pub optiscaler_proxy_name: Option<String>,
+    pub optiscaler_version: Option<String>,
+    #[serde(default)]
+    pub optiscaler_release_tag: Option<String>,
+    #[serde(default)]
+    pub optiscaler_latest_version: Option<String>,
+    #[serde(default)]
+    pub optiscaler_update_available: bool,
+    pub optiscaler_ini_exists: bool,
+    pub fg_input: Option<String>,
+    pub fg_output: Option<String>,
+    pub dx12_upscaler: Option<String>,
+    pub xefg_interpolation: Option<String>,
+    pub shortcut_key: Option<String>,
+    pub streamline_dir: String,
+    pub streamline_ready: bool,
+    pub streamline_dll_count: usize,
+    pub streamline_version: Option<String>,
+    pub dlss_version: Option<String>,
+    pub dlssg_version: Option<String>,
+    pub dlssd_version: Option<String>,
+    pub xefg_ready: bool,
+    pub xefg_version: Option<String>,
+    pub xess_version: Option<String>,
+    pub fakenvapi_present: bool,
+    pub nukem_present: bool,
+    pub detected_archives: Vec<DetectedDownloadArchive>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkshopHealthSummary {
+    pub updated_at: String,
+    pub state_file_path: String,
+    pub launcher_version: String,
+    pub launcher_up_to_date: Option<bool>,
+    pub latest_launcher_tag: Option<String>,
+    pub port_id: String,
+    pub port_installed: bool,
+    pub port_version: String,
+    pub port_up_to_date: Option<bool>,
+    pub latest_port_tag: Option<String>,
+    pub game_dir_ok: bool,
+    pub vise_installed: bool,
+    pub vise_version: Option<String>,
+    pub vise_up_to_date: Option<bool>,
+    pub ru_dub_installed: bool,
+    pub ru_dub_has_backup: bool,
+    pub ru_dub_patched_count: usize,
+    pub ru_dub_total_targets: usize,
+    pub optiscaler_installed: bool,
+    pub streamline_ready: bool,
+    pub xefg_ready: bool,
+    pub mods_total: usize,
+    pub mods_enabled: usize,
+    pub saves_exists: bool,
+    pub saves_container_count: u64,
+    pub saves_file_count: u64,
+    pub saves_total_bytes: u64,
+    pub saves_modified_at: Option<String>,
+    pub saves_backup_count: usize,
+    pub last_save_backup_at: Option<String>,
+    pub shader_cache_warmed: bool,
+    pub packed_shader_count: u64,
+    pub packed_blob_count: u64,
+    pub loose_cache_files: u64,
+    pub last_auto_pack_at: Option<String>,
 }

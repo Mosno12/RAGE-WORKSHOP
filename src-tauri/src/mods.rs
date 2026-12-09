@@ -136,7 +136,12 @@ pub fn list_mods_in_dirs(dirs: &[PathBuf]) -> Vec<ModEntry> {
                 .and_then(|m| m.modified().ok())
                 .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
                 .unwrap_or_default();
-            let sha256 = sha256_file(&path);
+            // Skip synchronous full-file SHA-256 on oversized >16 MiB DLLs so the Mods tab opens instantaneously.
+            let sha256 = if size_bytes <= 16 * 1024 * 1024 {
+                sha256_file(&path)
+            } else {
+                String::new()
+            };
             entries.push(ModEntry {
                 id: full_str.clone(),
                 file_name,

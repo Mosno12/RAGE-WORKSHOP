@@ -171,15 +171,27 @@ fn emit_compile_event(
             } else {
                 5.0
             };
-            let eta_str = if total > made && rate > 1.0 {
+            let msg = if made < 300 || rate < 12.0 {
+                format!(
+                    "{made} / {total} PSO — компилируются тяжёлые шейдеры, загрузка скоро ускорится... | compiled={compiled} loaded={loaded} queued={blobs_queued}"
+                )
+            } else if total > made {
                 let rem = ((total - made) as f64 / rate).round() as u64;
-                format!(", ETA {}", format_eta_secs(rem))
+                if rem > 1200 {
+                    format!(
+                        "{made} / {total} PSO — компилируются тяжёлые шейдеры, загрузка скоро ускорится... | compiled={compiled} loaded={loaded} queued={blobs_queued}"
+                    )
+                } else {
+                    format!(
+                        "{made} / {total} PSO ({rate:.0} PSO/s, ETA {}) | compiled={compiled} loaded={loaded} queued={blobs_queued}",
+                        format_eta_secs(rem)
+                    )
+                }
             } else {
-                String::new()
+                format!(
+                    "{made} / {total} PSO ({rate:.0} PSO/s) | compiled={compiled} loaded={loaded} queued={blobs_queued}"
+                )
             };
-            let msg = format!(
-                "{made} / {total} PSO ({rate:.0} PSO/s{eta_str}) | compiled={compiled} loaded={loaded} queued={blobs_queued}"
-            );
             let _ = app.emit(
                 "task-progress",
                 TaskProgressEvent {
@@ -377,7 +389,7 @@ pub fn build_launch_spec(
         env.insert("LARP_TITLE_PROFILE".into(), "off".into());
         env.insert("LARP_TEXTURE_DETAIL".into(), "full".into());
     } else {
-        if is_first_compile {
+        if is_first_compile && opts.shader_compile_mode != "on_the_fly" {
             env.insert("LARP_PREWARM_COLD".into(), "all".into());
         }
 
@@ -493,13 +505,40 @@ pub fn build_launch_spec(
             }
             None
         };
+        let opti_wanted = !compile_mode && crate::optiscaler::should_enable_optiscaler(opts);
+        let opti_present = crate::optiscaler::detect_optiscaler_proxy(exe_dir).is_some();
+        let streamline_sub = find_subdir("streamline");
+        let dlss_sub = find_subdir("dlss");
+
         if let Some(fsr) = find_subdir("fsr") {
             env.insert("LARP_FSR_PATH".into(), fsr.to_string_lossy().to_string());
         }
-        if let Some(dlss) = find_subdir("dlss") {
-            let s = dlss.to_string_lossy().to_string();
-            env.insert("LARP_DLSS_PATH".into(), s.clone());
-            env.insert("LARP_STREAMLINE_DIR".into(), s);
+        if let Some(ref dlss) = dlss_sub {
+            env.insert(
+                "LARP_DLSS_PATH".into(),
+                dlss.to_string_lossy().to_string(),
+            );
+        } else if let Some(ref sl) = streamline_sub {
+            env.insert(
+                "LARP_DLSS_PATH".into(),
+                sl.to_string_lossy().to_string(),
+            );
+        }
+        // Prioritize explicit `<bin>/streamline` folder for Streamline SDK v2.14+, falling back to `dlss/`.
+        if let Some(ref sl) = streamline_sub {
+            env.insert(
+                "LARP_STREAMLINE_DIR".into(),
+                sl.to_string_lossy().to_string(),
+            );
+        } else if let Some(ref dlss) = dlss_sub {
+            env.insert(
+                "LARP_STREAMLINE_DIR".into(),
+                dlss.to_string_lossy().to_string(),
+            );
+        }
+        if opti_wanted && opti_present {
+            // Allow custom newer Streamline/DLSS/XeFG DLLs ONLY when OptiScaler preset/mode is active.
+            env.insert("LARP_STREAMLINE_VERIFY".into(), "0".into());
         }
         if let Some(dittosr) = find_subdir("dittosr") {
             env.insert(
@@ -550,6 +589,8 @@ fn launch_process_internal(
     state: Arc<Mutex<RunningGame>>,
     cfg: &LauncherConfig,
     compile_mode: bool,
+    bg_finalize_active: Arc<AtomicBool>,
+    pending_close_exit: Arc<AtomicBool>,
 ) -> Result<ProcessStatus, String> {
     {
         let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
@@ -591,6 +632,15 @@ fn launch_process_internal(
     let mut disabled_vise: Vec<String> = Vec::new();
     if let Some(dir) = port_exe.parent() {
         disabled_vise = crate::vise::sanitize_vise_conflicts(dir);
+        let enable_opti = !compile_mode && crate::optiscaler::should_enable_optiscaler(&cfg.launch_options);
+        crate::optiscaler::set_optiscaler_runtime_active(dir, enable_opti);
+        if enable_opti {
+            crate::optiscaler::sync_optiscaler_before_launch(
+                dir,
+                &cfg.launch_options.optiscaler_mode,
+                &cfg.launch_options.frame_gen,
+            );
+        }
         cmd.current_dir(dir);
     }
 
@@ -860,10 +910,17 @@ fn launch_process_internal(
                         task_id: "compile-all".into(),
                         phase: "compiling".into(),
                         percent: pct,
-                        message: format!(
-                            "Compiling shaders & pipelines... ({} loose shaders, {} loose blobs)",
-                            cur.loose_shader_files, cur.loose_blob_files
-                        ),
+                        message: if delta_total < 500 {
+                            format!(
+                                "Компилируются тяжёлые шейдеры ({} файлов), загрузка скоро ускорится...",
+                                cur.loose_shader_files + cur.loose_blob_files
+                            )
+                        } else {
+                            format!(
+                                "Компиляция шейдеров и пайплайнов... ({} шейдеров, {} пайплайнов)",
+                                cur.loose_shader_files, cur.loose_blob_files
+                            )
+                        },
                         speed_mb_s: None,
                         done: false,
                         error: None,
@@ -883,6 +940,8 @@ fn launch_process_internal(
     let app_w = app.clone();
     let exited_w = Arc::clone(&child_exited);
     let cancel_w = Arc::clone(&cancel_flag);
+    let bg_active_w = Arc::clone(&bg_finalize_active);
+    let pending_exit_w = Arc::clone(&pending_close_exit);
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_millis(250));
@@ -914,6 +973,7 @@ fn launch_process_internal(
                 }
             };
             if let Some(code) = exited {
+                bg_active_w.store(true, Ordering::SeqCst);
                 exited_w.store(true, Ordering::Release);
                 let _ = app_w.emit("game-exited", serde_json::json!({ "pid": pid, "code": code }));
                 let cancelled = cancel_w.load(Ordering::Acquire);
@@ -992,6 +1052,7 @@ fn launch_process_internal(
                                     "cache-packed",
                                     serde_json::json!({ "ok": true, "message": summary }),
                                 );
+                                crate::diagnostics::record_last_auto_pack_timestamp();
                             }
                             Err(err) => {
                                 let _ = app_w.emit(
@@ -1015,7 +1076,9 @@ fn launch_process_internal(
                     }
                 } else if !cancelled && auto_pack_enabled {
                     let post_cache = get_cache_status(&cfg_after);
-                    if should_auto_pack(&pre_cache, &post_cache, is_first_compile) {
+                    let has_any_loose =
+                        post_cache.loose_shader_files + post_cache.loose_blob_files > 0;
+                    if has_any_loose || should_auto_pack(&pre_cache, &post_cache, is_first_compile) {
                         if dev_log_enabled {
                             let _ = app_w.emit(
                                 "game-log",
@@ -1060,6 +1123,7 @@ fn launch_process_internal(
                                     "cache-packed",
                                     serde_json::json!({ "ok": true, "message": "Shader & pipeline cache packed into shaders.pak / blobs.pak" }),
                                 );
+                                crate::diagnostics::record_last_auto_pack_timestamp();
                             }
                             Err(err) => {
                                 let _ = app_w.emit(
@@ -1082,6 +1146,30 @@ fn launch_process_internal(
                         }
                     }
                 }
+                if !compile_mode && cfg_after.auto_backup {
+                    match crate::saves::create_session_auto_backup_if_changed(&cfg_after) {
+                        Ok(Some(zip_path)) => {
+                            let _ = app_w.emit(
+                                "saves-auto-backed-up",
+                                serde_json::json!({ "ok": true, "path": zip_path }),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(_) => {}
+                    }
+                }
+                let _ = crate::diagnostics::build_and_persist_health_summary(
+                    &cfg_after,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                bg_active_w.store(false, Ordering::SeqCst);
+                if pending_exit_w.load(Ordering::SeqCst) {
+                    app_w.exit(0);
+                }
                 break;
             }
         }
@@ -1095,8 +1183,31 @@ pub fn launch_game(
     state: Arc<Mutex<RunningGame>>,
     cfg: &LauncherConfig,
 ) -> Result<ProcessStatus, String> {
+    launch_game_with_bg(
+        app,
+        state,
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+pub fn launch_game_with_bg(
+    app: AppHandle,
+    state: Arc<Mutex<RunningGame>>,
+    cfg: &LauncherConfig,
+    bg_finalize_active: Arc<AtomicBool>,
+    pending_close_exit: Arc<AtomicBool>,
+) -> Result<ProcessStatus, String> {
     let compile_mode = cfg.launch_options.preset_id == "CompileAllShaders";
-    launch_process_internal(app, state, cfg, compile_mode)
+    launch_process_internal(
+        app,
+        state,
+        cfg,
+        compile_mode,
+        bg_finalize_active,
+        pending_close_exit,
+    )
 }
 
 pub fn launch_shader_compile(
@@ -1104,7 +1215,30 @@ pub fn launch_shader_compile(
     state: Arc<Mutex<RunningGame>>,
     cfg: &LauncherConfig,
 ) -> Result<ProcessStatus, String> {
-    launch_process_internal(app, state, cfg, true)
+    launch_shader_compile_with_bg(
+        app,
+        state,
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+pub fn launch_shader_compile_with_bg(
+    app: AppHandle,
+    state: Arc<Mutex<RunningGame>>,
+    cfg: &LauncherConfig,
+    bg_finalize_active: Arc<AtomicBool>,
+    pending_close_exit: Arc<AtomicBool>,
+) -> Result<ProcessStatus, String> {
+    launch_process_internal(
+        app,
+        state,
+        cfg,
+        true,
+        bg_finalize_active,
+        pending_close_exit,
+    )
 }
 
 fn terminate_running_child(guard: &mut RunningGame) {

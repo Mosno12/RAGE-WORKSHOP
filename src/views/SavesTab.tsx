@@ -19,6 +19,7 @@ export const SavesTab: React.FC<SavesTabProps> = ({ lang, saveProgress, onNotify
   const [label, setLabel] = useState('');
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
   const [confirmInstall100, setConfirmInstall100] = useState(false);
+  const [confirmInstallPrologue, setConfirmInstallPrologue] = useState(false);
 
   const loadSaves = useCallback(async () => {
     setLoading(true);
@@ -47,6 +48,25 @@ export const SavesTab: React.FC<SavesTabProps> = ({ lang, saveProgress, onNotify
         lang === 'ru'
           ? '100% сохранение («Конец пути») установлено! Ваши прежние сохранения автоматически сохранены в бэкап.'
           : '100% story save installed! Your previous saves were automatically backed up.'
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInstallPrologueSave = async () => {
+    setBusy(true);
+    try {
+      const next = await api.installPrologueSave(newTaskId('save-prologue'));
+      setOverview(next);
+      setConfirmInstallPrologue(false);
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? 'Сохранение «Пройден пролог» установлено! Прежние сохранения автоматически сохранены в бэкап.'
+          : 'Prologue completed save installed! Your previous saves were automatically backed up.'
       );
     } catch (err) {
       onNotify('error', String(err));
@@ -144,73 +164,124 @@ export const SavesTab: React.FC<SavesTabProps> = ({ lang, saveProgress, onNotify
 
   return (
     <div className="animate-panel-enter flex flex-col gap-4">
-      {/* Featured 100% Save Card */}
-      <div className="bg-surface-container-lowest border border-primary/45 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
-        <div className="flex items-start gap-3 min-w-0 flex-1">
-          <span className="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-primary text-on-primary shrink-0">
-            <Icon name="military_tech" size={22} filled />
-          </span>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="font-headline text-base font-bold text-on-surface">
+      {/* Built-in Story Saves: 100% Complete & Prologue Completed */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div className="bg-surface-container-lowest border border-primary/45 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-start gap-3 min-w-0 flex-1">
+            <span className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-primary text-on-primary shrink-0">
+              <Icon name="military_tech" size={20} filled />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-headline text-sm font-bold text-on-surface">
+                  {lang === 'ru'
+                    ? '100% Сохранение GTA 6 — «Конец пути»'
+                    : '100% Story Save — GTA 6 Complete'}
+                </h2>
+                <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-semibold">
+                  100% • SARC0001 + SARC0015
+                </span>
+              </div>
+              <p className="text-[11px] text-on-surface-variant mt-1 leading-snug">
                 {lang === 'ru'
-                  ? '100% Сохранение GTA 6 — «Конец пути»'
-                  : '100% Story Save — GTA 6 Complete'}
-              </h2>
-              <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-semibold">
-                100% • SARC0001 + SARC0015
-              </span>
+                  ? 'Полностью пройденный сюжет. Текущие сейвы предварительно страхуются в .zip-бэкап.'
+                  : '100% story completion. Your current saves are backed up to .zip automatically.'}
+              </p>
             </div>
-            <p className="text-xs text-on-surface-variant mt-1 leading-relaxed">
-              {lang === 'ru'
-                ? 'Загружает готовый 100% сюжетный сейв из репозитория Mosno12/RAGE-WORKSHOP. Текущие сохранения предварительно страхуются в .zip-бэкап.'
-                : 'Downloads the 100% story save from Mosno12/RAGE-WORKSHOP. Your existing saves are automatically backed up to .zip first.'}
-            </p>
           </div>
-        </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {confirmInstall100 ? (
-            <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleInstall100Save()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-on-primary text-sm font-semibold hover:bg-primary-container disabled:opacity-50"
-              >
-                <Icon name="download" size={18} />
-                <span>{lang === 'ru' ? 'Подтвердить установку' : 'Confirm install'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setConfirmInstall100(false)}
-                className="px-3 py-2 rounded-lg border border-outline-variant text-xs font-semibold text-on-surface-variant"
-              >
-                {lang === 'ru' ? 'Отмена' : 'Cancel'}
-              </button>
-            </>
-          ) : (
-            <Tooltip
-              text={
-                lang === 'ru'
-                  ? 'Скачать и установить 100% сохранение (слоты SARC0001 и автосохранение SARC0015). Перед заменой создаётся автоматический .zip-бэкап.'
-                  : 'Download and install the 100% story save (SARC0001 + autosave SARC0015). Automatically backs up your current saves first.'
-              }
-            >
+          <div className="flex items-center gap-2 shrink-0">
+            {confirmInstall100 ? (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleInstall100Save()}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-primary text-on-primary text-xs font-semibold hover:bg-primary-container disabled:opacity-50"
+                >
+                  <Icon name="download" size={15} />
+                  <span>{lang === 'ru' ? 'Подтвердить' : 'Confirm'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmInstall100(false)}
+                  className="px-2.5 py-1.5 rounded-lg border border-outline-variant text-xs font-semibold text-on-surface-variant"
+                >
+                  {lang === 'ru' ? 'Отмена' : 'Cancel'}
+                </button>
+              </>
+            ) : (
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => setConfirmInstall100(true)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-on-primary text-sm font-semibold hover:bg-primary-container disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-primary text-on-primary text-xs font-semibold hover:bg-primary-container disabled:opacity-50"
               >
-                <Icon name="cloud_download" size={18} />
-                <span>
-                  {lang === 'ru' ? 'Установить 100% сохранение' : 'Install 100% Save'}
-                </span>
+                <Icon name="cloud_download" size={16} />
+                <span>{lang === 'ru' ? 'Установить 100%' : 'Install 100%'}</span>
               </button>
-            </Tooltip>
-          )}
+            )}
+          </div>
+        </div>
+
+        <div className="bg-surface-container-lowest border border-secondary/45 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-start gap-3 min-w-0 flex-1">
+            <span className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-secondary text-on-secondary shrink-0">
+              <Icon name="flag" size={20} filled />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-headline text-sm font-bold text-on-surface">
+                  {lang === 'ru'
+                    ? 'Сохранение — «Пройден пролог»'
+                    : 'Story Save — Prologue Completed'}
+                </h2>
+                <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-surface-container text-on-surface-variant border border-outline-variant font-semibold">
+                  SARC0000
+                </span>
+              </div>
+              <p className="text-[11px] text-on-surface-variant mt-1 leading-snug">
+                {lang === 'ru'
+                  ? 'Сразу после пролога в открытом мире. Перед заменой автоматически создаётся .zip-бэкап.'
+                  : 'Open world unlocked right after Prologue. Creates automatic .zip backup first.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {confirmInstallPrologue ? (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleInstallPrologueSave()}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+                >
+                  <Icon name="download" size={15} />
+                  <span>{lang === 'ru' ? 'Подтвердить' : 'Confirm'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmInstallPrologue(false)}
+                  className="px-2.5 py-1.5 rounded-lg border border-outline-variant text-xs font-semibold text-on-surface-variant"
+                >
+                  {lang === 'ru' ? 'Отмена' : 'Cancel'}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmInstallPrologue(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+              >
+                <Icon name="cloud_download" size={16} />
+                <span>{lang === 'ru' ? 'Установить пролог' : 'Install Prologue'}</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
