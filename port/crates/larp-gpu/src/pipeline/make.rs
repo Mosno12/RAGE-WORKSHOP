@@ -269,7 +269,6 @@ impl Pending {
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
-        let made_before = super::blobs::MADE.load(Ordering::Relaxed);
         let compute = self.computes();
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         let small_vram_tuned = is_small_vram_tuned();
@@ -383,13 +382,6 @@ impl Pending {
                 {
                     refresh_drawn_commit_guard();
                 }
-            }
-            if should_schedule_in_play_save(
-                HOLD_ENDED.load(Ordering::Acquire),
-                self.asked.load(Ordering::Relaxed) != u64::MAX,
-                super::blobs::MADE.load(Ordering::Relaxed) > made_before,
-            ) {
-                super::created::schedule_debounced_save();
             }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -787,10 +779,6 @@ fn compute_prewarm_residency_room(
 ) -> bool {
     let (_, cs_cap) = runtime_pso_caps_for(small_vram_tuned);
     !commit_low && !vram_tight && kept_compute < cs_cap
-}
-
-fn should_schedule_in_play_save(hold_ended: bool, asked: bool, compiled_without_blob: bool) -> bool {
-    hold_ended && asked && compiled_without_blob
 }
 
 fn keep_lru_limit() -> u64 {
@@ -1211,7 +1199,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         // Record every pipeline (graphics and compute) that a draw or dispatch
         // actually asked for so subsequent boots prewarm it eagerly in smart mode
         // and keep drawn graphics pipelines resident (`drawn_before`).
-        super::created::note_drawn(&p.key);
+        if super::created::note_drawn(&p.key) && HOLD_ENDED.load(Ordering::Acquire) {
+            super::created::schedule_in_play_save();
+        }
     }
     if !p.is_made() {
         let budget = HOLD_ENDED.load(Ordering::Acquire).then(pipeline_wait_budget).flatten();
@@ -5085,12 +5075,6 @@ mod tests {
 
         // >= 10 GiB or Wine or untuned cards ignore the small-VRAM prewarm cap.
         assert!(prewarm_residency_room(false, true, 100_000, 4_096));
-
-        // Debounced in-play save triggers only after hold ended, for an asked pipeline compiled cold.
-        assert!(should_schedule_in_play_save(true, true, true));
-        assert!(!should_schedule_in_play_save(false, true, true));
-        assert!(!should_schedule_in_play_save(true, false, true));
-        assert!(!should_schedule_in_play_save(true, true, false));
     }
 
     #[test]
