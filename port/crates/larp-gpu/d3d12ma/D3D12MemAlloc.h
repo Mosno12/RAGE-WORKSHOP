@@ -1036,6 +1036,9 @@ public:
     */
     LPCWSTR GetName() const;
 
+    void SetResidencyPriority(D3D12_RESIDENCY_PRIORITY priority);
+    void TrimEmptyBlocks();
+
     /** \brief Begins defragmentation process of the current pool.
 
     \param pDesc Structure filled with parameters of defragmentation.

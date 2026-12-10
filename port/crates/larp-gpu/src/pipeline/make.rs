@@ -977,6 +977,10 @@ fn should_escalate_dropped_once(
 /// `>= 10 GiB` GPUs.
 const LRU_GFX_CAP_SMALL_VRAM: u64 = 3_584;
 const LRU_CS_CAP_SMALL_VRAM: u64 = 1_536;
+/// Tightened runtime PSO LRU caps on `< 10 GiB` cards while `cardmem::is_critical()`
+/// is active, relieving unpooled driver shader/PSO VRAM without affecting normal play.
+const LRU_GFX_CAP_SMALL_VRAM_CRITICAL: u64 = 2_560;
+const LRU_CS_CAP_SMALL_VRAM_CRITICAL: u64 = 1_024;
 const LRU_GFX_CAP_LARGE_VRAM: u64 = 8_192;
 const LRU_CS_CAP_LARGE_VRAM: u64 = 4_096;
 const LRU_EVICT_GFX_IDLE_FRAMES: u64 = 7_200;
@@ -998,12 +1002,21 @@ fn min_idle_for_eviction(is_compute: bool, last_used: u64) -> u64 {
 }
 
 #[inline]
-fn runtime_pso_caps_for(small_vram_tuned: bool) -> (u64, u64) {
+fn runtime_pso_caps_for_pressure(small_vram_tuned: bool, vram_critical: bool) -> (u64, u64) {
     if small_vram_tuned {
-        (LRU_GFX_CAP_SMALL_VRAM, LRU_CS_CAP_SMALL_VRAM)
+        if vram_critical {
+            (LRU_GFX_CAP_SMALL_VRAM_CRITICAL, LRU_CS_CAP_SMALL_VRAM_CRITICAL)
+        } else {
+            (LRU_GFX_CAP_SMALL_VRAM, LRU_CS_CAP_SMALL_VRAM)
+        }
     } else {
         (LRU_GFX_CAP_LARGE_VRAM, LRU_CS_CAP_LARGE_VRAM)
     }
+}
+
+#[inline]
+fn runtime_pso_caps_for(small_vram_tuned: bool) -> (u64, u64) {
+    runtime_pso_caps_for_pressure(small_vram_tuned, false)
 }
 
 /// Pure candidate selection for [`sweep_cold_pipelines`]: given `(index, is_compute,
@@ -1090,7 +1103,8 @@ pub(crate) fn sweep_cold_pipelines(frame: u64) -> usize {
     if !HOLD_ENDED.load(Ordering::Acquire) || keep_graphics_pipelines() {
         return 0;
     }
-    let (gfx_cap, cs_cap) = runtime_pso_caps_for(is_small_vram_tuned());
+    let (gfx_cap, cs_cap) =
+        runtime_pso_caps_for_pressure(is_small_vram_tuned(), crate::cardmem::is_critical());
     let live_gfx = KEPT_FOR_DRAWS.load(Ordering::Relaxed);
     let live_cs = KEPT_COMPUTE.load(Ordering::Relaxed);
     if live_gfx <= gfx_cap && live_cs <= cs_cap {
@@ -1493,7 +1507,7 @@ fn blocked_ms() -> f64 {
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
-    if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
+    if IN_WAIT.fetch_add(1, Ordering::AcqRel) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
         match episode.as_mut() {
             Some(e) => e.ended = None,
@@ -4666,6 +4680,14 @@ mod tests {
     fn cold_pso_lru_eviction_respects_caps_idle_frames_blobs_and_lasting_bake_shaders() {
         assert_eq!(runtime_pso_caps_for(true), (LRU_GFX_CAP_SMALL_VRAM, LRU_CS_CAP_SMALL_VRAM));
         assert_eq!(runtime_pso_caps_for(false), (LRU_GFX_CAP_LARGE_VRAM, LRU_CS_CAP_LARGE_VRAM));
+        assert_eq!(
+            runtime_pso_caps_for_pressure(true, true),
+            (LRU_GFX_CAP_SMALL_VRAM_CRITICAL, LRU_CS_CAP_SMALL_VRAM_CRITICAL)
+        );
+        assert_eq!(
+            runtime_pso_caps_for_pressure(false, true),
+            (LRU_GFX_CAP_LARGE_VRAM, LRU_CS_CAP_LARGE_VRAM)
+        );
 
         let frame = 10_000;
         // (idx, is_compute, is_lasting_gfx, has_blob, last_used_frame)

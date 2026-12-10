@@ -663,6 +663,38 @@ fn card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+/// Cap on `< 10 GiB` tuned non-Wine GPUs so mapped windows (`Pool::Copies`)
+/// cannot bloat local VRAM up to 4 GiB and trigger WDDM paging cliffs.
+const WINDOW_MAPPED_MOST_SMALL_CARD: u64 = 512 << 20;
+
+fn env_window_mapped_mb() -> Option<u64> {
+    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("LARP_WINDOW_MAPPED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    })
+}
+
+fn window_mapped_limit_for(tuned: bool, wine: bool, physical_vram: u64, env_mb: Option<u64>) -> u64 {
+    if let Some(mb) = env_mb {
+        return mb.min(1 << 20) << 20;
+    }
+    if tuned && !wine && physical_vram > 0 && physical_vram < (10 << 30) {
+        WINDOW_MAPPED_MOST_SMALL_CARD
+    } else {
+        WINDOW_MAPPED_MOST
+    }
+}
+
+fn window_mapped_limit(physical_vram: u64) -> u64 {
+    window_mapped_limit_for(
+        crate::cardmem::opt_vram_tune(),
+        crate::host::on_wine(),
+        physical_vram,
+        env_window_mapped_mb(),
+    )
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -725,8 +757,9 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let limit = window_mapped_limit(host.adapter_memory());
+    let room = limit > 0 && crate::cardmem::may_place(size);
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > limit {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -2694,7 +2727,8 @@ impl Shadow {
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
+                .or_else(|| host()?.owned_title_buffer(size, None))?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2872,7 +2906,8 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let buffer = crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+            .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6365,5 +6400,26 @@ mod card_pressure_bounds_tests {
             assert_eq!(card_most_for_pressure(tuned, wine, vram, true, true, true), CARD_MOST);
             assert_eq!(card_least_for_pressure(base_least, tuned, wine, vram, true, true, true), base_least);
         }
+    }
+
+    #[test]
+    fn window_mapped_limit_caps_8gb_to_512mib_and_honors_env_override() {
+        use super::{WINDOW_MAPPED_MOST, WINDOW_MAPPED_MOST_SMALL_CARD, window_mapped_limit_for};
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let vram_8g = 7895 * MIB;
+
+        assert_eq!(window_mapped_limit_for(true, false, vram_8g, None), WINDOW_MAPPED_MOST_SMALL_CARD);
+        assert_eq!(WINDOW_MAPPED_MOST_SMALL_CARD, 512 * MIB);
+        // >= 10 GiB, untuned, Wine, or unknown VRAM preserve 4096 MiB default.
+        assert_eq!(window_mapped_limit_for(true, false, 12 * GIB, None), WINDOW_MAPPED_MOST);
+        assert_eq!(window_mapped_limit_for(false, false, vram_8g, None), WINDOW_MAPPED_MOST);
+        assert_eq!(window_mapped_limit_for(true, true, vram_8g, None), WINDOW_MAPPED_MOST);
+        assert_eq!(window_mapped_limit_for(true, false, 0, None), WINDOW_MAPPED_MOST);
+        // Explicit `LARP_WINDOW_MAPPED_MB` always wins (including 0 to disable mapped windows).
+        assert_eq!(window_mapped_limit_for(true, false, vram_8g, Some(256)), 256 * MIB);
+        assert_eq!(window_mapped_limit_for(true, false, vram_8g, Some(0)), 0);
+        assert_eq!(window_mapped_limit_for(true, false, 12 * GIB, Some(512)), 512 * MIB);
     }
 }

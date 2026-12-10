@@ -14,14 +14,14 @@ use std::alloc::Layout;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
 use super::xasync::E_INVALIDARG;
@@ -296,10 +296,247 @@ fn worker_threads() -> usize {
         .map_or(2, |n| n.clamp(1, 16))
 }
 
+/// `LARP_APU_PRIORITY` (default `THREAD_PRIORITY_ABOVE_NORMAL` = `+1`, clamped
+/// `-2..=2`, strictly below `THREAD_PRIORITY_TIME_CRITICAL` = 15 so APU workers
+/// never preempt XMA 2.7 ms rings or GPU submit threads on overlapping cores).
+fn parse_worker_priority(raw: Option<&str>) -> i32 {
+    raw.and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(THREAD_PRIORITY_ABOVE_NORMAL, |p| p.clamp(-2, 2))
+}
+
+fn worker_priority() -> i32 {
+    static PRIO: OnceLock<i32> = OnceLock::new();
+    *PRIO.get_or_init(|| {
+        let prio = parse_worker_priority(std::env::var("LARP_APU_PRIORITY").ok().as_deref());
+        tracing::debug!(priority = prio, "audio decoder: worker priority (LARP_APU_PRIORITY)");
+        prio
+    })
+}
+
+/// Mode for `LARP_APU_NO_DEVICE_SKIP`: `Auto` (default ON outside tests),
+/// `Off` (`0`/`off`/`false`), or `Force` (`force`, for testing).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoDeviceSkipMode {
+    Auto,
+    Off,
+    Force,
+}
+
+fn parse_no_device_skip_mode(raw: Option<&str>) -> NoDeviceSkipMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => NoDeviceSkipMode::Off,
+        Some("force") => NoDeviceSkipMode::Force,
+        _ => NoDeviceSkipMode::Auto,
+    }
+}
+
+fn no_device_skip_mode() -> NoDeviceSkipMode {
+    static MODE: OnceLock<NoDeviceSkipMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if cfg!(test) {
+            return NoDeviceSkipMode::Off;
+        }
+        parse_no_device_skip_mode(std::env::var("LARP_APU_NO_DEVICE_SKIP").ok().as_deref())
+    })
+}
+
+/// Probes Windows Core Audio (`IMMDeviceEnumerator::GetDefaultAudioEndpoint`)
+/// to check whether the host currently has an active audio render endpoint.
+#[cfg(windows)]
+fn host_has_audio_output() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xBCDE_0395,
+        data2: 0xE52F,
+        data3: 0x467C,
+        data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    };
+    const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xA956_64D2,
+        data2: 0x9614,
+        data3: 0x4F35,
+        data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    };
+    const CLSCTX_ALL: u32 = 0x17;
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const E_RENDER: u32 = 0;
+    const E_CONSOLE: u32 = 0;
+    const E_MULTIMEDIA: u32 = 1;
+
+    type CoInitializeExFn = unsafe extern "system" fn(*const c_void, u32) -> i32;
+    type CoUninitializeFn = unsafe extern "system" fn();
+    type CoCreateInstanceFn =
+        unsafe extern "system" fn(*const Guid, *mut c_void, u32, *const Guid, *mut *mut c_void) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type GetDefaultEndpointFn =
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32;
+
+    struct Ole32 {
+        co_init: CoInitializeExFn,
+        co_uninit: CoUninitializeFn,
+        co_create: CoCreateInstanceFn,
+    }
+
+    static OLE32: OnceLock<Option<Ole32>> = OnceLock::new();
+    let Some(ole) = OLE32
+        .get_or_init(|| {
+            const DLL: [u16; 10] = [
+                b'o' as u16, b'l' as u16, b'e' as u16, b'3' as u16, b'2' as u16, b'.' as u16,
+                b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
+            let m = unsafe { LoadLibraryW(DLL.as_ptr()) };
+            if m.is_null() {
+                return None;
+            }
+            unsafe {
+                let p_init = GetProcAddress(m, c"CoInitializeEx".as_ptr().cast())?;
+                let p_uninit = GetProcAddress(m, c"CoUninitialize".as_ptr().cast())?;
+                let p_create = GetProcAddress(m, c"CoCreateInstance".as_ptr().cast())?;
+                Some(Ole32 {
+                    co_init: std::mem::transmute::<unsafe extern "system" fn() -> isize, CoInitializeExFn>(p_init),
+                    co_uninit: std::mem::transmute::<unsafe extern "system" fn() -> isize, CoUninitializeFn>(p_uninit),
+                    co_create: std::mem::transmute::<unsafe extern "system" fn() -> isize, CoCreateInstanceFn>(p_create),
+                })
+            }
+        })
+        .as_ref()
+    else {
+        // Cannot probe COM -> assume an audio output exists to stay safe.
+        return true;
+    };
+
+    // SAFETY: standard COM initialization + IMMDeviceEnumerator probe on this thread.
+    unsafe {
+        let init_hr = (ole.co_init)(std::ptr::null(), COINIT_MULTITHREADED);
+        let should_uninit = init_hr == 0 || init_hr == 1; // S_OK or S_FALSE
+        let mut enumerator: *mut c_void = std::ptr::null_mut();
+        let hr = (ole.co_create)(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enumerator,
+        );
+        let has_device = if hr >= 0 && !enumerator.is_null() {
+            let vtbl = *(enumerator as *const *const *const c_void);
+            let get_default: GetDefaultEndpointFn = std::mem::transmute(*vtbl.add(4));
+            let release_enum: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+            let mut found = false;
+            for role in [E_CONSOLE, E_MULTIMEDIA] {
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                if get_default(enumerator, E_RENDER, role, &mut dev) >= 0 && !dev.is_null() {
+                    let dvtbl = *(dev as *const *const *const c_void);
+                    let release_dev: ReleaseFn = std::mem::transmute(*dvtbl.add(2));
+                    release_dev(dev);
+                    found = true;
+                    break;
+                }
+            }
+            release_enum(enumerator);
+            found
+        } else {
+            // If enumerator creation itself failed unexpectedly, fail open.
+            true
+        };
+        if should_uninit {
+            (ole.co_uninit)();
+        }
+        has_device
+    }
+}
+
+#[cfg(not(windows))]
+fn host_has_audio_output() -> bool {
+    true
+}
+
+/// Returns `true` when the host has no usable audio output device and heavy
+/// Opus / PCM resampling / DSP convolution should be fast-skipped (while still
+/// completing guest commands cleanly with silence so the title never stalls).
+/// Re-probed every 2 seconds so plugging in headphones resumes real audio.
+pub(crate) fn no_audio_output() -> bool {
+    match no_device_skip_mode() {
+        NoDeviceSkipMode::Off => return false,
+        NoDeviceSkipMode::Force => return true,
+        NoDeviceSkipMode::Auto => {}
+    }
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    static NO_OUTPUT: AtomicBool = AtomicBool::new(false);
+    static PROBING: AtomicBool = AtomicBool::new(false);
+
+    let now_ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LAST_CHECK_MS.load(Ordering::Relaxed);
+    if last == 0 || now_ms.saturating_sub(last) >= 2_000 {
+        if !PROBING.swap(true, Ordering::Acquire) {
+            let silent = !host_has_audio_output();
+            let was = NO_OUTPUT.swap(silent, Ordering::Release);
+            LAST_CHECK_MS.store(now_ms, Ordering::Release);
+            PROBING.store(false, Ordering::Release);
+            if silent && !was {
+                tracing::info!(
+                    "audio decoder: no host audio output detected; fast-skipping Opus/DSP decode (LARP_APU_NO_DEVICE_SKIP=0 to disable)"
+                );
+            } else if !silent && was {
+                tracing::info!("audio decoder: host audio output detected; resuming full Opus/DSP decode");
+            }
+            return silent;
+        }
+    }
+    NO_OUTPUT.load(Ordering::Acquire)
+}
+
+/// Computes the exact 48 kHz sample count of an RFC 6716 Opus packet from its
+/// TOC byte without decoding any audio frames.
+fn opus_packet_frames_48k(packet: &[u8]) -> Option<usize> {
+    let &toc = packet.first()?;
+    let config = toc >> 3;
+    let frame_samples = if config < 12 {
+        match config & 3 {
+            0 => 480,  // 10 ms
+            1 => 960,  // 20 ms
+            2 => 1920, // 40 ms
+            _ => 2880, // 60 ms
+        }
+    } else if config < 16 {
+        if config & 1 == 0 { 480 } else { 960 }
+    } else {
+        match config & 3 {
+            0 => 120, // 2.5 ms
+            1 => 240, // 5 ms
+            2 => 480, // 10 ms
+            _ => 960, // 20 ms
+        }
+    };
+    let frames = match toc & 3 {
+        0 => 1usize,
+        1 | 2 => 2usize,
+        _ => {
+            let count = usize::from(*packet.get(1)? & 0x3F);
+            if count == 0 {
+                return None;
+            }
+            count
+        }
+    };
+    let total = frames.checked_mul(frame_samples)?;
+    (total <= MAX_FRAMES).then_some(total)
+}
+
 /// Dedicated E-core APU decoder worker pool; stream `s` always routes to `s % len`.
 fn workers() -> &'static [Mutex<Sender<Job>>] {
     static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
+        let prio = worker_priority();
         (0..worker_threads())
             .map(|i| {
                 let (tx, rx) = channel::<Job>();
@@ -308,8 +545,8 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .name(name)
                     .spawn(move || {
                         larp_core::cpu::pin_background_thread_normal("apu");
-                        // SAFETY: current thread pseudo handle.
-                        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        // SAFETY: current thread pseudo handle; `prio` is clamped to `-2..=2` (< TIME_CRITICAL).
+                        let _ = unsafe { SetThreadPriority(GetCurrentThread(), prio) };
                         let mut pcm = Vec::with_capacity(MAX_FRAMES * 2);
                         while let Ok(job) = rx.recv() {
                             run(job, &mut pcm);
@@ -396,11 +633,31 @@ fn run(job: Job, pcm: &mut Vec<f32>) {
             }
             Command::Notify => {}
             Command::Process(command) => {
+                let silent = no_audio_output();
                 match s.as_mut() {
-                    Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                        process(d, options, &command, &mut result, pcm);
+                    Some(st) if silent => {
+                        st.was_silent = true;
+                        if st.converter.is_some() {
+                            st.convert_silent(options, chunk, &command, &mut result);
+                        } else if let Some(d) = st.decoder.as_ref() {
+                            process_silent(d.channels(), &command, &mut result);
+                        } else {
+                            result.error = INVALID_STREAM;
+                        }
                     }
-                    Some(st) => st.convert(options, chunk, &command, &mut result, pcm),
+                    Some(st) => {
+                        if st.was_silent {
+                            st.was_silent = false;
+                            st.resume_from_silence();
+                        }
+                        if st.converter.is_some() {
+                            st.convert(options, chunk, &command, &mut result, pcm);
+                        } else if let Some(d) = st.decoder.as_mut() {
+                            process(d, options, &command, &mut result, pcm);
+                        } else {
+                            result.error = INVALID_STREAM;
+                        }
+                    }
                     None => result.error = INVALID_STREAM,
                 }
                 #[cfg(feature = "diagnostics")]
@@ -655,6 +912,7 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 struct Stream {
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
+    was_silent: bool,
 }
 
 impl Stream {
@@ -668,7 +926,7 @@ impl Stream {
             _ => Some(OpusDecoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        Some(Stream { decoder, converter, was_silent: false })
     }
 
     /// Back to as activated: the decoder and the converter, or with
@@ -682,6 +940,84 @@ impl Stream {
         {
             c.reset();
         }
+        self.was_silent = false;
+    }
+
+    /// Resynchronizes internal sample buffers if a host audio device returns
+    /// after running in no-device fast-skip mode.
+    fn resume_from_silence(&mut self) {
+        if let Some(d) = &mut self.decoder {
+            let _ = d.reset_state();
+        }
+        if let Some(c) = &mut self.converter {
+            c.sync_from_silent();
+        }
+    }
+
+    /// Fast-skip path for `DECODE_CONVERT_OPUS` / `CONVERT_PCM` when the host
+    /// has no audio output device: advances pitch and frame accounting without
+    /// running Opus decoding or sample interpolation, outputting silence.
+    fn convert_silent(
+        &mut self,
+        options: u32,
+        chunk: usize,
+        command: &Process,
+        result: &mut ApuResult,
+    ) {
+        let Some(converter) = &mut self.converter else {
+            result.error = INVALID_STREAM;
+            return;
+        };
+        let channels = converter.channels;
+        let (input, input_length) = (command.input, command.input_length);
+        let (output, output_length) = (command.output, command.output_length);
+        (result.input, result.input_length, result.output) = (input, input_length, output);
+        if output.is_null() || (input_length > 0 && input.is_null()) {
+            result.error = E_INVALIDARG;
+            return;
+        }
+        let incoming_frames = if input_length > 0 {
+            // SAFETY: non-null `input` in the title's connection memory with `input_length > 0`.
+            let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+            if self.decoder.is_some() {
+                let Some(decoded) = opus_packet_frames_48k(bytes) else {
+                    result.error = BAD_PACKET;
+                    return;
+                };
+                let first = (command.first_frame as usize).min(decoded);
+                (decoded - first).min(command.frame_count as usize)
+            } else {
+                (bytes.len() / 4) / channels
+            }
+        } else {
+            0
+        };
+        let (used_here, ready_after_run, kept_input) =
+            converter.run_silent(incoming_frames, command.target_pitch, command.pitch_ramp);
+
+        let deinterleaved = options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
+        let flush = command.id.options & FLUSH != 0;
+        let mut give = if ready_after_run >= chunk { chunk } else if flush { ready_after_run } else { 0 };
+        let room = output_length as usize / 4;
+        give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
+        let out_bytes = match (give, deinterleaved) {
+            (0, _) => 0,
+            (_, true) => (chunk + give) * 4,
+            _ => give * channels * 4,
+        };
+        if out_bytes > 0 {
+            // SAFETY: `out_bytes <= output_length` by `give` bound above.
+            unsafe { std::ptr::write_bytes(output, 0, out_bytes) };
+        }
+        let left = converter.consume_silent_output(give);
+        result.frames = give as u32;
+        result.output_length = out_bytes as u32;
+        result.pitch = converter.pitch;
+        result.state = (u32::from(give > 0) * OUTPUT_READY)
+            | if left >= chunk { MORE_OUTPUT_AVAILABLE } else { NEED_MORE_INPUT };
+        result.state_data = (left as u64).min(0xffff)
+            | (used_here as u64).min(0xffff) << 16
+            | (kept_input as u64).min(0xffff) << 48;
     }
 
     /// One command of a converting kind: its frames (an Opus packet decoded,
@@ -811,6 +1147,8 @@ struct Converter {
     pos: f64,
     /// Converted frames not given out yet (interleaved).
     output: VecDeque<f32>,
+    /// Silent frame counters used in no-device fast-skip mode (`Some((in_frames, out_frames))`).
+    silent_frames: Option<(usize, usize)>,
 }
 
 impl Converter {
@@ -824,6 +1162,7 @@ impl Converter {
             input_head: 0,
             pos: 0.0,
             output: VecDeque::new(),
+            silent_frames: None,
         }
     }
 
@@ -833,6 +1172,84 @@ impl Converter {
         self.input_head = 0;
         self.pos = 0.0;
         self.output.clear();
+        self.silent_frames = None;
+    }
+
+    fn sync_from_silent(&mut self) {
+        if let Some((in_frames, out_frames)) = self.silent_frames.take() {
+            self.input.clear();
+            self.input_head = 0;
+            self.input.resize(in_frames * self.channels, 0.0);
+            self.output.clear();
+            self.output.resize(out_frames * self.channels, 0.0);
+        }
+    }
+
+    /// Advances pitch, `pos`, and silent input/output frame counters identically
+    /// to [`Self::run`] without storing or interpolating audio samples.
+    /// Returns `(used_input_frames, ready_output_frames, remaining_input_frames)`.
+    fn run_silent(&mut self, incoming_frames: usize, target: f32, ramp: f32) -> (usize, usize, usize) {
+        let (mut frames, mut out_frames) = match self.silent_frames {
+            Some(pair) => pair,
+            None => {
+                let in_f = self.input_frames();
+                let out_f = self.output.len() / self.channels;
+                self.input.clear();
+                self.input_head = 0;
+                self.output.clear();
+                (in_f, out_f)
+            }
+        };
+        frames = frames.saturating_add(incoming_frames);
+        let target = if target.is_finite() {
+            target.clamp(*PITCHES.start(), *PITCHES.end())
+        } else {
+            self.pitch
+        };
+        let ramp = ramp.abs();
+        if ramp == 0.0 && self.pitch == target && frames > 1 {
+            // Closed-form constant-pitch step: matches `while (pos as usize) + 1 < frames`.
+            let limit = (frames - 1) as f64;
+            if self.pos < limit {
+                let step = f64::from(self.pitch);
+                let mut produced = ((limit - self.pos) / step).ceil() as usize;
+                while produced > 0 && ((self.pos + (produced - 1) as f64 * step) as usize) + 1 >= frames {
+                    produced -= 1;
+                }
+                while ((self.pos + produced as f64 * step) as usize) + 1 < frames {
+                    produced += 1;
+                }
+                self.pos += produced as f64 * step;
+                out_frames = out_frames.saturating_add(produced);
+            }
+        } else {
+            while (self.pos as usize) + 1 < frames {
+                out_frames = out_frames.saturating_add(1);
+                self.pos += f64::from(self.pitch);
+                self.pitch = if ramp == 0.0 {
+                    target
+                } else if self.pitch < target {
+                    (self.pitch + ramp).min(target)
+                } else {
+                    (self.pitch - ramp).max(target)
+                };
+            }
+        }
+        let used = (self.pos as usize).min(frames);
+        let kept = frames - used;
+        self.pos -= used as f64;
+        self.silent_frames = Some((kept, out_frames));
+        (used, out_frames, kept)
+    }
+
+    fn consume_silent_output(&mut self, give: usize) -> usize {
+        if let Some((in_f, out_f)) = self.silent_frames {
+            let left = out_f.saturating_sub(give);
+            self.silent_frames = Some((in_f, left));
+            left
+        } else {
+            0
+        }
     }
 
     fn input_frames(&self) -> usize {
@@ -941,6 +1358,36 @@ fn decode_into_scratch<'a>(
     let first = (first_frame as usize).min(decoded);
     let count = (decoded - first).min(max_frames);
     Some(&pcm[first * channels..(first + count) * channels])
+}
+
+/// Fast-skip path for `DECODE_OPUS` when the host has no audio output device:
+/// determines exact frame count from the Opus TOC byte and outputs silence.
+fn process_silent(channels: usize, command: &Process, result: &mut ApuResult) {
+    let (input, input_length) = (command.input, command.input_length);
+    let (output, output_length) = (command.output, command.output_length);
+    result.input = input;
+    result.input_length = input_length;
+    result.output = output;
+    if input.is_null() || output.is_null() || input_length == 0 {
+        result.error = E_INVALIDARG;
+        return;
+    }
+    // SAFETY: the title's packet in its connection memory.
+    let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+    let Some(decoded) = opus_packet_frames_48k(packet) else {
+        result.error = BAD_PACKET;
+        return;
+    };
+    let max_frames = (command.frame_count as usize).min(output_length as usize / (4 * channels));
+    let first = (command.first_frame as usize).min(decoded);
+    let frames = (decoded - first).min(max_frames);
+    let bytes = frames * channels * 4;
+    if bytes > 0 {
+        // SAFETY: `bytes <= output_length` by `max_frames` bound above.
+        unsafe { std::ptr::write_bytes(output, 0, bytes) };
+    }
+    result.frames = frames as u32;
+    result.output_length = bytes as u32;
 }
 
 /// Decodes one packet into the command's output buffer, keeping the frames
@@ -1586,6 +2033,47 @@ mod tests {
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
         assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+    }
+
+    #[test]
+    fn opus_toc_frame_count_matches_encoded_packets() {
+        let tone: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        for frames in [120usize, 240, 480, 960] {
+            let n = encoder.encode(&tone[..frames], frames, &mut packet).unwrap();
+            assert_eq!(opus_packet_frames_48k(&packet[..n]), Some(frames));
+        }
+        assert_eq!(opus_packet_frames_48k(&[]), None);
+        // Code 3 with 0 frames is invalid.
+        assert_eq!(opus_packet_frames_48k(&[0x03, 0x00]), None);
+    }
+
+    #[test]
+    fn silent_converter_matches_full_converter_frame_accounting() {
+        for (pitch, target, ramp) in [(1.0f32, 1.0f32, 0.0f32), (2.0, 2.0, 0.0), (0.5, 0.5, 0.0), (1.0, 1.5, 0.01)] {
+            let mut full = Converter::new(2, pitch);
+            let mut silent = Converter::new(2, pitch);
+            full.input.resize(200 * 2, 0.0);
+            let used_full = full.run(target, ramp);
+            let out_full = full.output.len() / 2;
+            let kept_full = full.input_frames();
+
+            let (used_s, out_s, kept_s) = silent.run_silent(200, target, ramp);
+            assert_eq!((used_s, out_s, kept_s), (used_full, out_full, kept_full));
+            assert!((silent.pitch - full.pitch).abs() < 1e-6);
+            assert!((silent.pos - full.pos).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn apu_worker_priority_is_clamped_below_time_critical() {
+        assert_eq!(parse_worker_priority(None), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(parse_worker_priority(Some("15")), 2);
+        assert_eq!(parse_worker_priority(Some("-15")), -2);
+        assert_eq!(parse_worker_priority(Some("0")), 0);
     }
 }
 

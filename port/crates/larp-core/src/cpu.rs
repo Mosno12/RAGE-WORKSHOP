@@ -7,10 +7,18 @@
 use std::sync::OnceLock;
 
 /// Opt-out switch (`LARP_BG_ECORES`, default ON; set `0`/`off`/`false`/`no` to
-/// disable pinning background threads to hybrid E-cores).
+/// disable offloading background threads to hybrid E-cores).
 pub fn bg_ecores_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| flag_on(std::env::var_os("LARP_BG_ECORES").as_deref()))
+}
+
+/// Opt-out switch (`LARP_SOFT_AFFINITY`, default ON; set `0`/`off`/`false`/`no`
+/// to fall back to hard `SetThreadAffinityMask` instead of Windows 10/11
+/// `SetThreadSelectedCpuSets` soft affinity for E-core workers).
+pub fn soft_affinity_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag_on(std::env::var_os("LARP_SOFT_AFFINITY").as_deref()))
 }
 
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
@@ -33,6 +41,26 @@ struct HybridTopology {
     ecore_count: usize,
     pcore_mask: usize,
     ecore_mask: usize,
+    pcore_cpu_sets: Vec<u32>,
+    ecore_cpu_sets: Vec<u32>,
+}
+
+/// Maps `(logical_processor, cpu_set_id)` entries onto the classified P/E masks.
+fn split_cpu_sets(entries: &[(u8, u32)], pcore_mask: usize, ecore_mask: usize) -> (Vec<u32>, Vec<u32>) {
+    let mut p = Vec::new();
+    let mut e = Vec::new();
+    for &(lp, id) in entries {
+        if u32::from(lp) >= usize::BITS {
+            continue;
+        }
+        let bit = 1usize << lp;
+        if pcore_mask & bit != 0 {
+            p.push(id);
+        } else if ecore_mask & bit != 0 {
+            e.push(id);
+        }
+    }
+    (p, e)
 }
 
 fn classify_cores(cores: &[(u8, u64)], allowed: u64) -> Option<HybridTopology> {
@@ -73,6 +101,8 @@ fn classify_cores(cores: &[(u8, u64)], allowed: u64) -> Option<HybridTopology> {
         ecore_count,
         pcore_mask: pcore_mask as usize,
         ecore_mask: ecore_mask as usize,
+        pcore_cpu_sets: Vec::new(),
+        ecore_cpu_sets: Vec::new(),
     })
 }
 
@@ -94,10 +124,32 @@ mod sys {
         state_mask: u32,
     }
 
+    #[repr(C)]
+    struct ProcessorNumber {
+        group: u16,
+        number: u8,
+        reserved: u8,
+    }
+
+    type GetSystemCpuSetInfoFn =
+        unsafe extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32;
+    type SetThreadSelectedCpuSetsFn =
+        unsafe extern "system" fn(*mut c_void, *const u32, u32) -> i32;
+    type SetThreadIdealProcessorExFn =
+        unsafe extern "system" fn(*mut c_void, *const ProcessorNumber, *mut ProcessorNumber) -> i32;
+
+    struct CpuSetFns {
+        get_info: Option<GetSystemCpuSetInfoFn>,
+        set_selected: Option<SetThreadSelectedCpuSetsFn>,
+        set_ideal: Option<SetThreadIdealProcessorExFn>,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub(super) fn GetCurrentProcess() -> *mut c_void;
         pub(super) fn GetCurrentThread() -> *mut c_void;
+        fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
         pub(super) fn GetProcessAffinityMask(
             process: *mut c_void,
             process_mask: *mut usize,
@@ -116,6 +168,103 @@ mod sys {
             buffer: *mut u8,
             returned_length: *mut u32,
         ) -> i32;
+    }
+
+    fn cpu_set_fns() -> &'static CpuSetFns {
+        static FNS: std::sync::OnceLock<CpuSetFns> = std::sync::OnceLock::new();
+        FNS.get_or_init(|| {
+            // SAFETY: `kernel32.dll` is permanently loaded in every Win32 process.
+            let k32 = unsafe { GetModuleHandleA(c"kernel32.dll".as_ptr().cast()) };
+            if k32.is_null() {
+                return CpuSetFns { get_info: None, set_selected: None, set_ideal: None };
+            }
+            unsafe {
+                let p_get = GetProcAddress(k32, c"GetSystemCpuSetInformation".as_ptr().cast());
+                let p_set = GetProcAddress(k32, c"SetThreadSelectedCpuSets".as_ptr().cast());
+                let p_ideal = GetProcAddress(k32, c"SetThreadIdealProcessorEx".as_ptr().cast());
+                CpuSetFns {
+                    get_info: (!p_get.is_null()).then(|| std::mem::transmute::<*const c_void, GetSystemCpuSetInfoFn>(p_get)),
+                    set_selected: (!p_set.is_null()).then(|| std::mem::transmute::<*const c_void, SetThreadSelectedCpuSetsFn>(p_set)),
+                    set_ideal: (!p_ideal.is_null()).then(|| std::mem::transmute::<*const c_void, SetThreadIdealProcessorExFn>(p_ideal)),
+                }
+            }
+        })
+    }
+
+    /// Queries group-0 `(logical_processor, cpu_set_id)` pairs via
+    /// `GetSystemCpuSetInformation`. Empty when unavailable (pre-Win10 / Wine).
+    fn query_cpu_sets() -> Vec<(u8, u32)> {
+        let Some(get_info) = cpu_set_fns().get_info else {
+            return Vec::new();
+        };
+        let mut len = 0u32;
+        // SAFETY: size query for the current process's CPU sets.
+        let _ = unsafe { get_info(std::ptr::null_mut(), 0, &mut len, GetCurrentProcess(), 0) };
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut words = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: aligned buffer of at least `len` bytes.
+        let ok = unsafe {
+            get_info(
+                words.as_mut_ptr().cast(),
+                (words.len() * 8) as u32,
+                &mut len,
+                GetCurrentProcess(),
+                0,
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        let bytes: Vec<u8> = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .take(len as usize)
+            .collect();
+        // `SYSTEM_CPU_SET_INFORMATION`: Size (0..4), Type (4..8, 0 = CpuSet),
+        // CpuSet.Id (8..12), Group (12..14), LogicalProcessorIndex (14).
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at + 16 <= bytes.len() {
+            let size = read_le(&bytes, at, 4) as usize;
+            let ty = read_le(&bytes, at + 4, 4) as u32;
+            if size < 16 || at + size > bytes.len() {
+                break;
+            }
+            if ty == 0 && size >= 24 {
+                let id = read_le(&bytes, at + 8, 4) as u32;
+                let group = read_le(&bytes, at + 12, 2) as u16;
+                let lp = bytes[at + 14];
+                if group == 0 {
+                    out.push((lp, id));
+                }
+            }
+            at += size;
+        }
+        out
+    }
+
+    pub(super) unsafe fn set_thread_cpu_sets(thread: *mut c_void, ids: &[u32]) -> bool {
+        let Some(set_selected) = cpu_set_fns().set_selected else {
+            return false;
+        };
+        let (ptr, count) = if ids.is_empty() {
+            (std::ptr::null(), 0u32)
+        } else {
+            (ids.as_ptr(), ids.len() as u32)
+        };
+        // SAFETY: caller guarantees `thread` is a valid handle with `THREAD_SET_LIMITED_INFORMATION`.
+        unsafe { set_selected(thread, ptr, count) != 0 }
+    }
+
+    pub(super) unsafe fn set_thread_ideal_processor(thread: *mut c_void, logical_cpu: u8) -> bool {
+        let Some(set_ideal) = cpu_set_fns().set_ideal else {
+            return false;
+        };
+        let proc = ProcessorNumber { group: 0, number: logical_cpu, reserved: 0 };
+        // SAFETY: caller guarantees `thread` is a valid handle with `THREAD_SET_INFORMATION`.
+        unsafe { set_ideal(thread, &proc, std::ptr::null_mut()) != 0 }
     }
 
     fn read_le(bytes: &[u8], at: usize, len: usize) -> u64 {
@@ -187,7 +336,12 @@ mod sys {
             }
             at += size;
         }
-        super::classify_cores(&cores, allowed as u64)
+        let mut topo = super::classify_cores(&cores, allowed as u64)?;
+        let sets = query_cpu_sets();
+        let (p_sets, e_sets) = super::split_cpu_sets(&sets, topo.pcore_mask, topo.ecore_mask);
+        topo.pcore_cpu_sets = p_sets;
+        topo.ecore_cpu_sets = e_sets;
+        Some(topo)
     }
 
     pub(super) fn apply_pin(mask: usize, lower_priority: bool) {
@@ -196,6 +350,19 @@ mod sys {
         unsafe {
             let thread = GetCurrentThread();
             let _ = SetThreadAffinityMask(thread, mask);
+            if lower_priority {
+                let _ = SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
+    }
+
+    pub(super) fn apply_soft_pin(cpu_sets: &[u32], fallback_mask: usize, lower_priority: bool) {
+        // SAFETY: pseudo-handle of the calling thread.
+        unsafe {
+            let thread = GetCurrentThread();
+            if cpu_sets.is_empty() || !set_thread_cpu_sets(thread, cpu_sets) {
+                let _ = SetThreadAffinityMask(thread, fallback_mask);
+            }
             if lower_priority {
                 let _ = SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
             }
@@ -233,6 +400,16 @@ mod sys {
     }
 
     pub(super) fn apply_pin(_mask: usize, _lower_priority: bool) {}
+
+    pub(super) fn apply_soft_pin(_cpu_sets: &[u32], _fallback_mask: usize, _lower_priority: bool) {}
+
+    pub(super) unsafe fn set_thread_cpu_sets(_thread: *mut std::ffi::c_void, _ids: &[u32]) -> bool {
+        false
+    }
+
+    pub(super) unsafe fn set_thread_ideal_processor(_thread: *mut std::ffi::c_void, _logical_cpu: u8) -> bool {
+        false
+    }
 
     pub(super) unsafe fn set_thread_qos(_thread: *mut std::ffi::c_void, _eco: bool) -> bool {
         false
@@ -277,43 +454,99 @@ pub fn pcore_masks() -> &'static [usize] {
     topology().map_or(&[], |t| t.pcore_masks.as_slice())
 }
 
-/// Pins the current thread to the hybrid E-cores (when `LARP_BG_ECORES` is on,
-/// the default) and lowers its priority to `THREAD_PRIORITY_BELOW_NORMAL`.
-/// Safe no-op on non-hybrid CPUs or when `LARP_BG_ECORES=0`.
+/// Windows 10/11 CPU Set IDs for the hybrid E-cores (empty when unavailable or non-hybrid).
+pub fn ecore_cpu_sets() -> &'static [u32] {
+    topology().map_or(&[], |t| t.ecore_cpu_sets.as_slice())
+}
+
+/// Windows 10/11 CPU Set IDs for the hybrid P-cores (empty when unavailable or non-hybrid).
+pub fn pcore_cpu_sets() -> &'static [u32] {
+    topology().map_or(&[], |t| t.pcore_cpu_sets.as_slice())
+}
+
+/// Sets Windows 10/11 soft affinity (`SetThreadSelectedCpuSets`) on `thread`.
+/// Pass an empty slice to clear any prior CPU-set selection. Returns `false` if
+/// unsupported or refused.
+///
+/// # Safety
+/// `thread` must be a valid Win32 thread handle (or `GetCurrentThread()`).
+pub unsafe fn set_thread_cpu_sets(thread: *mut std::ffi::c_void, cpu_sets: &[u32]) -> bool {
+    // SAFETY: forwarded to `sys::set_thread_cpu_sets`.
+    unsafe { sys::set_thread_cpu_sets(thread, cpu_sets) }
+}
+
+/// Clears any prior `SetThreadSelectedCpuSets` preference on `thread`.
+///
+/// # Safety
+/// `thread` must be a valid Win32 thread handle (or `GetCurrentThread()`).
+pub unsafe fn clear_thread_cpu_sets(thread: *mut std::ffi::c_void) -> bool {
+    // SAFETY: passing an empty slice clears thread CPU-set hints.
+    unsafe { sys::set_thread_cpu_sets(thread, &[]) }
+}
+
+/// Sets the ideal logical processor (`SetThreadIdealProcessorEx`, group 0) on
+/// `thread` to spread active threads across distinct physical P-cores.
+///
+/// # Safety
+/// `thread` must be a valid Win32 thread handle (or `GetCurrentThread()`).
+pub unsafe fn set_thread_ideal_processor(thread: *mut std::ffi::c_void, logical_cpu: u8) -> bool {
+    // SAFETY: forwarded to `sys::set_thread_ideal_processor`.
+    unsafe { sys::set_thread_ideal_processor(thread, logical_cpu) }
+}
+
+/// Offloads the current thread to the hybrid E-cores (when `LARP_BG_ECORES` is
+/// on, the default) and lowers its priority to `THREAD_PRIORITY_BELOW_NORMAL`.
+/// Uses Windows 11 soft affinity (`SetThreadSelectedCpuSets`) when available
+/// (`LARP_SOFT_AFFINITY`, default ON) so burst demand can spill cleanly onto
+/// idle P-core SMT siblings instead of starving streaming; falls back to hard
+/// `SetThreadAffinityMask` otherwise.
 pub fn pin_background_thread(_label: &str) {
     if !bg_ecores_enabled() {
         return;
     }
-    if let Some(mask) = ecore_mask() {
-        sys::apply_pin(mask, true);
+    if let Some(topo) = topology() {
+        if soft_affinity_enabled() && !topo.ecore_cpu_sets.is_empty() {
+            sys::apply_soft_pin(&topo.ecore_cpu_sets, topo.ecore_mask, true);
+        } else {
+            sys::apply_pin(topo.ecore_mask, true);
+        }
     }
 }
 
-/// Pins the current thread to the hybrid E-cores (when `LARP_BG_ECORES` is on,
-/// the default) without changing its thread priority (for audio/texture helpers
-/// that manage their own priority). Safe no-op on non-hybrid CPUs.
+/// Offloads the current thread to the hybrid E-cores (when `LARP_BG_ECORES` is
+/// on, the default) without changing its thread priority (for audio/texture
+/// helpers that manage their own priority). Uses Windows 11 soft affinity when
+/// available (`LARP_SOFT_AFFINITY`, default ON).
 pub fn pin_background_thread_normal(_label: &str) {
     if !bg_ecores_enabled() {
         return;
     }
-    if let Some(mask) = ecore_mask() {
-        sys::apply_pin(mask, false);
+    if let Some(topo) = topology() {
+        if soft_affinity_enabled() && !topo.ecore_cpu_sets.is_empty() {
+            sys::apply_soft_pin(&topo.ecore_cpu_sets, topo.ecore_mask, false);
+        } else {
+            sys::apply_pin(topo.ecore_mask, false);
+        }
     }
 }
 
-/// Pins an idle/housekeeping thread to hybrid E-cores (when `LARP_BG_ECORES` is
-/// on, the default), lowers its priority to `THREAD_PRIORITY_BELOW_NORMAL`, and
-/// enables Windows 11 `EcoQoS` (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`) so it
-/// does not draw from the package P-core turbo power budget.
+/// Offloads an idle/housekeeping thread to hybrid E-cores (when `LARP_BG_ECORES`
+/// is on, the default), lowers its priority to `THREAD_PRIORITY_BELOW_NORMAL`,
+/// and enables Windows 11 `EcoQoS` (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`)
+/// so it does not draw from the package P-core turbo power budget.
 ///
 /// Only use on low-urgency housekeeping threads (`cpu-prof`, sweepers, reapers,
 /// trimmers). Never use on `dstorage`, `texevents`, audio (`xma`/`apu`/`dsp`),
 /// or active PSO compile workers.
 pub fn pin_background_thread_eco(_label: &str) {
     if bg_ecores_enabled()
-        && let Some(mask) = ecore_mask()
+        && let Some(topo) = topology()
     {
-        sys::apply_pin(mask, true);
+        if soft_affinity_enabled() && !topo.ecore_cpu_sets.is_empty() {
+            sys::apply_soft_pin(&topo.ecore_cpu_sets, topo.ecore_mask, true);
+        } else {
+            sys::apply_pin(topo.ecore_mask, true);
+        }
     }
     let _ = sys::set_current_thread_qos(true);
 }
@@ -401,5 +634,13 @@ mod tests {
         assert_eq!(topo.pcore_masks.len(), 2);
         assert_eq!(topo.ecore_count, 1);
         assert_eq!(topo.ecore_mask, 0x10);
+    }
+
+    #[test]
+    fn split_cpu_sets_partitions_pcores_and_ecores() {
+        let entries: Vec<(u8, u32)> = (0..16u8).map(|lp| (lp, 256 + u32::from(lp))).collect();
+        let (p, e) = split_cpu_sets(&entries, 0x0FFF, 0xF000);
+        assert_eq!(p.len(), 12);
+        assert_eq!(e, vec![268, 269, 270, 271]);
     }
 }

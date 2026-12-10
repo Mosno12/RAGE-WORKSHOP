@@ -494,21 +494,34 @@ pub fn check_integrity(cfg: &LauncherConfig) -> IntegrityReport {
         severity: if up_stack.streamline_ready { "ok" } else { "warn" }.into(),
     });
 
-    // 8. VISE Trainer
-    let vise_ok = port_exe
+    // 8. VISE Trainer (real filenames: xinput1_4.dll, vise_core.dll, profiles/1.0.2.1.json, plugins/vise-menu.asi, vise.ini)
+    let (vise_inst, vise_ok, vise_missing) = port_exe
         .parent()
-        .is_some_and(|d| d.join("XInput9_1_0.dll").is_file() || d.join("vise.asi").is_file());
+        .map(crate::vise::check_vise_integrity)
+        .unwrap_or((false, false, Vec::new()));
     items.push(IntegrityCheckItem {
         id: "vise_trainer".into(),
         label_ru: "Трейнер VISE".into(),
         label_en: "VISE Trainer".into(),
-        ok: vise_ok,
-        detail: if vise_ok {
-            "Установлен рядом с exe порта".into()
+        ok: vise_inst && vise_ok,
+        detail: if vise_inst && vise_ok {
+            "Установлен и целостен (xinput1_4.dll, vise_core.dll, profiles/, plugins/vise-menu.asi)".into()
+        } else if vise_inst && !vise_ok {
+            format!(
+                "Повреждён / Неполная установка — отсутствуют: {}",
+                vise_missing.join(", ")
+            )
         } else {
             "Не установлен (по желанию во вкладке Моды)".into()
         },
-        severity: if vise_ok { "ok" } else { "warn" }.into(),
+        severity: if vise_inst && !vise_ok {
+            "warn"
+        } else if vise_ok {
+            "ok"
+        } else {
+            "warn"
+        }
+        .into(),
     });
 
     // 9. Russian Dub (MGV Dub) & backup verification
@@ -635,12 +648,20 @@ pub fn build_and_persist_health_summary(
     let runner_dir = active_port
         .and_then(|p| Path::new(p.exe_path.trim()).parent())
         .map(Path::to_path_buf);
-    let vise_installed = runner_dir.as_ref().is_some_and(|d| {
-        d.join("XInput9_1_0.dll").is_file() || d.join("vise.asi").is_file()
-    });
+    let (vise_installed, vise_integrity_ok, _) = runner_dir
+        .as_deref()
+        .map(crate::vise::check_vise_integrity)
+        .unwrap_or((false, false, Vec::new()));
     let vise_version = runner_dir.as_ref().and_then(|d| {
-        crate::optiscaler::read_pe_file_version(&d.join("XInput9_1_0.dll"))
-            .or_else(|| vise_installed.then(|| "installed".into()))
+        if !vise_installed {
+            return None;
+        }
+        if !vise_integrity_ok {
+            return Some("damaged".into());
+        }
+        crate::optiscaler::read_pe_file_version(&d.join("vise_core.dll"))
+            .or_else(|| crate::optiscaler::read_pe_file_version(&d.join("xinput1_4.dll")))
+            .or_else(|| Some("installed".into()))
     });
 
     let dub_ctl = crate::ru_dub::RuDubControl::default();
@@ -651,23 +672,68 @@ pub fn build_and_persist_health_summary(
     let cache = crate::runner::get_cache_status(cfg);
     let state_path = workshop_state_file_path();
 
+    let current_launcher_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let resolved_latest_launcher_tag = latest_launcher_tag
+        .or_else(|| prev.as_ref().and_then(|p| p.latest_launcher_tag.clone()));
+    let resolved_launcher_up_to_date = match launcher_up_to_date {
+        Some(v) => Some(v),
+        None => {
+            if let Some(ref tag) = resolved_latest_launcher_tag {
+                // Never preserve stale `prev.launcher_up_to_date = false` once current >= latest!
+                if !crate::github::is_version_newer(&current_launcher_ver, tag) {
+                    Some(true)
+                } else {
+                    prev.as_ref()
+                        .filter(|p| p.launcher_version == current_launcher_ver)
+                        .and_then(|p| p.launcher_up_to_date)
+                }
+            } else {
+                prev.as_ref()
+                    .filter(|p| p.launcher_version == current_launcher_ver)
+                    .and_then(|p| p.launcher_up_to_date)
+            }
+        }
+    };
+
+    let current_port_ver = active_port
+        .map(|p| p.installed_version.clone())
+        .unwrap_or_default();
+    let prev_same_port = prev.as_ref().filter(|p| p.port_id == cfg.active_port_id);
+    let resolved_latest_port_tag = latest_port_tag
+        .or_else(|| prev_same_port.and_then(|p| p.latest_port_tag.clone()));
+    let resolved_port_up_to_date = match port_up_to_date {
+        Some(v) => Some(v),
+        None => {
+            if let Some(ref tag) = resolved_latest_port_tag {
+                if !current_port_ver.is_empty()
+                    && !current_port_ver.eq_ignore_ascii_case("not-installed")
+                    && !crate::github::is_version_newer(&current_port_ver, tag)
+                {
+                    Some(true)
+                } else {
+                    prev_same_port
+                        .filter(|p| p.port_version == current_port_ver)
+                        .and_then(|p| p.port_up_to_date)
+                }
+            } else {
+                prev_same_port
+                    .filter(|p| p.port_version == current_port_ver)
+                    .and_then(|p| p.port_up_to_date)
+            }
+        }
+    };
+
     let summary = WorkshopHealthSummary {
         updated_at: Utc::now().to_rfc3339(),
         state_file_path: state_path.to_string_lossy().to_string(),
-        launcher_version: format!("v{}", env!("CARGO_PKG_VERSION")),
-        launcher_up_to_date: launcher_up_to_date
-            .or_else(|| prev.as_ref().and_then(|p| p.launcher_up_to_date)),
-        latest_launcher_tag: latest_launcher_tag
-            .or_else(|| prev.as_ref().and_then(|p| p.latest_launcher_tag.clone())),
+        launcher_version: current_launcher_ver,
+        launcher_up_to_date: resolved_launcher_up_to_date,
+        latest_launcher_tag: resolved_latest_launcher_tag,
         port_id: cfg.active_port_id.clone(),
         port_installed: port_disk.installed && port_disk.exe_exists,
-        port_version: active_port
-            .map(|p| p.installed_version.clone())
-            .unwrap_or_default(),
-        port_up_to_date: port_up_to_date
-            .or_else(|| prev.as_ref().and_then(|p| p.port_up_to_date)),
-        latest_port_tag: latest_port_tag
-            .or_else(|| prev.as_ref().and_then(|p| p.latest_port_tag.clone())),
+        port_version: current_port_ver,
+        port_up_to_date: resolved_port_up_to_date,
+        latest_port_tag: resolved_latest_port_tag,
         game_dir_ok,
         vise_installed,
         vise_version,
@@ -727,5 +793,51 @@ mod tests {
         assert_eq!(summary.launcher_up_to_date, Some(true));
         assert_eq!(summary.port_id, cfg.active_port_id);
         assert!(Path::new(&summary.state_file_path).file_name().is_some());
+
+        // Stale `launcher_up_to_date = false` from an older tag must NOT persist once current >= latest_tag
+        let _ = build_and_persist_health_summary(
+            &cfg,
+            Some(false),
+            Some("v1.3.0".into()),
+            None,
+            None,
+            None,
+        );
+        let refreshed = build_and_persist_health_summary(&cfg, None, None, None, None, None);
+        assert_eq!(
+            refreshed.launcher_up_to_date,
+            Some(true),
+            "current launcher >= v1.3.0 must never retain stale false"
+        );
+    }
+
+    #[test]
+    fn integrity_check_detects_vise_complete_vs_damaged_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(bin.join("profiles")).unwrap();
+        fs::create_dir_all(bin.join("plugins")).unwrap();
+        let exe = bin.join("rage-workshop-port.exe");
+        fs::write(&exe, b"MZ").unwrap();
+
+        let mut cfg = crate::config::default_config();
+        cfg.ports[0].exe_path = exe.to_string_lossy().to_string();
+
+        // Partial VISE (missing profiles/1.0.2.1.json)
+        fs::write(bin.join("xinput1_4.dll"), b"MZ").unwrap();
+        fs::write(bin.join("vise_core.dll"), b"MZ").unwrap();
+        fs::write(bin.join("plugins/vise-menu.asi"), b"MZ").unwrap();
+        let rep_bad = check_integrity(&cfg);
+        let vise_item_bad = rep_bad.items.iter().find(|i| i.id == "vise_trainer").unwrap();
+        assert!(!vise_item_bad.ok);
+        assert!(vise_item_bad.detail.contains("profiles/1.0.2.1.json"));
+
+        // Complete VISE
+        fs::write(bin.join("profiles/1.0.2.1.json"), b"{}").unwrap();
+        fs::write(bin.join("profiles/natives.1.0.2.1.json"), b"{}").unwrap();
+        fs::write(bin.join("vise.ini"), b"[vise]\nenable_overlay = true\n").unwrap();
+        let rep_ok = check_integrity(&cfg);
+        let vise_item_ok = rep_ok.items.iter().find(|i| i.id == "vise_trainer").unwrap();
+        assert!(vise_item_ok.ok);
     }
 }

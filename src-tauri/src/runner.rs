@@ -289,7 +289,7 @@ pub fn build_launch_spec(
         "--console".to_string(),
         opts.console.cli_value().to_string(),
     ];
-    if !compile_mode && effective_budget > 0 {
+    if !compile_mode && !opts.custom_f10_mode && effective_budget > 0 {
         args.push("--stream-budget".into());
         args.push(effective_budget.to_string());
     }
@@ -466,23 +466,23 @@ pub fn build_launch_spec(
             {
                 env.insert("LARP_LOD_SCALE".into(), opts.lod_scale.clone());
             }
-        }
 
-        if !opts.dsp_reverb {
-            env.insert("LARP_DSP_REVERB".into(), "0".into());
-        }
-        if opts.no_tearing {
-            env.insert("LARP_NO_TEARING".into(), "1".into());
-        }
+            if !opts.dsp_reverb {
+                env.insert("LARP_DSP_REVERB".into(), "0".into());
+            }
+            if opts.no_tearing {
+                env.insert("LARP_NO_TEARING".into(), "1".into());
+            }
 
-        if opts.controls == "mnk" {
-            env.insert("LARP_CONTROLS".into(), "mnk".into());
-            env.insert("LARP_PROMPTS".into(), "keys".into());
-            env.insert("LARP_MOUSE_CAMERA".into(), "direct".into());
-            env.insert("LARP_KEYBOARD_DRIVING".into(), "1".into());
-            env.insert("LARP_VEHICLE_AUTO_CENTER".into(), "0".into());
-        } else if opts.controls == "pad" {
-            env.insert("LARP_CONTROLS".into(), "pad".into());
+            if opts.controls == "mnk" {
+                env.insert("LARP_CONTROLS".into(), "mnk".into());
+                env.insert("LARP_PROMPTS".into(), "keys".into());
+                env.insert("LARP_MOUSE_CAMERA".into(), "direct".into());
+                env.insert("LARP_KEYBOARD_DRIVING".into(), "1".into());
+                env.insert("LARP_VEHICLE_AUTO_CENTER".into(), "0".into());
+            } else if opts.controls == "pad" {
+                env.insert("LARP_CONTROLS".into(), "pad".into());
+            }
         }
     }
 
@@ -536,8 +536,24 @@ pub fn build_launch_spec(
                 dlss.to_string_lossy().to_string(),
             );
         }
-        if opti_wanted && opti_present {
-            // Allow custom newer Streamline/DLSS/XeFG DLLs ONLY when OptiScaler preset/mode is active.
+        let streamline_has_custom_dlls = streamline_sub.as_ref().is_some_and(|dir| {
+            fs::read_dir(dir).ok().is_some_and(|mut rd| {
+                rd.any(|e| {
+                    e.ok().is_some_and(|f| {
+                        f.file_name()
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .ends_with(".dll")
+                    })
+                })
+            })
+        });
+        let streamline_fg_active = !compile_mode
+            && (opts.fg_backend == "streamline"
+                || (fg_enabled && opts.frame_generator == "dlss" && opts.mfg_unlocker));
+        if (opti_wanted && opti_present) || (streamline_fg_active && streamline_has_custom_dlls) {
+            // Allow custom newer Streamline/DLSS/XeFG DLLs when OptiScaler is active OR when
+            // Streamline FG backend is selected with custom DLLs installed in `bin\streamline\`.
             env.insert("LARP_STREAMLINE_VERIFY".into(), "0".into());
         }
         if let Some(dittosr) = find_subdir("dittosr") {
@@ -635,11 +651,7 @@ fn launch_process_internal(
         let enable_opti = !compile_mode && crate::optiscaler::should_enable_optiscaler(&cfg.launch_options);
         crate::optiscaler::set_optiscaler_runtime_active(dir, enable_opti);
         if enable_opti {
-            crate::optiscaler::sync_optiscaler_before_launch(
-                dir,
-                &cfg.launch_options.optiscaler_mode,
-                &cfg.launch_options.frame_gen,
-            );
+            crate::optiscaler::sync_optiscaler_before_launch(dir, &cfg.launch_options);
         }
         cmd.current_dir(dir);
     }
@@ -2000,6 +2012,7 @@ mod tests {
             github_repo: "Mosno12/RAGE-WORKSHOP".into(),
             channel: "main".into(),
             installed_version: "1.0.0".into(),
+            pinned_version: None,
             extra_args: "".into(),
             is_builtin: true,
         };
@@ -2018,7 +2031,7 @@ mod tests {
         .unwrap();
         assert!(args.contains(&"series-x".to_string()));
         assert!(args.contains(&"--stream-budget".to_string()));
-        assert!(args.contains(&"3584".to_string()));
+        assert!(args.contains(&"3840".to_string()));
         assert_eq!(env.get("LARP_UPSCALER").map(String::as_str), Some("off"));
         assert_eq!(env.get("LARP_VRS").map(String::as_str), Some("off"));
         assert_eq!(env.get("LARP_TEXTURE_DETAIL").map(String::as_str), Some("full"));
@@ -2037,7 +2050,7 @@ mod tests {
         assert!(!env.contains_key("LARP_DATA_DIR"));
         assert!(!env.contains_key("LARP_CACHE_DIR"));
 
-        // Series X with Auto DLSS3x -> 3456 (with FG) / 3584 (no FG) on 8 GB
+        // Series X with Auto DLSS3x -> 3840 (with or without FG) on 8 GB
         let mut dlss3x = builtin_presets()
             .into_iter()
             .find(|p| p.id == "DLSS3x")
@@ -2054,7 +2067,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(args_fg.contains(&"3456".to_string()));
+        assert!(args_fg.contains(&"3840".to_string()));
         dlss3x.frame_gen = "off".into();
         let (_, args_nofg, _) = build_launch_spec(
             &game_dir.to_string_lossy(),
@@ -2066,7 +2079,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(args_nofg.contains(&"3584".to_string()));
+        assert!(args_nofg.contains(&"3840".to_string()));
     }
 
     #[test]
@@ -2095,6 +2108,7 @@ mod tests {
             github_repo: "Mosno12/RAGE-WORKSHOP".into(),
             channel: "main".into(),
             installed_version: "1.0.0".into(),
+            pinned_version: None,
             extra_args: "".into(),
             is_builtin: true,
         };
@@ -2296,6 +2310,7 @@ mod tests {
             github_repo: "Mosno12/RAGE-WORKSHOP".into(),
             channel: "main".into(),
             installed_version: "local".into(),
+            pinned_version: None,
             extra_args: "".into(),
             is_builtin: true,
         };
@@ -2519,6 +2534,7 @@ mod tests {
             github_repo: "Mosno12/RAGE-WORKSHOP".into(),
             channel: "main".into(),
             installed_version: "local".into(),
+            pinned_version: None,
             extra_args: "".into(),
             is_builtin: true,
         };
@@ -2613,14 +2629,17 @@ mod tests {
         assert!(!env_cmp_on.contains_key("LARP_LOG"));
         assert_eq!(env_cmp_on.get("LARP_HOSTMEM_LOG").map(String::as_str), Some("1"));
 
-        // 5. CustomF10 omits all 13 locked graphics/upscaler/FG env vars:
-        let f10_opts = builtin_presets()
+        // 5. CustomF10 omits all locked graphics/upscaler/FG/audio/controls env vars AND --stream-budget:
+        let mut f10_opts = builtin_presets()
             .into_iter()
             .find(|p| p.id == "CustomF10")
             .unwrap()
             .options;
+        f10_opts.dsp_reverb = false;
+        f10_opts.no_tearing = true;
+        f10_opts.controls = "mnk".into();
         assert!(f10_opts.custom_f10_mode);
-        let (_, _, env_f10) = build_launch_spec(
+        let (_, args_f10, env_f10) = build_launch_spec(
             &game_dir.to_string_lossy(),
             &storage_envs,
             &port,
@@ -2630,6 +2649,10 @@ mod tests {
             false,
         )
         .unwrap();
+        assert!(
+            !args_f10.contains(&"--stream-budget".to_string()),
+            "CustomF10 must omit --stream-budget"
+        );
         for omitted in [
             "LARP_RESOLUTION",
             "LARP_FRAME_RATE",
@@ -2644,6 +2667,9 @@ mod tests {
             "LARP_TITLE_PROFILE",
             "LARP_TEXTURE_DETAIL",
             "LARP_LOD_SCALE",
+            "LARP_DSP_REVERB",
+            "LARP_NO_TEARING",
+            "LARP_CONTROLS",
         ] {
             assert!(
                 !env_f10.contains_key(omitted),
@@ -2652,6 +2678,30 @@ mod tests {
         }
         assert_eq!(env_f10.get("LARP_OPT_HIRES_SLEEP").map(String::as_str), Some("1"));
         assert_eq!(env_f10.get("LARP_LOG").map(String::as_str), Some("off"));
+
+        // 6. Streamline FG backend with custom DLLs in bin\streamline\ injects LARP_STREAMLINE_VERIFY=0 even without OptiScaler:
+        let sl_dir = port_dir.join("streamline");
+        fs::create_dir_all(&sl_dir).unwrap();
+        fs::write(sl_dir.join("sl.interposer.dll"), b"MZ").unwrap();
+        let sl_preset = builtin_presets()
+            .into_iter()
+            .find(|p| p.id == "GpuStutterFreeBoost")
+            .unwrap()
+            .options;
+        let (_, _, env_sl_verify) = build_launch_spec(
+            &game_dir.to_string_lossy(),
+            &storage_envs,
+            &port,
+            &sl_preset,
+            7895,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            env_sl_verify.get("LARP_STREAMLINE_VERIFY").map(String::as_str),
+            Some("0")
+        );
     }
 
     #[test]

@@ -210,7 +210,7 @@ export const translations = {
     hiresSleepTitle: 'Hi-Res Sleep (LARP_OPT_HIRES_SLEEP)',
     hiresSleepDesc:
       'Высокоточный таймер ожидания Windows (уменьшает системную нагрузку CPU и улучшает стабильность кадрового времени). Отключайте только для A/B-тестирования.',
-    applyRecommendedXmlLabel: 'Также применять рекомендованный профиль графики settings.xml',
+    applyRecommendedXmlLabel: 'Также применять рекомендованный профиль графики (XML + INI)',
     autoSavedStatus: 'Сохранено',
     autoSavingStatus: 'Сохранение...',
     saveLaunchSettings: 'Сохранить параметры запуска',
@@ -503,7 +503,7 @@ export const translations = {
     hiresSleepTitle: 'Hi-Res Sleep (LARP_OPT_HIRES_SLEEP)',
     hiresSleepDesc:
       'High-resolution Windows waitable sleep timer (reduces CPU kernel overhead and stabilizes frame pacing). Disable only for A/B testing.',
-    applyRecommendedXmlLabel: 'Also apply recommended settings.xml graphics profile',
+    applyRecommendedXmlLabel: 'Also apply recommended graphics profile (XML + INI)',
     autoSavedStatus: 'Saved',
     autoSavingStatus: 'Saving...',
     saveLaunchSettings: 'Save launch settings',

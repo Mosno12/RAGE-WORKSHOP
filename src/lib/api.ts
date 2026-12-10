@@ -24,6 +24,7 @@ import type {
   SettingsXmlDoc,
   SystemDiagnostics,
   TaskProgressEvent,
+  UnifiedGraphicsDoc,
   UpscalerStackStatus,
   ViseStatus,
   WorkshopHealthSummary,
@@ -76,6 +77,11 @@ export const api = {
     invoke<UpscalerStackStatus>('install_streamline_archives_cmd', { paths }),
   configureOptiScaler: (mode: string, shortcutKey: string) =>
     invoke<UpscalerStackStatus>('configure_optiscaler_cmd', { mode, shortcutKey }),
+  setOptiScalerShortcut: (shortcutKey: string, manualInputPolling: boolean) =>
+    invoke<UpscalerStackStatus>('set_optiscaler_shortcut_cmd', {
+      shortcutKey,
+      manualInputPolling,
+    }),
   uninstallOptiScaler: () => invoke<UpscalerStackStatus>('uninstall_optiscaler_cmd'),
 
   getWorkshopHealth: (params?: {
@@ -131,6 +137,14 @@ export const api = {
   loadSettingsIni: () => invoke<SettingsIniDoc>('load_settings_ini_cmd'),
   saveSettingsIni: (entries: IniEntry[]) =>
     invoke<SettingsIniDoc>('save_settings_ini_cmd', { entries }),
+
+  loadUnifiedGraphics: () => invoke<UnifiedGraphicsDoc>('load_unified_graphics_cmd'),
+  saveUnifiedGraphics: (xmlParams: XmlParam[], iniEntries: IniEntry[]) =>
+    invoke<UnifiedGraphicsDoc>('save_unified_graphics_cmd', { xmlParams, iniEntries }),
+  applyUnifiedGraphicsProfile: (profile: string) =>
+    invoke<UnifiedGraphicsDoc>('apply_unified_graphics_profile_cmd', { profile }),
+  restoreUnifiedGraphicsOriginal: () =>
+    invoke<UnifiedGraphicsDoc>('restore_unified_graphics_original_cmd'),
 
   getSavesOverview: () => invoke<SavesOverview>('get_saves_overview_cmd'),
   createSaveBackup: (label: string | null, taskId: string) =>

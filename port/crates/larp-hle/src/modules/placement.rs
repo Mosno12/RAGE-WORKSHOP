@@ -349,6 +349,32 @@ fn affinity_for_title_priority(
 /// E-core mask usable by `SetThreadPriority` offload (filtered by process
 /// affinity and active only in `Mode::Fast` when `LARP_LOWPRIO_ECORES` is on).
 static LOWPRIO_ECORES_MASK: AtomicU64 = AtomicU64::new(0);
+/// Full process affinity mask observed in [`chosen`] so soft E-core CPU-set
+/// affinity can allow spill onto idle P-core siblings.
+static PROCESS_ALLOWED_MASK: AtomicU64 = AtomicU64::new(0);
+/// Round-robin physical P-core counter for staggering `SetThreadIdealProcessorEx`
+/// across distinct physical P-cores (`0, 2, 4, 6, 8, 10` on 6P+4E) to reduce SMT
+/// port contention between title recording/subrender threads.
+static NEXT_TITLE_PCORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Picks the primary logical processor (`mask.trailing_zeros()`) of the next
+/// physical P-core intersecting `title_mask`, staggering threads across distinct
+/// physical P-cores before sharing SMT siblings.
+fn next_ideal_pcore(title_mask: usize, pcore_masks: &[usize], ticket: usize) -> Option<u8> {
+    let mut primaries = [0u8; 64];
+    let mut count = 0usize;
+    for &mask in pcore_masks {
+        let usable = mask & title_mask;
+        if usable != 0 && count < primaries.len() {
+            primaries[count] = usable.trailing_zeros() as u8;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(primaries[ticket % count])
+}
 
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
@@ -503,6 +529,7 @@ fn chosen() -> Option<(usize, usize)> {
         compute_bound_masks(wanted, reserved_submit_core(wanted), title_override);
     let frame_prio = resolved_frame_priority(title_mask, layer_mask, frame_priority_override());
     let ecore_raw = larp_core::cpu::ecore_mask().map(|m| m & allowed).filter(|&m| m != 0);
+    PROCESS_ALLOWED_MASK.store(allowed as u64, Relaxed);
     if lowprio_ecores_enabled()
         && let Some(ec) = ecore_raw
     {
@@ -545,6 +572,11 @@ fn bind(thread: *mut c_void, side: Side) {
         Side::Title => title_mask,
         Side::Layer => layer_mask,
     };
+    // Clear any stale E-core soft CPU-set hint before pinning to P-cores.
+    // SAFETY: `thread` is a valid Win32 handle/pseudo-handle with set-info rights.
+    unsafe {
+        let _ = larp_core::cpu::clear_thread_cpu_sets(thread);
+    }
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -554,6 +586,15 @@ fn bind(thread: *mut c_void, side: Side) {
             );
         }
         return;
+    }
+    if matches!(side, Side::Title) {
+        let ticket = NEXT_TITLE_PCORE.fetch_add(1, Relaxed);
+        if let Some(ideal) = next_ideal_pcore(title_mask, larp_core::cpu::pcore_masks(), ticket) {
+            // SAFETY: `thread` just succeeded `SetThreadAffinityMask`.
+            unsafe {
+                let _ = larp_core::cpu::set_thread_ideal_processor(thread, ideal);
+            }
+        }
     }
     // SAFETY: `thread` just succeeded `SetThreadAffinityMask` (requires
     // `THREAD_SET_INFORMATION`), so opting it into Win11 `HighQoS` is valid.
@@ -960,19 +1001,35 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         };
         if let Some(target_mask) = affinity_for_title_priority(effective, title_mask, ecores) {
             let set_aff = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-            let _ = set_aff(thread, target_mask);
             if effective >= THREAD_PRIORITY_NORMAL {
                 // SAFETY: `thread` just succeeded `SetThreadPriority` (requires
-                // `THREAD_SET_INFORMATION`), so restoring `HighQoS` is valid.
+                // `THREAD_SET_INFORMATION`), so clearing CPU sets and restoring
+                // P-core affinity + `HighQoS` is valid.
+                unsafe {
+                    let _ = larp_core::cpu::clear_thread_cpu_sets(thread);
+                }
+                let _ = set_aff(thread, target_mask);
                 unsafe {
                     let _ = larp_core::cpu::set_thread_high_qos_handle(thread);
                 }
             } else {
+                let ecore_sets = larp_core::cpu::ecore_cpu_sets();
+                let allowed = PROCESS_ALLOWED_MASK.load(Relaxed) as usize;
+                let used_soft = larp_core::cpu::soft_affinity_enabled()
+                    && !ecore_sets.is_empty()
+                    && allowed != 0
+                    && set_aff(thread, allowed) != 0
+                    // SAFETY: `thread` just succeeded `SetThreadPriority`.
+                    && unsafe { larp_core::cpu::set_thread_cpu_sets(thread, ecore_sets) };
+                if !used_soft {
+                    let _ = set_aff(thread, target_mask);
+                }
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
                         priority = effective,
                         ecores = listed(target_mask as u64),
+                        soft_affinity = used_soft,
                         "thread placement: routed low-priority title thread to E-cores (LARP_LOWPRIO_ECORES=0 to disable)"
                     );
                 });
@@ -1237,5 +1294,21 @@ mod tests {
         assert!(!should_register_mmcss(Some("larp-textures")));
         assert!(!should_register_mmcss(Some("larp-late-wait")));
         assert!(!should_register_mmcss(None));
+    }
+
+    #[test]
+    fn ideal_pcore_staggers_across_physical_pcore_primary_threads() {
+        use super::next_ideal_pcore;
+        let pcores = [0x0003usize, 0x000c, 0x0030, 0x00c0, 0x0300, 0x0c00];
+        let got: Vec<u8> = (0..8)
+            .map(|t| next_ideal_pcore(0x0fff, &pcores, t).unwrap())
+            .collect();
+        assert_eq!(got, vec![0, 2, 4, 6, 8, 10, 0, 2]);
+        // Respects reserved submit core mask (`0x03ff` -> only cores 0..4).
+        let got_sca: Vec<u8> = (0..6)
+            .map(|t| next_ideal_pcore(0x03ff, &pcores, t).unwrap())
+            .collect();
+        assert_eq!(got_sca, vec![0, 2, 4, 6, 8, 0]);
+        assert_eq!(next_ideal_pcore(0x0fff, &[], 0), None);
     }
 }

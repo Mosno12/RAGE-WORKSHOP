@@ -393,6 +393,9 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
         dev_log: false,
         optiscaler_mode: "auto".into(),
         shader_compile_mode: "precompile_all".into(),
+        optiscaler_shortcut_key: "0x24".into(),
+        optiscaler_manual_input_polling: true,
+        auto_apply_graphics_profile: true,
     };
 
     let mut presets = vec![
@@ -542,13 +545,13 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
                 ..stock_base.clone()
             },
         },
-        // ======================== OPTISCALER + STREAMLINE + XeFG ========================
+        // ======================== OPTISCALER + STREAMLINE + XeFG / MFG ========================
         LaunchPresetInfo {
             id: "OptiStreamlineXeFG2x".into(),
             name_ru: "OptiScaler: DLSS Q + Streamline + XeFG 2× (Рекомендуется)".into(),
             name_en: "OptiScaler: DLSS Q + Streamline + XeFG 2× (Recommended)".into(),
-            desc_ru: "Идеальная связка: DLSS Quality (Streamline) + Intel XeFG 2× без дёрганий камеры и без артефактов HUD (Insert = меню)".into(),
-            desc_en: "Zero-HUD-artifact combo: DLSS Quality via Streamline + OptiScaler Intel XeFG 2× with smooth camera motion (Insert = overlay)".into(),
+            desc_ru: "Идеальная связка: DLSS Quality (Streamline) + Intel XeFG 2× без дёрганий камеры и артефактов HUD (клавиша меню настраивается, по умолчанию Home)".into(),
+            desc_en: "Zero-HUD-artifact combo: DLSS Quality via Streamline + OptiScaler Intel XeFG 2× with smooth camera motion (configurable overlay key, default Home)".into(),
             badge: "OPTI XeFG".into(),
             category: "optiscaler".into(),
             preferred_console: None,
@@ -576,26 +579,58 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
             },
         },
         LaunchPresetInfo {
+            id: "OptiStreamlineMFG3x".into(),
+            name_ru: "OptiScaler: DLSS Q + Streamline MFG 3× (Реальная 3× генерация)".into(),
+            name_en: "OptiScaler: DLSS Q + Streamline MFG 3× (Real 3× Frame Gen)".into(),
+            desc_ru: "Настоящая 3× генерация кадров на RTX 50 (и RTX 40 с MFG Unlocker): OptiScaler для DLSS Quality (Preset K) и оверлея + нативный Streamline sl.dlss_g.dll 3× MFG".into(),
+            desc_en: "True 3× Multi-Frame Gen on RTX 50 Blackwell (and RTX 40 w/ MFG Unlocker): OptiScaler DLSS Quality (Preset K) & overlay + native Streamline sl.dlss_g.dll 3× MFG".into(),
+            badge: "OPTI MFG 3X".into(),
+            category: "optiscaler".into(),
+            preferred_console: None,
+            target_gpu_ru: "NVIDIA RTX 50 Blackwell (RTX 40 с MFG Unlocker, 8+ ГБ)".into(),
+            target_gpu_en: "NVIDIA RTX 50 Blackwell (RTX 40 w/ MFG Unlocker, 8+ GB)".into(),
+            min_vram_gb: 8,
+            expected_fps_ru: "110–150 FPS (реальный 3× MFG)".into(),
+            expected_fps_en: "110–150 FPS (real 3× MFG)".into(),
+            recommended_xml_profile: Some("medium".into()),
+            is_compile_profile: false,
+            options: LaunchOptions {
+                preset_id: "OptiStreamlineMFG3x".into(),
+                upscaler: "dlss".into(),
+                upscaler_scale: "quality".into(),
+                frame_gen: "3x".into(),
+                frame_generator: "dlss".into(),
+                fg_backend: "streamline".into(),
+                reflex: "boost".into(),
+                vrs: "foveated".into(),
+                title_profile: "balanced".into(),
+                dlss_preset: "K".into(),
+                optiscaler_mode: "dlss_sl_mfg_3x".into(),
+                fast_replace_shaders: true,
+                ..stock_base.clone()
+            },
+        },
+        LaunchPresetInfo {
             id: "OptiStreamlineXeFG3x".into(),
             name_ru: "OptiScaler: DLSS Balanced + Streamline + XeFG 3×".into(),
             name_en: "OptiScaler: DLSS Balanced + Streamline + XeFG 3×".into(),
-            desc_ru: "Ультра-плавность 105–145 FPS: DLSS Balanced (Streamline) + Intel XeFG 3×, Reflex Boost и быстрые шейдеры".into(),
-            desc_en: "Ultra-smooth 105–145 FPS: DLSS Balanced via Streamline + OptiScaler Intel XeFG 3×, Reflex Boost, fast shaders".into(),
-            badge: "OPTI 3X".into(),
+            desc_ru: "DLSS Balanced (Streamline) + Intel XeFG InterpolationCount=2, Reflex Boost и быстрые шейдеры (Примечание: XeFG 1.3.1 на NVIDIA ограничен 2× — для реальных 3× выберите OptiScaler MFG 3×)".into(),
+            desc_en: "DLSS Balanced via Streamline + OptiScaler Intel XeFG InterpolationCount=2, Reflex Boost, fast shaders (Note: XeFG 1.3.1 caps at 2× on NVIDIA — use OptiScaler MFG 3× for true 3×)".into(),
+            badge: "OPTI XeFG 3X".into(),
             category: "optiscaler".into(),
             preferred_console: None,
-            target_gpu_ru: "NVIDIA RTX 30 / 40 / 50 (8+ ГБ VRAM)".into(),
-            target_gpu_en: "NVIDIA RTX 30 / 40 / 50 (8+ GB VRAM)".into(),
+            target_gpu_ru: "Intel Arc / NVIDIA RTX 30–50 (XeFG 1.3.x = 2× на NVIDIA)".into(),
+            target_gpu_en: "Intel Arc / NVIDIA RTX 30–50 (XeFG 1.3.x caps 2× on NVIDIA)".into(),
             min_vram_gb: 8,
-            expected_fps_ru: "105–145 FPS (XeFG 3× Streamline)".into(),
-            expected_fps_en: "105–145 FPS (XeFG 3× Streamline)".into(),
+            expected_fps_ru: "85–135 FPS (XeFG 3× / 2× на NVIDIA)".into(),
+            expected_fps_en: "85–135 FPS (XeFG 3× / 2× on NVIDIA)".into(),
             recommended_xml_profile: Some("medium".into()),
             is_compile_profile: false,
             options: LaunchOptions {
                 preset_id: "OptiStreamlineXeFG3x".into(),
                 upscaler: "dlss".into(),
                 upscaler_scale: "balanced".into(),
-                frame_gen: "2x".into(),
+                frame_gen: "3x".into(),
                 frame_generator: "dlss".into(),
                 fg_backend: "streamline".into(),
                 reflex: "boost".into(),
@@ -672,13 +707,13 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
             id: "DLSS3x".into(),
             name_ru: "DLSS Quality + MFG 3× (NGX)".into(),
             name_en: "DLSS Quality + MFG 3× (NGX)".into(),
-            desc_ru: "90–125 FPS на RTX 50 (и RTX 40 с MFG Unlocker): DLSS Quality + NGX MFG 3× + Reflex Boost + Turbo".into(),
-            desc_en: "90–125 output FPS on RTX 50 (or RTX 40 with MFG Unlocker): DLSS Quality + NGX MFG 3× + Reflex Boost + Turbo".into(),
+            desc_ru: "90–125 FPS на RTX 50 Blackwell через нативный NGX MFG 3× (владельцам RTX 40 Ada включите переключатель MFG Unlocker → Streamline в настройках запуска)".into(),
+            desc_en: "90–125 FPS on RTX 50 Blackwell via native NGX MFG 3× (RTX 40 Ada users: toggle MFG Unlocker → Streamline in Launch Options)".into(),
             badge: "MFG 3x".into(),
             category: "dlss".into(),
             preferred_console: None,
-            target_gpu_ru: "NVIDIA RTX 50 (RTX 40 с MFG Unlocker)".into(),
-            target_gpu_en: "NVIDIA RTX 50 (RTX 40 w/ MFG Unlocker)".into(),
+            target_gpu_ru: "NVIDIA RTX 50 Blackwell (RTX 40 с MFG Unlocker)".into(),
+            target_gpu_en: "NVIDIA RTX 50 Blackwell (RTX 40 w/ MFG Unlocker)".into(),
             min_vram_gb: 8,
             expected_fps_ru: "90–125 FPS (MFG 3× NGX)".into(),
             expected_fps_en: "90–125 FPS (MFG 3× NGX)".into(),
@@ -703,13 +738,13 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
             id: "DLSS4xMax".into(),
             name_ru: "DLSS Perf + MFG 4× Max (NGX)".into(),
             name_en: "DLSS Perf + MFG 4× Max (NGX)".into(),
-            desc_ru: "Максимальный потолок FPS: DLSS Performance + NGX MFG 4× + Reflex Boost + быстрые шейдеры + без DSP Reverb".into(),
-            desc_en: "Maximum output FPS ceiling: DLSS Performance + NGX MFG 4× + Reflex Boost + fast shaders + DSP Reverb off".into(),
+            desc_ru: "Максимальный потолок FPS на RTX 50 Blackwell через нативный NGX MFG 4× (для RTX 40 Ada включите MFG Unlocker → Streamline) + быстрые шейдеры + DSP Reverb: ВЫКЛ".into(),
+            desc_en: "Maximum FPS ceiling on RTX 50 Blackwell via native NGX MFG 4× (RTX 40 Ada: enable MFG Unlocker → Streamline) + fast shaders + DSP Reverb OFF".into(),
             badge: "MFG 4x".into(),
             category: "dlss".into(),
             preferred_console: None,
-            target_gpu_ru: "NVIDIA RTX 50 (RTX 40 с MFG Unlocker)".into(),
-            target_gpu_en: "NVIDIA RTX 50 (RTX 40 w/ MFG Unlocker)".into(),
+            target_gpu_ru: "NVIDIA RTX 50 Blackwell (RTX 40 с MFG Unlocker)".into(),
+            target_gpu_en: "NVIDIA RTX 50 Blackwell (RTX 40 w/ MFG Unlocker)".into(),
             min_vram_gb: 8,
             expected_fps_ru: "120–165+ FPS (MFG 4× NGX)".into(),
             expected_fps_en: "120–165+ FPS (MFG 4× NGX)".into(),
@@ -735,8 +770,8 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
             id: "DLSS6xBlackwell".into(),
             name_ru: "DLSS Balanced + MFG 6× (Blackwell)".into(),
             name_en: "DLSS Balanced + MFG 6× (Blackwell)".into(),
-            desc_ru: "Эксклюзив для RTX 50 и мониторов 180–240+ Гц: DLSS Balanced + NGX MFG 6× + Reflex Boost + Turbo".into(),
-            desc_en: "RTX 50 Blackwell high-refresh profile (180–240+ Hz): DLSS Balanced + NGX MFG 6× + Reflex Boost + Turbo".into(),
+            desc_ru: "Эксклюзив для RTX 50 Blackwell и мониторов 180–240+ Гц: нативный NGX MFG 6× + DLSS Balanced + Reflex Boost + Turbo".into(),
+            desc_en: "RTX 50 Blackwell high-refresh profile (180–240+ Hz): native NGX MFG 6× + DLSS Balanced + Reflex Boost + Turbo".into(),
             badge: "MFG 6x".into(),
             category: "dlss".into(),
             preferred_console: None,
@@ -947,8 +982,8 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
             id: "CpuLatencyBoost".into(),
             name_ru: "Буст CPU + Минимальный инпут-лаг".into(),
             name_en: "CPU + Ultra-Low Input Latency Boost".into(),
-            desc_ru: "Ускоренный отклик камеры и мыши: 6 воркеров рендера, Reflex Boost, hi-res sleep, без тяжёлого DSP-реверба и Foveated VRS".into(),
-            desc_en: "Snappy camera response: 6 subrender workers, Reflex Boost, hi-res sleep, DSP reverb off, Foveated VRS, fast shaders".into(),
+            desc_ru: "Ускоренный отклик камеры и мыши: 6 воркеров рендера, Reflex Boost, hi-res sleep, Foveated VRS: ВКЛ, DSP Reverb: ВЫКЛ, быстрые шейдеры".into(),
+            desc_en: "Snappy camera response: 6 subrender workers, Reflex Boost, hi-res sleep, Foveated VRS: ON, DSP Reverb: OFF, fast shaders".into(),
             badge: "CPU BOOST".into(),
             category: "boost".into(),
             preferred_console: Some(ConsoleModel::SeriesS),
@@ -1010,8 +1045,8 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
             id: "MaxClarity1080p".into(),
             name_ru: "Максимальная чёткость (DLAA + Preset K)".into(),
             name_en: "Maximum Clarity (DLAA Native + Preset K)".into(),
-            desc_ru: "Кристальная картинка без мыла: нативное разрешение DLAA, DLSS Preset K, полные текстуры, VRS выключен, XeFG 2× при наличии OptiScaler".into(),
-            desc_en: "Crystal-sharp image: native DLAA, DLSS Preset K, full textures, VRS off, plus XeFG 2× when OptiScaler is installed".into(),
+            desc_ru: "Кристальная картинка без мыла: нативное разрешение DLAA, DLSS Preset K, полные текстуры, VRS выключен, OptiScaler XeFG 2× + Streamline".into(),
+            desc_en: "Crystal-sharp image: native DLAA, DLSS Preset K, full textures, VRS off, OptiScaler XeFG 2× via Streamline".into(),
             badge: "DLAA K".into(),
             category: "boost".into(),
             preferred_console: None,
@@ -1033,16 +1068,16 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
                 vrs: "off".into(),
                 title_profile: "off".into(),
                 dlss_preset: "K".into(),
-                optiscaler_mode: "auto".into(),
+                optiscaler_mode: "dlss_xefg_2x".into(),
                 ..stock_base.clone()
             },
         },
         LaunchPresetInfo {
             id: "EsportsMaxFPSBoost".into(),
-            name_ru: "Буст Максимум FPS (936p + Ultra Perf + Turbo)".into(),
-            name_en: "Max FPS Boost (936p + Ultra Perf + Turbo)".into(),
-            desc_ru: "Предельный FPS на слабых GPU или 144+ Гц мониторах: 1664×936, DLSS Ultra Perf, VRS 2×2, текстуры −2 ур., Turbo и XeFG 3×".into(),
-            desc_en: "Ceiling FPS for lighter GPUs or high-Hz displays: 1664×936, DLSS Ultra Perf, VRS 2×2, -2 textures, Turbo, XeFG 3×".into(),
+            name_ru: "Буст Максимум FPS (936p + Ultra Perf + Turbo 3×)".into(),
+            name_en: "Max FPS Boost (936p + Ultra Perf + Turbo 3×)".into(),
+            desc_ru: "Предельный FPS на слабых GPU или 144+ Гц мониторах: 1664×936, DLSS Ultra Perf, VRS 2×2, текстуры −2 ур., Turbo и Streamline MFG 3×".into(),
+            desc_en: "Ceiling FPS for lighter GPUs or high-Hz displays: 1664×936, DLSS Ultra Perf, VRS 2×2, -2 textures, Turbo, Streamline MFG 3×".into(),
             badge: "MAX FPS".into(),
             category: "boost".into(),
             preferred_console: Some(ConsoleModel::SeriesS),
@@ -1058,7 +1093,7 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
                 resolution: "1664x936".into(),
                 upscaler: "dlss".into(),
                 upscaler_scale: "ultra performance".into(),
-                frame_gen: "2x".into(),
+                frame_gen: "3x".into(),
                 frame_generator: "dlss".into(),
                 fg_backend: "streamline".into(),
                 reflex: "boost".into(),
@@ -1068,7 +1103,7 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
                 kept_max_mb: 1536,
                 dsp_reverb: false,
                 fast_replace_shaders: true,
-                optiscaler_mode: "auto".into(),
+                optiscaler_mode: "dlss_sl_mfg_3x".into(),
                 ..stock_base.clone()
             },
         },
@@ -1162,46 +1197,23 @@ pub fn resolve_auto_stream_budget(
             resolution,
             "2560x1440" | "3440x1440" | "3840x2160" | "5120x1440"
         );
-    // 8 GB class GPU (e.g. RTX 5060 / 4060 / 3070)
-    match console {
-        ConsoleModel::SeriesX => {
-            if heavy_output {
-                3456
-            } else {
-                3584
-            }
-        }
-        ConsoleModel::SeriesS => {
-            if heavy_output {
-                3520
-            } else {
-                3648
-            }
-        }
-    }
+    // 8 GB class GPU (e.g. RTX 5060 / 4060 / 3070): raised floor to 3840 MiB to eliminate streaming refusals.
+    let _ = (console, heavy_output);
+    3840
 }
 
 /// Resolves the effective `--stream-budget` passed to the port.
 /// When `Xbox Series X` is selected on an 8 GB GPU with a Series S preset's
-/// default `2816 MiB` budget, lifts it to `3328` (with FG/1440p+) or `3456`
-/// (1080p) so the title's streamer avoids tight refusal loops on P-cores.
+/// default `2816 MiB` budget, lifts it to `3840 MiB` so the title's streamer
+/// avoids tight refusal loops on P-cores.
 pub fn resolve_effective_stream_budget(opts: &LaunchOptions, vram_mib: u64) -> u32 {
     let fg_enabled = !opts.frame_gen.is_empty() && opts.frame_gen != "off";
-    let heavy_output = fg_enabled
-        || matches!(
-            opts.resolution.as_str(),
-            "2560x1440" | "3440x1440" | "3840x2160" | "5120x1440"
-        );
     match opts.stream_budget_mb {
         None => resolve_auto_stream_budget(vram_mib, &opts.console, fg_enabled, &opts.resolution),
         Some(2816)
             if opts.console == ConsoleModel::SeriesX && (7_600..9_800).contains(&vram_mib) =>
         {
-            if heavy_output {
-                3328
-            } else {
-                3456
-            }
+            3840
         }
         Some(mb) => mb,
     }
@@ -1248,13 +1260,14 @@ pub fn default_config() -> LauncherConfig {
             } else {
                 "local".into()
             },
+            pinned_version: None,
             extra_args: String::new(),
             is_builtin: true,
         },
         PortProfile {
             id: "analog-port".into(),
             name: "LarpCity (larp)".into(),
-            subtitle: "Порт сообщества с автонастройкой и раздельной папкой (DX12 • larpcity/larp)".into(),
+            subtitle: "Порт сообщества с автонастройкой и раздельной папкой (DX12 • git.larpcity.xyz/larpcity/larp)".into(),
             kind: "analog".into(),
             api: "DX12".into(),
             exe_path: String::new(),
@@ -1262,9 +1275,10 @@ pub fn default_config() -> LauncherConfig {
             shader_replace_dir: String::new(),
             mods_dir: String::new(),
             data_dir: String::new(),
-            github_repo: "larpcity/larp".into(),
+            github_repo: "https://git.larpcity.xyz/larpcity/larp".into(),
             channel: "main".into(),
             installed_version: "not-installed".into(),
+            pinned_version: None,
             extra_args: String::new(),
             is_builtin: true,
         },
@@ -1387,9 +1401,25 @@ pub fn normalize_ports(cfg: &mut LauncherConfig) {
     primary.is_builtin = true;
 
     analog.name = "LarpCity (larp)".into();
+    analog.subtitle = "Порт сообщества с автонастройкой и раздельной папкой (DX12 • git.larpcity.xyz/larpcity/larp)".into();
     analog.kind = "analog".into();
     analog.api = "DX12".into();
-    analog.github_repo = "larpcity/larp".into();
+    // Auto-migrate legacy GitHub larpcity/larp repo URL -> Gitea at git.larpcity.xyz
+    let analog_repo_lower = analog
+        .github_repo
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_ascii_lowercase();
+    if analog_repo_lower.is_empty()
+        || analog_repo_lower == "larpcity/larp"
+        || analog_repo_lower == "https://github.com/larpcity/larp"
+        || analog_repo_lower == "http://github.com/larpcity/larp"
+        || analog_repo_lower == "github.com/larpcity/larp"
+        || !analog_repo_lower.contains("git.larpcity.xyz")
+    {
+        analog.github_repo = "https://git.larpcity.xyz/larpcity/larp".into();
+    }
     if analog.channel != "main" && analog.channel != "release-candidate" {
         analog.channel = "main".into();
     }
@@ -1443,6 +1473,9 @@ pub fn normalize_ports(cfg: &mut LauncherConfig) {
     if cfg.launch_options.shader_compile_mode.trim().is_empty() {
         cfg.launch_options.shader_compile_mode = "precompile_all".into();
     }
+    if cfg.launch_options.optiscaler_shortcut_key.trim().is_empty() {
+        cfg.launch_options.optiscaler_shortcut_key = "0x24".into();
+    }
     if cfg.launch_options.resolution == "1600x900" {
         cfg.launch_options.resolution = "1664x936".into();
     }
@@ -1454,10 +1487,23 @@ pub fn load_config_from(path: &Path) -> LauncherConfig {
             let prev_ver = cfg.version;
             let prev_preset = cfg.launch_options.preset_id.clone();
             let prev_res = cfg.launch_options.resolution.clone();
+            let prev_analog_repo = cfg
+                .ports
+                .iter()
+                .find(|p| p.id == "analog-port")
+                .map(|p| p.github_repo.clone())
+                .unwrap_or_default();
             normalize_ports(&mut cfg);
+            let next_analog_repo = cfg
+                .ports
+                .iter()
+                .find(|p| p.id == "analog-port")
+                .map(|p| p.github_repo.clone())
+                .unwrap_or_default();
             if cfg.version != prev_ver
                 || cfg.launch_options.preset_id != prev_preset
                 || cfg.launch_options.resolution != prev_res
+                || next_analog_repo != prev_analog_repo
             {
                 let _ = save_config_to(path, &cfg);
             }
@@ -1506,7 +1552,38 @@ mod tests {
         assert_eq!(loaded.skin, SkinId::ViceNight);
         assert_eq!(loaded.language, Language::En);
         assert_eq!(loaded.ports[0].github_repo, "Mosno12/RAGE-WORKSHOP");
-        assert_eq!(loaded.ports[1].github_repo, "larpcity/larp");
+        assert_eq!(
+            loaded.ports[1].github_repo,
+            "https://git.larpcity.xyz/larpcity/larp"
+        );
+        assert_eq!(loaded.ports[0].pinned_version, None);
+        assert_eq!(loaded.ports[1].pinned_version, None);
+    }
+
+    #[test]
+    fn migrates_legacy_larpcity_github_repo_to_gitea_and_persists_pinned_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let mut cfg = default_config();
+        cfg.ports[1].github_repo = "larpcity/larp".into();
+        cfg.ports[1].pinned_version = Some("v1.3.1-rc.3".into());
+        save_config_to(&path, &cfg).unwrap();
+
+        let loaded = load_config_from(&path);
+        assert_eq!(
+            loaded.ports[1].github_repo,
+            "https://git.larpcity.xyz/larpcity/larp"
+        );
+        assert_eq!(loaded.ports[1].pinned_version.as_deref(), Some("v1.3.1-rc.3"));
+
+        // Also test full GitHub URL migration
+        let mut cfg2 = loaded;
+        cfg2.ports[1].github_repo = "https://github.com/larpcity/larp".into();
+        normalize_ports(&mut cfg2);
+        assert_eq!(
+            cfg2.ports[1].github_repo,
+            "https://git.larpcity.xyz/larpcity/larp"
+        );
     }
 
     #[test]
@@ -1533,42 +1610,42 @@ mod tests {
             resolve_auto_stream_budget(5600, &ConsoleModel::SeriesX, true, "2560x1440"),
             2432
         );
-        // 8 GB class GPU: 1080p vs heavy outputs (FG, 1440p, 3440x1440, 3840x2160, 5120x1440)
+        // 8 GB class GPU (RTX 5060 / 4060 / 3070): raised 3840 MiB floor across Series S/X and 1080p/heavy outputs
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, false, "1920x1080"),
-            3648
+            3840
         );
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, true, "1920x1080"),
-            3520
+            3840
         );
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, false, "2560x1440"),
-            3520
+            3840
         );
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, false, "3440x1440"),
-            3520
+            3840
         );
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesS, false, "5120x1440"),
-            3520
+            3840
         );
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesX, false, "1920x1080"),
-            3584
+            3840
         );
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesX, true, "1920x1080"),
-            3456
+            3840
         );
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesX, false, "3440x1440"),
-            3456
+            3840
         );
         assert_eq!(
             resolve_auto_stream_budget(7895, &ConsoleModel::SeriesX, false, "5120x1440"),
-            3456
+            3840
         );
         // >= 10 GB GPU -> 0 (let port auto-scale)
         assert_eq!(
@@ -1576,25 +1653,25 @@ mod tests {
             0
         );
 
-        // DLSS3x now uses Auto (None) stream budget -> 3520 SeriesS+FG / 3456 SeriesX+FG on 8GB, 0 on 12GB.
+        // DLSS3x uses Auto (None) stream budget -> 3840 on 8GB, 0 on 12GB.
         let mut opts = builtin_presets()
             .into_iter()
             .find(|p| p.id == "DLSS3x")
             .unwrap()
             .options;
         assert_eq!(opts.stream_budget_mb, None);
-        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3520);
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3840);
         assert_eq!(resolve_effective_stream_budget(&opts, 12288), 0);
         opts.console = ConsoleModel::SeriesX;
-        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3456);
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3840);
         opts.frame_gen = "off".into();
-        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3584);
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3840);
 
-        // Explicit 2816 on Series X + 8GB still lifts to 3328 (heavy) / 3456 (1080p)
+        // Explicit 2816 on Series X + 8GB lifts to 3840
         opts.stream_budget_mb = Some(2816);
-        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3456);
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3840);
         opts.resolution = "3440x1440".into();
-        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3328);
+        assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3840);
         opts.stream_budget_mb = Some(3072);
         assert_eq!(resolve_effective_stream_budget(&opts, 7895), 3072);
 
@@ -1614,8 +1691,8 @@ mod tests {
     fn builtin_preset_catalog_has_all_presets_and_invariants() {
         let base = builtin_launch_presets_for_port(false);
         let with_ditto = builtin_launch_presets_for_port(true);
-        assert_eq!(base.len(), 24, "24 shipped presets without dittosr");
-        assert_eq!(with_ditto.len(), 25, "25 presets with conditional DittoSRBalanced");
+        assert_eq!(base.len(), 25, "25 shipped presets without dittosr");
+        assert_eq!(with_ditto.len(), 26, "26 presets with conditional DittoSRBalanced");
         assert!(!base.iter().any(|p| p.id == "DittoSRBalanced"));
         assert!(with_ditto.iter().any(|p| p.id == "DittoSRBalanced"));
 
@@ -1627,6 +1704,7 @@ mod tests {
             "UltraFPS1080",
             "QualityVisual",
             "OptiStreamlineXeFG2x",
+            "OptiStreamlineMFG3x",
             "OptiStreamlineXeFG3x",
             "OptiUltraClarity1440p",
             "DLSSBalanced2x",
@@ -1689,8 +1767,22 @@ mod tests {
             }
         }
 
-        // Verify Series X visual presets and Series S low-VRAM preset preferred_console
+        // Verify v1.4.0 preset fixes & invariants
         let find = |id: &str| with_ditto.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(find("OptiStreamlineMFG3x").options.optiscaler_mode, "dlss_sl_mfg_3x");
+        assert_eq!(find("OptiStreamlineMFG3x").options.frame_gen, "3x");
+        assert_eq!(find("OptiStreamlineMFG3x").options.fg_backend, "streamline");
+        assert_eq!(find("OptiStreamlineXeFG3x").options.frame_gen, "3x");
+        assert_eq!(find("MaxClarity1080p").options.optiscaler_mode, "dlss_xefg_2x");
+        assert_eq!(find("EsportsMaxFPSBoost").options.frame_gen, "3x");
+        assert_eq!(find("EsportsMaxFPSBoost").options.optiscaler_mode, "dlss_sl_mfg_3x");
+        assert!(find("CpuLatencyBoost").desc_ru.contains("Foveated VRS: ВКЛ"));
+        assert!(find("CpuLatencyBoost").desc_ru.contains("DSP Reverb: ВЫКЛ"));
+        assert_eq!(find("Native1080Stock").options.optiscaler_shortcut_key, "0x24");
+        assert!(find("Native1080Stock").options.optiscaler_manual_input_polling);
+        assert!(find("Native1080Stock").options.auto_apply_graphics_profile);
+
+        // Verify Series X visual presets and Series S low-VRAM preset preferred_console
         assert_eq!(find("Visual1440pDLSS").preferred_console, Some(ConsoleModel::SeriesX));
         assert_eq!(find("SeriesXUltra1440").preferred_console, Some(ConsoleModel::SeriesX));
         assert_eq!(find("SeriesXUltra1440").options.lod_scale, "1.5");

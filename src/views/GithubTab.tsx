@@ -39,6 +39,9 @@ export const GithubTab: React.FC<GithubTabProps> = ({
   const lang = config.language;
   const activePort = config.ports.find((p) => p.id === config.activePortId) ?? config.ports[0];
   const lockedRepo = activePort?.githubRepo || 'Mosno12/RAGE-WORKSHOP';
+  const repoWebUrl = lockedRepo.startsWith('http://') || lockedRepo.startsWith('https://')
+    ? lockedRepo
+    : `https://github.com/${lockedRepo}`;
   const isAnalogPort = activePort?.id === 'analog-port';
   const [installingAsset, setInstallingAsset] = useState<string | null>(null);
   const [selectedTag, setSelectedTag] = useState<string>('');
@@ -110,11 +113,11 @@ export const GithubTab: React.FC<GithubTabProps> = ({
             >
               <button
                 type="button"
-                onClick={() => void api.openExternal(`https://github.com/${lockedRepo}`)}
+                onClick={() => void api.openExternal(repoWebUrl)}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-semibold text-on-surface hover:border-primary"
               >
                 <Icon name="open_in_new" size={16} />
-                <span>{t(lang, 'ghOpenGithub')}</span>
+                <span>{lockedRepo.includes('git.larpcity.xyz') ? 'git.larpcity.xyz' : t(lang, 'ghOpenGithub')}</span>
               </button>
             </Tooltip>
           </div>

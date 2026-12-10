@@ -48,7 +48,7 @@ pub fn run(
         None => say_out!("build          unknown ({hash})"),
     }
 
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = title_dir(exe);
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -68,6 +68,11 @@ pub fn run(
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
     let image = Arc::new(larp_loader::load(&prepared, &images)?);
+    if execute
+        && let Some(title_slot) = larp_loader::title_tls_index()
+    {
+        crate::mods::patch_vise_core_tls(title_slot);
+    }
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
@@ -893,7 +898,7 @@ mod prompt_style_tests {
 /// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = title_dir(exe);
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
@@ -1106,5 +1111,37 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+/// Directory containing `exe`. `Path::parent` returns `Some("")` for a bare
+/// filename like `game.exe`; map that to `"."` so `std::path::absolute` and
+/// `G:` virtual-drive mounting resolve against the current working directory
+/// instead of an empty root path.
+fn title_dir(exe: &Path) -> &Path {
+    exe.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(test)]
+mod title_dir_tests {
+    use super::title_dir;
+    use std::path::Path;
+
+    #[test]
+    fn bare_filename_resolves_to_current_directory() {
+        let dir = title_dir(Path::new("game.exe"));
+        assert_eq!(dir, Path::new("."));
+        assert!(
+            std::path::absolute(dir).is_ok(),
+            "title_dir must be accepted by std::path::absolute for G: mounting"
+        );
+    }
+
+    #[test]
+    fn relative_and_absolute_paths_keep_their_parent_directory() {
+        assert_eq!(title_dir(Path::new("dir/game.exe")), Path::new("dir"));
+        assert_eq!(title_dir(Path::new(r"C:\Games\Title\game.exe")), Path::new(r"C:\Games\Title"));
     }
 }

@@ -2326,7 +2326,10 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    band.saturating_sub(
+        larp_hle::cardmem::texture_drop()
+            .saturating_add(larp_gpu::cardmem::auto_texture_drop()),
+    )
 }
 
 /// Replaces the title's band choice of streamed textures in the image at

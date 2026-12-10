@@ -1,6 +1,6 @@
 [package]
 name = "rage-workshop"
-version = "1.3.1"
+version = "1.4.0"
 description = "RAGE Workshop — Desktop launcher, config editor, mod & save manager for GTA 6 PC ports (larp)"
 authors = ["Mosno12"]
 license = "MIT"

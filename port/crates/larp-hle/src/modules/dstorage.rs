@@ -690,6 +690,10 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Workers currently blocked on `Scheduler::work`.
+    work_waiters: usize,
+    /// Threads currently blocked on `Scheduler::finished` (`close_lane` or full queue).
+    finished_waiters: usize,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -799,6 +803,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING_FLOOR),
                     starved: false,
+                    work_waiters: 0,
+                    finished_waiters: 0,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
@@ -873,21 +879,14 @@ fn work(scheduler: &'static Scheduler, worker_id: usize) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            lanes.work_waiters += 1;
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.work_waiters -= 1;
             continue;
         };
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref(), worker_id);
-        // Release source staging budget before synchronous mip landing so another
-        // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
-                scheduler.work.notify_all();
-            }
-        }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -898,12 +897,17 @@ fn work(scheduler: &'static Scheduler, worker_id: usize) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // Single lock acquisition releases staging (`Lanes::finish` subtracts
+        // `job.staging`) and completes the request, avoiding redundant lock
+        // contention and waking waiters only when threads are actually blocked.
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
+        if std::mem::take(&mut lanes.starved) && lanes.work_waiters > 0 {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if lanes.finished_waiters > 0 {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -1003,6 +1007,7 @@ impl Lanes {
         })
     }
 
+    #[cfg(test)]
     fn release_staging(&mut self, job: &mut Job) {
         self.staged -= std::mem::take(&mut job.staging);
     }
@@ -1146,13 +1151,17 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
     drop(lanes);
     for into in dropped {
         larp_gpu::mips::landed(into, false);
@@ -1326,13 +1335,17 @@ fn queue(this: QueueRef, command: Command) {
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
             lanes.submit(id);
-            scheduler.work.notify_all();
+            if lanes.work_waiters > 0 {
+                scheduler.work.notify_all();
+            }
             continue;
         }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1356,7 +1369,9 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
-    scheduler.work.notify_all();
+    if lanes.work_waiters > 0 {
+        scheduler.work.notify_all();
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1843,6 +1858,8 @@ mod queue_tests {
             staged: 0,
             staging,
             starved: false,
+            work_waiters: 0,
+            finished_waiters: 0,
             blocked: None,
             clock: [0; PRIORITY_CLASSES],
             now: 0,

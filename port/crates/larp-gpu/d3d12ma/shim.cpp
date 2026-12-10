@@ -28,9 +28,10 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
-    // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
-    D3D12MA::Pool* pools[3];
-    UINT64 blocks[3];
+    // [0] streamed non-RT/DS textures, [1] RT/DS targets, [2] 4 KiB small textures,
+    // [3] optional 4 MiB compact overflow pool used on <10 GiB cards when grow == false.
+    D3D12MA::Pool* pools[4];
+    UINT64 blocks[4];
     D3D12MA::ALLOCATION_FLAGS strategy;
     bool deny_msaa;
 };
@@ -46,7 +47,9 @@ extern "C" HRESULT larp_d3d12ma_create(
     UINT64 block_main,
     UINT64 block_target,
     UINT64 block_small,
+    UINT64 block_compact,
     int min_memory_strategy,
+    int residency_priority,
     void (*reap_heap)(ID3D12Heap*),
     Heaps** heaps) {
     *heaps = nullptr;
@@ -59,13 +62,17 @@ extern "C" HRESULT larp_d3d12ma_create(
     made.blocks[0] = block_main;
     made.blocks[1] = block_target;
     made.blocks[2] = block_small;
+    made.blocks[3] = block_compact;
     made.strategy = min_memory_strategy ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
     made.deny_msaa = min_memory_strategy != 0;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     if (SUCCEEDED(hr) && reap_heap) {
         made.allocator->SetHeapReaper(reap_heap);
     }
-    for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
+    for (int i = 0; SUCCEEDED(hr) && i < 4; ++i) {
+        if (i == 3 && made.blocks[3] == 0) {
+            continue;
+        }
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
@@ -75,6 +82,10 @@ extern "C" HRESULT larp_d3d12ma_create(
         const bool force_no_msaa = made.deny_msaa || made.blocks[i] < (4ULL << 20);
         pool.Flags = force_no_msaa ? D3D12MA::POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED : D3D12MA::POOL_FLAG_NONE;
         pool.BlockSize = made.blocks[i];
+        if (residency_priority) {
+            // Tag RT/DS texture heaps HIGH so WDDM evicts streamed textures first.
+            pool.ResidencyPriority = (i == 1) ? D3D12_RESIDENCY_PRIORITY_HIGH : D3D12_RESIDENCY_PRIORITY_NORMAL;
+        }
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -90,6 +101,29 @@ extern "C" HRESULT larp_d3d12ma_create(
 extern "C" void larp_d3d12ma_set_tight(Heaps* heaps, int tight) {
     if (heaps && heaps->allocator) {
         heaps->allocator->SetBudgetTight(tight != 0);
+    }
+}
+
+// Updates WDDM residency priority on streamed texture pools ([0], [2], [3]);
+// pool[1] (RT/DS targets) always stays at HIGH priority.
+extern "C" void larp_d3d12ma_set_streamed_priority(Heaps* heaps, UINT32 priority) {
+    if (!heaps) return;
+    const D3D12_RESIDENCY_PRIORITY prio = static_cast<D3D12_RESIDENCY_PRIORITY>(priority);
+    static const int streamed_pools[3] = {0, 2, 3};
+    for (int i : streamed_pools) {
+        if (heaps->pools[i]) {
+            heaps->pools[i]->SetResidencyPriority(prio);
+        }
+    }
+}
+
+// Immediately frees any cached empty block across all D3D12MA pools.
+extern "C" void larp_d3d12ma_trim_empty(Heaps* heaps) {
+    if (!heaps) return;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        if (pool) {
+            pool->TrimEmptyBlocks();
+        }
     }
 }
 
@@ -154,10 +188,28 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool_idx];
-        in.Flags = heaps->strategy | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+        // When over target (`!grow`), always search with STRATEGY_MIN_MEMORY first
+        // so existing holes are packed as tightly as possible before growing any block.
+        in.Flags = grow
+            ? heaps->strategy
+            : (D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+        // On <10 GiB cards when `!grow` and main streamed pool[0] is fragmented, try
+        // the 4 MiB compact overflow pool[3] (first without growing, then growing a
+        // 4 MiB block instead of an 8 MiB block so blocks empty and return to WDDM 2x faster).
+        if (FAILED(hr) && !grow && pool_idx == 0 && heaps->pools[3] && info->SizeInBytes <= heaps->blocks[3]) {
+            in.CustomPool = heaps->pools[3];
+            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+            hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+            if (FAILED(hr)) {
+                in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+                hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+                *how = 1;
+            }
+        }
         if (FAILED(hr) && !grow) {
-            in.Flags = heaps->strategy;
+            in.CustomPool = heaps->pools[pool_idx];
+            in.Flags = heaps->strategy | D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }
@@ -215,6 +267,7 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
     *count = 0;
     *bytes = 0;
     for (D3D12MA::Pool* pool : heaps->pools) {
+        if (!pool) continue;
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);
         *count += s.BlockCount;

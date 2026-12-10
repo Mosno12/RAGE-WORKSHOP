@@ -34,12 +34,14 @@ interface HeaderBarProps {
   installingPortId: string | null;
   workshopHealth: WorkshopHealthSummary | null;
   globalTask: TaskProgressEvent | null;
+  downloadProgress?: TaskProgressEvent | null;
   compileProgress: TaskProgressEvent | null;
   activeTab: TabId;
   checkingIntegrity: boolean;
   onSelectTab: (tab: TabId) => void;
   onChangeConsole: (consoleModel: ConsoleModel) => void;
   onSelectPreset: (presetId: string) => void;
+  onSwitchPortVersion: (tagName: string) => void;
   onLaunch: () => void;
   onStop: () => void;
   onCompileAllShaders: () => void;
@@ -62,12 +64,14 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   installingPortId,
   workshopHealth,
   globalTask,
+  downloadProgress,
   compileProgress,
   activeTab,
   checkingIntegrity,
   onSelectTab,
   onChangeConsole,
   onSelectPreset,
+  onSwitchPortVersion,
   onLaunch,
   onStop,
   onCompileAllShaders,
@@ -219,6 +223,71 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                     ))}
                   </optgroup>
                 ))}
+              </select>
+            </div>
+          </Tooltip>
+
+          {/* Active Port Version Switcher (1-click switch across GitHub / git.larpcity.xyz releases) */}
+          <Tooltip
+            text={
+              lang === 'ru'
+                ? `Выбрать и установить любую версию активного порта (${activePort?.name ?? ''}) в 1 клик${activePort?.pinnedVersion ? ` • Закреплено: ${activePort.pinnedVersion}` : ''}`
+                : `Pick and install any version of the active port (${activePort?.name ?? ''}) in 1 click${activePort?.pinnedVersion ? ` • Pinned: ${activePort.pinnedVersion}` : ''}`
+            }
+          >
+            <div className="flex items-center gap-1.5">
+              <Icon
+                name={activePort?.pinnedVersion ? 'push_pin' : 'deployed_code'}
+                size={15}
+                className={activePort?.pinnedVersion ? 'text-primary' : 'text-secondary'}
+              />
+              <select
+                aria-label={lang === 'ru' ? 'Переключатель версии порта' : 'Port version switcher'}
+                disabled={isInstallingThis || ghLoading && !(githubCheck?.releases?.length)}
+                value={
+                  githubCheck?.releases.find(
+                    (r) =>
+                      r.tagName.replace(/^[vV]+/, '').toLowerCase() ===
+                      (activePort?.installedVersion ?? '').replace(/^[vV]+/, '').toLowerCase()
+                  )?.tagName ?? activePort?.installedVersion ?? ''
+                }
+                onChange={(e) => {
+                  const tag = e.target.value;
+                  if (tag && tag !== activePort?.installedVersion) {
+                    onSwitchPortVersion(tag);
+                  }
+                }}
+                className="px-2.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low font-mono text-xs font-semibold text-on-surface focus:outline-none focus:border-primary max-w-[185px] disabled:opacity-50"
+              >
+                {!(githubCheck?.releases ?? []).some(
+                  (r) =>
+                    r.tagName.replace(/^[vV]+/, '').toLowerCase() ===
+                    (activePort?.installedVersion ?? '').replace(/^[vV]+/, '').toLowerCase()
+                ) && (
+                  <option value={activePort?.installedVersion || 'not-installed'}>
+                    {activePort?.installedVersion || 'local'}
+                  </option>
+                )}
+                {(githubCheck?.releases ?? []).map((rel) => {
+                  const isLatest = githubCheck?.latestRelease?.tagName === rel.tagName;
+                  const isPinned =
+                    activePort?.pinnedVersion &&
+                    activePort.pinnedVersion.replace(/^[vV]+/, '').toLowerCase() ===
+                      rel.tagName.replace(/^[vV]+/, '').toLowerCase();
+                  const suffix = [
+                    isPinned ? (lang === 'ru' ? 'закр.' : 'pinned') : null,
+                    isLatest ? (lang === 'ru' ? 'посл.' : 'latest') : null,
+                    rel.prerelease ? 'pre' : null,
+                  ]
+                    .filter(Boolean)
+                    .join(', ');
+                  return (
+                    <option key={rel.tagName} value={rel.tagName}>
+                      {rel.tagName}
+                      {suffix ? ` (${suffix})` : ''}
+                    </option>
+                  );
+                })}
               </select>
             </div>
           </Tooltip>
@@ -546,18 +615,27 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
       )}
 
-      {/* Global Background Task Bar */}
-      {globalTask && !globalTask.done && (
-        <div className="px-5 pb-3 animate-slide-down">
-          <ProgressBar
-            percent={globalTask.percent}
-            label={globalTask.message}
-            speedMbS={globalTask.speedMbS}
-            accent="secondary"
-            compact
-          />
-        </div>
-      )}
+      {/* Global Background Task / Version Switch Progress Bar */}
+      {(() => {
+        const activeBar =
+          globalTask && !globalTask.done
+            ? globalTask
+            : downloadProgress && !downloadProgress.done
+              ? downloadProgress
+              : null;
+        if (!activeBar) return null;
+        return (
+          <div className="px-5 pb-3 animate-slide-down">
+            <ProgressBar
+              percent={activeBar.percent}
+              label={activeBar.message}
+              speedMbS={activeBar.speedMbS}
+              accent="secondary"
+              compact
+            />
+          </div>
+        );
+      })()}
 
       {/* Live Component & Backup Verification Strip (persisted in workshop-state.json) */}
       {workshopHealth && (

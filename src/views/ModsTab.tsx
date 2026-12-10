@@ -10,6 +10,13 @@ import type {
   ViseStatus,
 } from '../types';
 import { api, formatBytes, formatDate, newTaskId } from '../lib/api';
+import {
+  DEFAULT_OPTISCALER_VK,
+  formatVkKeyName,
+  keyboardEventToVkHex,
+  normalizeVkHex,
+  OPTISCALER_VK_OPTIONS,
+} from '../lib/vkKeys';
 import { t } from '../i18n/translations';
 import { Icon } from '../components/Icon';
 import { ProgressBar } from '../components/ProgressBar';
@@ -109,7 +116,13 @@ export const ModsTab: React.FC<ModsTabProps> = ({
   const [upscalerStack, setUpscalerStack] = useState<UpscalerStackStatus | null>(null);
   const [optiBusy, setOptiBusy] = useState(false);
   const [optiMode, setOptiMode] = useState<string>('dlss_xefg_2x');
-  const [optiShortcutKey, setOptiShortcutKey] = useState<string>('0x2D');
+  const [optiShortcutKey, setOptiShortcutKey] = useState<string>(
+    normalizeVkHex(config.launchOptions.optiscalerShortcutKey ?? DEFAULT_OPTISCALER_VK)
+  );
+  const [optiManualPolling, setOptiManualPolling] = useState<boolean>(
+    config.launchOptions.optiscalerManualInputPolling ?? true
+  );
+  const [capturingOptiKey, setCapturingOptiKey] = useState(false);
   const [confirmUninstallOpti, setConfirmUninstallOpti] = useState(false);
   const [optiCheckingUpdate, setOptiCheckingUpdate] = useState(false);
   const [showRuDubServerModal, setShowRuDubServerModal] = useState(false);
@@ -132,7 +145,10 @@ export const ModsTab: React.FC<ModsTabProps> = ({
 
   const applyUpscalerStatus = useCallback((st: UpscalerStackStatus) => {
     setUpscalerStack(st);
-    if (st.shortcutKey) setOptiShortcutKey(st.shortcutKey);
+    if (st.shortcutKey) setOptiShortcutKey(normalizeVkHex(st.shortcutKey));
+    if (typeof st.manualInputPolling === 'boolean') {
+      setOptiManualPolling(st.manualInputPolling);
+    }
     if (st.fgOutput === 'xefg') {
       if (st.xefgInterpolation === '2') setOptiMode('dlss_xefg_3x');
       else if (st.xefgInterpolation === '3') setOptiMode('dlss_xefg_4x');
@@ -142,7 +158,7 @@ export const ModsTab: React.FC<ModsTabProps> = ({
     } else if (st.fgInput === 'nukems') {
       setOptiMode('dlss_nukems');
     } else if (st.optiscalerInstalled && st.fgOutput === 'nofg') {
-      setOptiMode('upscaler_only');
+      setOptiMode('dlss_sl_mfg_3x');
     }
   }, []);
 
@@ -573,24 +589,68 @@ export const ModsTab: React.FC<ModsTabProps> = ({
     }
   };
 
-  const handleApplyOptiConfig = async (nextMode = optiMode, nextKey = optiShortcutKey) => {
-    setOptiBusy(true);
-    try {
-      const updated = await api.configureOptiScaler(nextMode, nextKey);
-      applyUpscalerStatus(updated);
-      onRefreshHealth?.();
-      onNotify(
-        'success',
-        lang === 'ru'
-          ? 'OptiScaler.ini обновлён под DLSS (Streamline) + Intel XeFG'
-          : 'OptiScaler.ini updated for DLSS (Streamline) + Intel XeFG'
-      );
-    } catch (err) {
-      onNotify('error', String(err));
-    } finally {
-      setOptiBusy(false);
+  useEffect(() => {
+    if (config.launchOptions.optiscalerShortcutKey) {
+      setOptiShortcutKey(normalizeVkHex(config.launchOptions.optiscalerShortcutKey));
     }
-  };
+    if (typeof config.launchOptions.optiscalerManualInputPolling === 'boolean') {
+      setOptiManualPolling(config.launchOptions.optiscalerManualInputPolling);
+    }
+  }, [
+    config.launchOptions.optiscalerShortcutKey,
+    config.launchOptions.optiscalerManualInputPolling,
+  ]);
+
+  const handleSetOptiShortcut = useCallback(
+    async (nextKey: string, nextPolling: boolean) => {
+      const norm = normalizeVkHex(nextKey);
+      setOptiShortcutKey(norm);
+      setOptiManualPolling(nextPolling);
+      setOptiBusy(true);
+      try {
+        const updated = await api.setOptiScalerShortcut(norm, nextPolling);
+        applyUpscalerStatus(updated);
+        await onUpdateConfig({
+          ...config,
+          launchOptions: {
+            ...config.launchOptions,
+            optiscalerShortcutKey: norm,
+            optiscalerManualInputPolling: nextPolling,
+          },
+        });
+        onNotify(
+          'success',
+          lang === 'ru'
+            ? `Клавиша меню OptiScaler: ${formatVkKeyName(norm, lang)} (ManualInputPolling: ${nextPolling ? 'ВКЛ' : 'ВЫКЛ'})`
+            : `OptiScaler overlay key: ${formatVkKeyName(norm, lang)} (ManualInputPolling: ${nextPolling ? 'ON' : 'OFF'})`
+        );
+      } catch (err) {
+        onNotify('error', String(err));
+      } finally {
+        setOptiBusy(false);
+      }
+    },
+    [applyUpscalerStatus, config, lang, onNotify, onUpdateConfig]
+  );
+
+  useEffect(() => {
+    if (!capturingOptiKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        setCapturingOptiKey(false);
+        return;
+      }
+      const vk = keyboardEventToVkHex(e);
+      if (vk) {
+        setCapturingOptiKey(false);
+        void handleSetOptiShortcut(vk, optiManualPolling);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [capturingOptiKey, handleSetOptiShortcut, optiManualPolling]);
 
   const handleUninstallOptiScaler = async () => {
     setOptiBusy(true);
@@ -713,9 +773,20 @@ export const ModsTab: React.FC<ModsTabProps> = ({
                   </Tooltip>
                 )}
                 {upscalerStack?.xefgReady && (
-                  <span className="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-mono text-[10px] font-semibold">
-                    XeFG {upscalerStack.xefgVersion ?? '✓'}
-                  </span>
+                  <Tooltip
+                    text={
+                      upscalerStack.xefgMaxMultiplier === 2
+                        ? lang === 'ru'
+                          ? 'Intel XeFG 1.3.x на NVIDIA GPU ограничен 2×. Для реальной 3× генерации на RTX 5060 / RTX 40 выберите пресет «OptiScaler: DLSS Q + Streamline MFG 3×».'
+                          : 'Intel XeFG 1.3.x caps at 2× on NVIDIA GPUs. Use "OptiScaler: DLSS Q + Streamline MFG 3×" for true 3× on RTX 50 / RTX 40.'
+                        : 'Intel XeFG Frame Generation'
+                    }
+                  >
+                    <span className="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-mono text-[10px] font-semibold">
+                      XeFG {upscalerStack.xefgVersion ?? '✓'}
+                      {upscalerStack.xefgMaxMultiplier === 2 ? ' (2× max NVIDIA)' : ''}
+                    </span>
+                  </Tooltip>
                 )}
                 <span
                   className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold ${
@@ -730,8 +801,8 @@ export const ModsTab: React.FC<ModsTabProps> = ({
               </div>
               <p className="text-[11px] text-on-surface-variant mt-0.5 truncate">
                 {lang === 'ru'
-                  ? 'Запускается только с пресетами OptiScaler (оверлей: Insert). Режимы настраиваются во вкладке Конфиги.'
-                  : 'Loads only with OptiScaler presets (overlay: Insert). Configure modes in the Configs tab.'}
+                  ? `Запускается только с пресетами OptiScaler (оверлей: ${formatVkKeyName(optiShortcutKey, lang)}). Для реальных 3× на RTX 50/40 используйте пресет OptiScaler MFG 3×.`
+                  : `Loads only with OptiScaler presets (overlay: ${formatVkKeyName(optiShortcutKey, lang)}). Use OptiScaler MFG 3× preset for true 3× on RTX 50/40.`}
               </p>
             </div>
           </div>
@@ -784,21 +855,73 @@ export const ModsTab: React.FC<ModsTabProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label="Overlay key"
+            disabled={optiBusy}
             value={optiShortcutKey}
             onChange={(e) => {
-              const k = e.target.value;
-              setOptiShortcutKey(k);
-              if (upscalerStack?.optiscalerInstalled) {
-                void handleApplyOptiConfig(optiMode, k);
-              }
+              void handleSetOptiShortcut(e.target.value, optiManualPolling);
             }}
-            className="px-2 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low font-mono text-xs text-on-surface"
+            className="px-2 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low font-mono text-xs text-on-surface disabled:opacity-50"
           >
-            <option value="0x2D">Menu: Insert ★</option>
-            <option value="0x24">Menu: Home</option>
-            <option value="0x7A">Menu: F11</option>
-            <option value="0x23">Menu: End</option>
+            {!OPTISCALER_VK_OPTIONS.some((o) => o.hex === optiShortcutKey) && (
+              <option value={optiShortcutKey}>
+                Menu: {formatVkKeyName(optiShortcutKey, lang)} ({optiShortcutKey})
+              </option>
+            )}
+            {OPTISCALER_VK_OPTIONS.map((opt) => (
+              <option key={opt.hex} value={opt.hex}>
+                Menu: {lang === 'ru' ? opt.labelRu : opt.labelEn}
+              </option>
+            ))}
           </select>
+
+          <Tooltip
+            text={
+              lang === 'ru'
+                ? 'Нажмите кнопку, а затем любую клавишу на клавиатуре (Esc — отмена) для назначения клавиши оверлея OptiScaler'
+                : 'Click then press any key on your keyboard (Esc cancels) to bind the OptiScaler overlay hotkey'
+            }
+          >
+            <button
+              type="button"
+              disabled={optiBusy}
+              onClick={() => setCapturingOptiKey((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors disabled:opacity-50 ${
+                capturingOptiKey
+                  ? 'bg-primary text-on-primary border-primary animate-pulse'
+                  : 'border-outline-variant bg-surface-container-lowest text-on-surface hover:border-primary'
+              }`}
+            >
+              <Icon name="keyboard" size={14} />
+              <span>
+                {capturingOptiKey
+                  ? lang === 'ru'
+                    ? 'Нажмите клавишу... (Esc)'
+                    : 'Press key... (Esc)'
+                  : lang === 'ru'
+                    ? 'Нажать клавишу...'
+                    : 'Capture key...'}
+              </span>
+            </button>
+          </Tooltip>
+
+          <Tooltip
+            text={
+              lang === 'ru'
+                ? 'Включает [Hotfix] ManualInputPolling=true в OptiScaler.ini — надёжный опрос горячей клавиши поверх перехвата WndProc в larp (рекомендуется ВКЛ)'
+                : 'Sets [Hotfix] ManualInputPolling=true in OptiScaler.ini for reliable hotkey capture under larp WndProc hook (recommended ON)'
+            }
+          >
+            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-[11px] font-medium text-on-surface cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={optiBusy}
+                checked={optiManualPolling}
+                onChange={(e) => void handleSetOptiShortcut(optiShortcutKey, e.target.checked)}
+                className="accent-primary w-3.5 h-3.5"
+              />
+              <span className="font-mono">ManualInputPolling</span>
+            </label>
+          </Tooltip>
 
           {(!upscalerStack?.optiscalerInstalled || upscalerStack.optiscalerUpdateAvailable) && (
             <button
@@ -917,7 +1040,21 @@ export const ModsTab: React.FC<ModsTabProps> = ({
                 <h2 className="font-headline text-sm font-bold text-on-surface">
                   VISE — VI Script Extender
                 </h2>
-                {viseStatus?.installed ? (
+                {viseStatus?.installed && viseStatus.integrityOk === false ? (
+                  <Tooltip
+                    text={
+                      viseStatus.missingFiles && viseStatus.missingFiles.length > 0
+                        ? `${lang === 'ru' ? 'Отсутствуют файлы:' : 'Missing files:'} ${viseStatus.missingFiles.join(', ')}`
+                        : ''
+                    }
+                  >
+                    <span className="px-2 py-0.5 rounded-full bg-error-container text-on-error-container border border-error/40 font-mono text-[10px] font-semibold">
+                      {lang === 'ru'
+                        ? 'Повреждён / Неполная установка'
+                        : 'Damaged / Incomplete'}
+                    </span>
+                  </Tooltip>
+                ) : viseStatus?.installed ? (
                   <span className="px-2 py-0.5 rounded-full bg-success-container text-on-success-container font-mono text-[10px] font-semibold">
                     {lang === 'ru' ? 'Установлен' : 'Installed'}
                     {viseStatus.installedVersion ? ` • ${viseStatus.installedVersion}` : ''}
@@ -934,9 +1071,16 @@ export const ModsTab: React.FC<ModsTabProps> = ({
                 )}
               </div>
               <p className="text-[11px] text-on-surface-variant mt-0.5 truncate">
-                {lang === 'ru'
-                  ? 'Загрузчик Luau / .asi и меню-трейнер (F4 / Insert). Конфликтные бинды отключаются автоматически.'
-                  : 'Luau / .asi script extender and trainer menu (F4 / Insert). Conflicting binds auto-disabled.'}
+                {viseStatus?.installed &&
+                viseStatus.integrityOk === false &&
+                viseStatus.missingFiles &&
+                viseStatus.missingFiles.length > 0
+                  ? lang === 'ru'
+                    ? `Не хватает файлов: ${viseStatus.missingFiles.join(', ')} — нажмите «Починить VISE».`
+                    : `Missing files: ${viseStatus.missingFiles.join(', ')} — click "Repair VISE".`
+                  : lang === 'ru'
+                    ? 'Загрузчик Luau / .asi и меню-трейнер (F4 / Insert). Конфликтные бинды отключаются автоматически.'
+                    : 'Luau / .asi script extender and trainer menu (F4 / Insert). Conflicting binds auto-disabled.'}
               </p>
             </div>
           </div>
@@ -946,23 +1090,40 @@ export const ModsTab: React.FC<ModsTabProps> = ({
               type="button"
               disabled={viseBusy || !viseStatus?.runnerDir}
               onClick={() => void handleInstallVise()}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+              className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold hover:opacity-90 disabled:opacity-50 ${
+                viseStatus?.installed && viseStatus.integrityOk === false
+                  ? 'bg-error text-white'
+                  : 'bg-secondary text-on-secondary'
+              }`}
             >
-              <Icon name={viseHasUpdate ? 'upgrade' : 'download'} size={15} />
+              <Icon
+                name={
+                  viseStatus?.installed && viseStatus.integrityOk === false
+                    ? 'build'
+                    : viseHasUpdate
+                      ? 'upgrade'
+                      : 'download'
+                }
+                size={15}
+              />
               <span>
                 {viseBusy
                   ? '...'
-                  : viseHasUpdate
+                  : viseStatus?.installed && viseStatus.integrityOk === false
                     ? lang === 'ru'
-                      ? `Обновить (${viseStatus?.latestVersion})`
-                      : `Update (${viseStatus?.latestVersion})`
-                    : viseStatus?.installed
+                      ? 'Починить VISE'
+                      : 'Repair VISE'
+                    : viseHasUpdate
                       ? lang === 'ru'
-                        ? 'Переустановить'
-                        : 'Reinstall'
-                      : lang === 'ru'
-                        ? 'Установить VISE'
-                        : 'Install VISE'}
+                        ? `Обновить (${viseStatus?.latestVersion})`
+                        : `Update (${viseStatus?.latestVersion})`
+                      : viseStatus?.installed
+                        ? lang === 'ru'
+                          ? 'Переустановить'
+                          : 'Reinstall'
+                        : lang === 'ru'
+                          ? 'Установить VISE'
+                          : 'Install VISE'}
               </span>
             </button>
 

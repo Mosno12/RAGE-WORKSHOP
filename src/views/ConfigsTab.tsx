@@ -12,6 +12,7 @@ import type {
   SettingsXmlDoc,
   SystemDiagnostics,
   TaskProgressEvent,
+  UnifiedGraphicsDoc,
   XmlParam,
 } from '../types';
 import { api, formatBytes, formatDate } from '../lib/api';
@@ -21,6 +22,18 @@ import {
   getCompilePhaseLabel,
   PRESET_CATEGORIES,
 } from '../lib/presets';
+import {
+  DEFAULT_OPTISCALER_VK,
+  formatVkKeyName,
+  keyboardEventToVkHex,
+  normalizeVkHex,
+  OPTISCALER_VK_OPTIONS,
+} from '../lib/vkKeys';
+import {
+  GRAPHICS_EDITOR_CATEGORIES,
+  UNIFIED_GRAPHICS_PROFILES,
+  type GraphicsFieldSpec,
+} from '../lib/graphicsSchema';
 import { t } from '../i18n/translations';
 import { Icon } from '../components/Icon';
 import { ProgressBar } from '../components/ProgressBar';
@@ -44,7 +57,7 @@ interface ConfigsTabProps {
   onNotify: (kind: 'info' | 'success' | 'warning' | 'error', msg: string) => void;
 }
 
-type SubTab = 'launch' | 'xml' | 'ini' | 'tools';
+type SubTab = 'launch' | 'graphics' | 'xml' | 'ini' | 'tools';
 
 const RESOLUTION_OPTIONS: { value: string; label: string }[] = [
   { value: '1280x720', label: '1280×720' },
@@ -241,7 +254,15 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
 
   const [presetCategory, setPresetCategory] = useState<string>('all');
   const [presetsExpanded, setPresetsExpanded] = useState<boolean>(false);
-  const [applyRecommendedXml, setApplyRecommendedXml] = useState<boolean>(false);
+  const [capturingOptiKey, setCapturingOptiKey] = useState<boolean>(false);
+
+  const [unifiedDoc, setUnifiedDoc] = useState<UnifiedGraphicsDoc | null>(null);
+  const [graphicsXmlMap, setGraphicsXmlMap] = useState<Record<string, string>>({});
+  const [graphicsIniMap, setGraphicsIniMap] = useState<Record<string, string>>({});
+  const [graphicsLoading, setGraphicsLoading] = useState(false);
+  const [graphicsSaving, setGraphicsSaving] = useState(false);
+  const [graphicsDirty, setGraphicsDirty] = useState(false);
+  const [graphicsActiveProfile, setGraphicsActiveProfile] = useState<string | null>(null);
 
   const [xmlDoc, setXmlDoc] = useState<SettingsXmlDoc | null>(null);
   const [xmlParams, setXmlParams] = useState<XmlParam[]>([]);
@@ -354,6 +375,37 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
     }, 200);
   }, []);
 
+  const hydrateGraphicsMaps = useCallback((doc: UnifiedGraphicsDoc) => {
+    setUnifiedDoc(doc);
+    setXmlDoc(doc.xml);
+    setXmlParams(doc.xml.params);
+    setIniDoc(doc.ini);
+    setIniEntries(doc.ini.entries);
+    const xm: Record<string, string> = {};
+    for (const p of doc.xml.params) {
+      xm[`${p.section}.${p.key}`] = p.value;
+    }
+    const im: Record<string, string> = {};
+    for (const e of doc.ini.entries) {
+      im[`${e.section}.${e.key}`] = e.value;
+    }
+    setGraphicsXmlMap(xm);
+    setGraphicsIniMap(im);
+    setGraphicsDirty(false);
+  }, []);
+
+  const loadUnifiedGraphics = useCallback(async () => {
+    setGraphicsLoading(true);
+    try {
+      const doc = await api.loadUnifiedGraphics();
+      hydrateGraphicsMaps(doc);
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setGraphicsLoading(false);
+    }
+  }, [hydrateGraphicsMaps, onNotify]);
+
   const loadXml = useCallback(async () => {
     setXmlLoading(true);
     try {
@@ -398,10 +450,57 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
   }, [onNotify]);
 
   useEffect(() => {
+    if (subTab === 'graphics' && !unifiedDoc) void loadUnifiedGraphics();
     if (subTab === 'xml' && !xmlDoc) void loadXml();
     if (subTab === 'ini' && !iniDoc) void loadIni();
     if (subTab === 'tools') void loadTools();
-  }, [subTab, xmlDoc, iniDoc, loadXml, loadIni, loadTools]);
+  }, [subTab, unifiedDoc, xmlDoc, iniDoc, loadUnifiedGraphics, loadXml, loadIni, loadTools]);
+
+  const handleSetOptiShortcut = useCallback(
+    async (nextKey: string, nextPolling: boolean) => {
+      const norm = normalizeVkHex(nextKey);
+      const nextDraft: LaunchOptions = {
+        ...latestDraftRef.current,
+        optiscalerShortcutKey: norm,
+        optiscalerManualInputPolling: nextPolling,
+      };
+      commitLaunchDraft(nextDraft, true);
+      try {
+        await api.setOptiScalerShortcut(norm, nextPolling);
+        onNotify(
+          'success',
+          lang === 'ru'
+            ? `Клавиша меню OptiScaler: ${formatVkKeyName(norm, lang)} (ManualInputPolling: ${nextPolling ? 'ВКЛ' : 'ВЫКЛ'})`
+            : `OptiScaler overlay key: ${formatVkKeyName(norm, lang)} (ManualInputPolling: ${nextPolling ? 'ON' : 'OFF'})`
+        );
+      } catch (err) {
+        onNotify('error', String(err));
+      }
+    },
+    [commitLaunchDraft, lang, onNotify]
+  );
+
+  useEffect(() => {
+    if (!capturingOptiKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        setCapturingOptiKey(false);
+        return;
+      }
+      const vk = keyboardEventToVkHex(e);
+      if (vk) {
+        setCapturingOptiKey(false);
+        void handleSetOptiShortcut(
+          vk,
+          latestDraftRef.current.optiscalerManualInputPolling ?? true
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [capturingOptiKey, handleSetOptiShortcut]);
 
   useEffect(() => {
     if (selectedLogPath === '__live__') return;
@@ -429,25 +528,133 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
         : `Preset applied & saved: ${preset.nameEn}`
     );
 
-    if (applyRecommendedXml && preset.recommendedXmlProfile) {
+    if (
+      (nextOptions.autoApplyGraphicsProfile ?? true) &&
+      preset.recommendedXmlProfile &&
+      !preset.isCompileProfile
+    ) {
       try {
-        const updatedDoc = await api.applyXmlGraphicsProfile(preset.recommendedXmlProfile);
-        setXmlDoc(updatedDoc);
-        setXmlParams(updatedDoc.params);
+        const updatedDoc = await api.applyUnifiedGraphicsProfile(preset.recommendedXmlProfile);
+        hydrateGraphicsMaps(updatedDoc);
+        setGraphicsActiveProfile(preset.recommendedXmlProfile);
         onNotify(
           'success',
           lang === 'ru'
-            ? `settings.xml: применён профиль «${preset.recommendedXmlProfile}»`
-            : `settings.xml: applied "${preset.recommendedXmlProfile}" profile`
+            ? `Графика (XML + INI): применён профиль «${preset.recommendedXmlProfile}»`
+            : `Graphics (XML + INI): applied "${preset.recommendedXmlProfile}" profile`
         );
       } catch (err) {
         onNotify(
           'warning',
           lang === 'ru'
-            ? `Пресет сохранён, но профиль settings.xml не применён: ${String(err)}`
-            : `Preset saved, but settings.xml profile was skipped: ${String(err)}`
+            ? `Пресет сохранён, но профиль графики не применён: ${String(err)}`
+            : `Preset saved, but graphics profile was skipped: ${String(err)}`
         );
       }
+    }
+  };
+
+  const getGraphicsFieldValue = (field: GraphicsFieldSpec): string => {
+    const mapKey = `${field.section}.${field.key}`;
+    if (field.target === 'xml') {
+      return graphicsXmlMap[mapKey] ?? field.defaultValue;
+    }
+    return graphicsIniMap[mapKey] ?? field.defaultValue;
+  };
+
+  const setGraphicsFieldValue = (field: GraphicsFieldSpec, value: string) => {
+    const mapKey = `${field.section}.${field.key}`;
+    if (field.target === 'xml') {
+      setGraphicsXmlMap((prev) => ({ ...prev, [mapKey]: value }));
+    } else {
+      setGraphicsIniMap((prev) => ({ ...prev, [mapKey]: value }));
+    }
+    setGraphicsDirty(true);
+    setGraphicsActiveProfile(null);
+  };
+
+  const handleSaveUnifiedGraphics = async () => {
+    setGraphicsSaving(true);
+    try {
+      const xmlOut: XmlParam[] = [];
+      const iniOut: IniEntry[] = [];
+      for (const cat of GRAPHICS_EDITOR_CATEGORIES) {
+        for (const f of cat.fields) {
+          const val = getGraphicsFieldValue(f);
+          if (f.target === 'xml') {
+            xmlOut.push({
+              section: f.section,
+              key: f.key,
+              value: val,
+              valueType:
+                f.control === 'toggle'
+                  ? 'bool'
+                  : f.decimals === 0
+                    ? 'int'
+                    : 'float',
+              group: cat.id,
+            });
+          } else {
+            iniOut.push({
+              section: f.section,
+              key: f.key,
+              value: val,
+              description: '',
+              allowedValues: [],
+            });
+          }
+        }
+      }
+      const saved = await api.saveUnifiedGraphics(xmlOut, iniOut);
+      hydrateGraphicsMaps(saved);
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? 'Настройки графики сохранены в settings.xml и settings.ini (.bak + .orig.bak обновлены)'
+          : 'Graphics saved to settings.xml and settings.ini (.bak + .orig.bak updated)'
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setGraphicsSaving(false);
+    }
+  };
+
+  const handleApplyUnifiedProfile = async (profileId: string) => {
+    setGraphicsSaving(true);
+    try {
+      const saved = await api.applyUnifiedGraphicsProfile(profileId);
+      hydrateGraphicsMaps(saved);
+      setGraphicsActiveProfile(profileId);
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? `Профиль графики «${profileId}» применён к settings.xml и settings.ini`
+          : `Graphics profile "${profileId}" applied to settings.xml and settings.ini`
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setGraphicsSaving(false);
+    }
+  };
+
+  const handleRestoreUnifiedOriginal = async () => {
+    setGraphicsSaving(true);
+    try {
+      const restored = await api.restoreUnifiedGraphicsOriginal();
+      hydrateGraphicsMaps(restored);
+      setGraphicsActiveProfile('stock');
+      onNotify(
+        'success',
+        lang === 'ru'
+          ? 'Оригинальные настройки графики восстановлены (.orig.bak)'
+          : 'Original graphics settings restored (.orig.bak)'
+      );
+    } catch (err) {
+      onNotify('error', String(err));
+    } finally {
+      setGraphicsSaving(false);
     }
   };
 
@@ -841,9 +1048,11 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
         lowerKey.includes('bias'))
     ) {
       const num = Number.parseFloat(param.value);
-      const min = lowerKey.includes('bias') ? -2 : 0;
-      const max = 2;
-      const step = lowerKey.includes('shadowquality') ? 1 : 0.05;
+      const isSlodScale =
+        lowerKey.includes('texlodscale_slod') || lowerKey.includes('slod');
+      const min = isSlodScale ? 1 : lowerKey.includes('bias') ? -2 : 0;
+      const max = isSlodScale ? 64 : 2;
+      const step = isSlodScale || lowerKey.includes('shadowquality') ? 1 : 0.05;
       return (
         <Tooltip key={`${param.section}.${param.key}`} className="block" text={tipText}>
           <div className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex flex-col gap-1.5 hover:border-primary/50 transition-colors">
@@ -891,22 +1100,29 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
       id: 'launch',
       icon: 'rocket_launch',
       label: t(lang, 'subLaunch'),
-      tipRu: 'Пресеты FPS, разрешение, DLSS/FSR, генерация кадров, Reflex, VRS, Dev Log и управление',
-      tipEn: 'FPS presets, resolution, DLSS/FSR, Frame Gen, Reflex, VRS, Dev Log, and controls',
+      tipRu: 'Пресеты FPS, разрешение, DLSS/FSR, генерация кадров, OptiScaler, Reflex, VRS и Dev Log',
+      tipEn: 'FPS presets, resolution, DLSS/FSR, Frame Gen, OptiScaler, Reflex, VRS, and Dev Log',
+    },
+    {
+      id: 'graphics',
+      icon: 'palette',
+      label: lang === 'ru' ? 'Редактор графики' : 'Graphics Editor',
+      tipRu: 'Единый визуальный редактор графики: 6 профилей (Potato–Ultra) и 5 категорий параметров settings.ini + settings.xml',
+      tipEn: 'Unified visual graphics editor: 6 profiles (Potato–Ultra) and 5 categories across settings.ini + settings.xml',
     },
     {
       id: 'xml',
       icon: 'tune',
       label: t(lang, 'subXml'),
-      tipRu: 'Реальные графические параметры движка RAGE (<advancedGraphics>) и профили Stock–Ultra в settings.xml',
-      tipEn: 'Real RAGE engine <advancedGraphics> parameters and Stock–Ultra profiles in settings.xml',
+      tipRu: 'Расширенный редактор settings.xml (<advancedGraphics>) с резервными копиями',
+      tipEn: 'Advanced settings.xml (<advancedGraphics>) editor with backups',
     },
     {
       id: 'ini',
       icon: 'sliders',
       label: t(lang, 'subIni'),
-      tipRu: 'Реальные настройки меню F10 порта из файла settings.ini с сохранением комментариев',
-      tipEn: 'Real port F10 settings from settings.ini with comment preservation',
+      tipRu: 'Все ключи settings.ini (F10) с сохранением комментариев',
+      tipEn: 'All settings.ini (F10) keys with comment preservation',
     },
     {
       id: 'tools',
@@ -978,19 +1194,24 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 </span>
               </div>
 
-              {/* Opt-in checkbox for recommended settings.xml profile */}
+              {/* Persisted checkbox for auto-applying recommended graphics profile (XML + INI) */}
               <Tooltip
                 text={
                   lang === 'ru'
-                    ? 'Если включено, выбор пресета также автоматически применит его рекомендованный профиль графики (Stock/Low/Medium/High/Ultra) в settings.xml (исходный файл сохранится в settings.xml.orig.bak).'
-                    : 'When enabled, clicking a preset will also apply its recommended settings.xml graphics profile (Stock/Low/Medium/High/Ultra), preserving settings.xml.orig.bak.'
+                    ? 'Если включено, выбор пресета также автоматически применит рекомендованный профиль графики (Potato/Low/Medium/High/Ultra/Stock) в settings.xml и settings.ini (сохраняя оригиналы .orig.bak).'
+                    : 'When enabled, selecting a preset also applies its recommended unified graphics profile to both settings.xml and settings.ini (preserving .orig.bak).'
                 }
               >
-                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-medium text-on-surface hover:border-primary/40 transition-colors">
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-medium text-on-surface hover:border-primary/40 transition-colors cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={applyRecommendedXml}
-                    onChange={(e) => setApplyRecommendedXml(e.target.checked)}
+                    checked={launchDraft.autoApplyGraphicsProfile !== false}
+                    onChange={(e) =>
+                      commitLaunchDraft(
+                        { ...launchDraft, autoApplyGraphicsProfile: e.target.checked },
+                        true
+                      )
+                    }
                     className="accent-primary w-3.5 h-3.5 shrink-0"
                   />
                   <span>{t(lang, 'applyRecommendedXmlLabel')}</span>
@@ -1724,8 +1945,8 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 className="block"
                 text={
                   lang === 'ru'
-                    ? 'Управление режимом OptiScaler (dxgi.dll) перед запуском игры: Auto сохраняет текущие настройки OptiScaler.ini, DLSS+XeFG 2x/3x/4x переключает InterpolationCount в OptiScaler.ini.'
-                    : 'Controls OptiScaler (dxgi.dll) mode on launch: Auto keeps current OptiScaler.ini, DLSS+XeFG 2x/3x/4x updates OptiScaler.ini InterpolationCount.'
+                    ? 'Управление режимом OptiScaler (dxgi.dll) перед запуском: DLSS+Streamline MFG 3× даёт реальную 3× генерацию на RTX 50/40; Intel XeFG 1.3.1 на NVIDIA ограничен 2×.'
+                    : 'Controls OptiScaler (dxgi.dll) mode on launch: DLSS+Streamline MFG 3× delivers true 3× on RTX 50/40; Intel XeFG 1.3.1 caps at 2× on NVIDIA.'
                 }
               >
                 <label className="flex flex-col gap-1 text-xs font-semibold text-on-surface-variant">
@@ -1738,9 +1959,11 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                     className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm text-on-surface"
                   >
                     <option value="auto">Auto (OptiScaler.ini)</option>
-                    <option value="dlss_xefg_2x">DLSS (Streamline) + Intel XeFG 2x (Rec)</option>
-                    <option value="dlss_xefg_3x">DLSS (Streamline) + Intel XeFG 3x</option>
-                    <option value="dlss_xefg_4x">DLSS (Streamline) + Intel XeFG 4x</option>
+                    <option value="off">Off (Disabled / Standby)</option>
+                    <option value="dlss_xefg_2x">DLSS (Streamline) + Intel XeFG 2× (Rec)</option>
+                    <option value="dlss_sl_mfg_3x">DLSS + Streamline MFG 3× (Real 3× RTX 50/40)</option>
+                    <option value="dlss_xefg_3x">DLSS (Streamline) + Intel XeFG 3× (2× cap NVIDIA)</option>
+                    <option value="dlss_xefg_4x">DLSS (Streamline) + Intel XeFG 4× (2× cap NVIDIA)</option>
                     <option value="dlss_fsrfg">DLSS + FSR Frame Gen</option>
                     <option value="dlss_nukems">DLSS + Nukem FG</option>
                     <option value="upscaler_only">Upscaler Only (FG Off)</option>
@@ -1748,6 +1971,104 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 </label>
               </Tooltip>
             </div>
+
+            {/* OptiScaler Overlay Hotkey & Polling Controls (synchronized with OptiScaler.ini without clobbering FG) */}
+            {(() => {
+              const curVk = normalizeVkHex(
+                launchDraft.optiscalerShortcutKey ?? DEFAULT_OPTISCALER_VK
+              );
+              const curPolling = launchDraft.optiscalerManualInputPolling !== false;
+              const isXefgMulti =
+                launchDraft.optiscalerMode === 'dlss_xefg_3x' ||
+                launchDraft.optiscalerMode === 'dlss_xefg_4x';
+              return (
+                <div className="p-3.5 rounded-xl bg-surface-container-low border border-outline-variant flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Icon name="keyboard" size={16} className="text-primary" />
+                      <span className="text-xs font-semibold text-on-surface">
+                        {lang === 'ru'
+                          ? `Клавиша меню OptiScaler (${formatVkKeyName(curVk, lang)})`
+                          : `OptiScaler Overlay Hotkey (${formatVkKeyName(curVk, lang)})`}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] text-on-surface-variant">
+                      [Menu] ShortcutKey={curVk} • ManualInputPolling={curPolling ? 'true' : 'false'}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label={lang === 'ru' ? 'Клавиша OptiScaler' : 'OptiScaler hotkey'}
+                      value={curVk}
+                      onChange={(e) => void handleSetOptiShortcut(e.target.value, curPolling)}
+                      className="px-2.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-mono text-xs text-on-surface"
+                    >
+                      {!OPTISCALER_VK_OPTIONS.some((o) => o.hex === curVk) && (
+                        <option value={curVk}>
+                          {formatVkKeyName(curVk, lang)} ({curVk})
+                        </option>
+                      )}
+                      {OPTISCALER_VK_OPTIONS.map((opt) => (
+                        <option key={opt.hex} value={opt.hex}>
+                          {lang === 'ru' ? opt.labelRu : opt.labelEn}
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={() => setCapturingOptiKey((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                        capturingOptiKey
+                          ? 'bg-primary text-on-primary border-primary animate-pulse'
+                          : 'border-outline-variant bg-surface-container-lowest text-on-surface hover:border-primary'
+                      }`}
+                    >
+                      <Icon name="keyboard" size={14} />
+                      <span>
+                        {capturingOptiKey
+                          ? lang === 'ru'
+                            ? 'Нажмите клавишу... (Esc — отмена)'
+                            : 'Press any key... (Esc to cancel)'
+                          : lang === 'ru'
+                            ? 'Нажать клавишу...'
+                            : 'Capture key...'}
+                      </span>
+                    </button>
+
+                    <Tooltip
+                      text={
+                        lang === 'ru'
+                          ? 'Включает [Hotfix] ManualInputPolling=true в OptiScaler.ini — надёжный перехват клавиши поверх WndProc в larp'
+                          : 'Enables [Hotfix] ManualInputPolling=true in OptiScaler.ini for reliable hotkey detection under larp WndProc'
+                      }
+                    >
+                      <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-xs text-on-surface cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={curPolling}
+                          onChange={(e) => void handleSetOptiShortcut(curVk, e.target.checked)}
+                          className="accent-primary w-3.5 h-3.5"
+                        />
+                        <span className="font-mono text-[11px]">ManualInputPolling</span>
+                      </label>
+                    </Tooltip>
+                  </div>
+
+                  {isXefgMulti && (
+                    <div className="px-3 py-2 rounded-lg bg-warning-container/50 border border-warning/40 text-[11px] text-on-surface flex items-center gap-2">
+                      <Icon name="info" size={15} className="text-warning shrink-0" />
+                      <span>
+                        {lang === 'ru'
+                          ? 'Intel XeFG 1.3.1 на видеокартах NVIDIA ограничен 2× генерацией. Для реальных 3× на RTX 5060 / RTX 40 выберите режим «DLSS + Streamline MFG 3×» или пресет OptiStreamlineMFG3x.'
+                          : 'Intel XeFG 1.3.1 caps at 2× on NVIDIA GPUs. Select "DLSS + Streamline MFG 3×" or the OptiStreamlineMFG3x preset for true 3× on RTX 50 / RTX 40.'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* 2-Mode Shader Compilation Switch */}
             <div className="p-3.5 rounded-xl bg-surface-container-low border border-outline-variant flex flex-col gap-2.5">
@@ -2121,6 +2442,264 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* =================================================================
+          SUB-TAB 1.5: UNIFIED VISUAL GRAPHICS EDITOR (settings.ini + settings.xml)
+         ================================================================= */}
+      {subTab === 'graphics' && (
+        <div key="graphics" className="animate-panel-enter flex flex-col gap-4">
+          {/* Top Action & Status Bar */}
+          <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col gap-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <Icon name="palette" size={18} className="text-primary" />
+                <h3 className="font-headline text-base font-bold text-on-surface">
+                  {lang === 'ru'
+                    ? 'Единый визуальный редактор графики GTA 6'
+                    : 'Unified Visual Graphics Editor (GTA 6)'}
+                </h3>
+                {graphicsDirty && (
+                  <span className="px-2 py-0.5 rounded-full bg-warning-container text-on-warning-container text-[11px] font-semibold">
+                    {lang === 'ru' ? 'Есть несохранённые изменения' : 'Unsaved changes'}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-on-surface-variant">
+                {lang === 'ru'
+                  ? 'Одновременно управляет реальными параметрами settings.ini ([untested] + [picture]) и settings.xml (<advancedGraphics> + <graphics>) с автобэкапами .orig.bak / .bak.'
+                  : 'Simultaneously edits real settings.ini ([untested] + [picture]) and settings.xml (<advancedGraphics> + <graphics>) with automatic .orig.bak / .bak backups.'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={graphicsSaving}
+                onClick={() => void handleRestoreUnifiedOriginal()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-semibold text-on-surface hover:border-secondary transition-colors disabled:opacity-50"
+              >
+                <Icon name="history" size={15} />
+                <span>{lang === 'ru' ? 'Сбросить к оригиналу' : 'Restore Original'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={graphicsLoading}
+                onClick={() => void loadUnifiedGraphics()}
+                className="p-1.5 rounded-lg border border-outline-variant text-on-surface hover:bg-surface-container-low disabled:opacity-50"
+                title={lang === 'ru' ? 'Перечитать XML и INI' : 'Reload XML & INI'}
+              >
+                <Icon name="refresh" size={17} />
+              </button>
+
+              <button
+                type="button"
+                disabled={graphicsSaving}
+                onClick={() => void handleSaveUnifiedGraphics()}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-primary text-on-primary text-xs font-semibold hover:bg-primary-container disabled:opacity-50"
+              >
+                <Icon name="save" size={16} />
+                <span>
+                  {graphicsSaving
+                    ? '...'
+                    : lang === 'ru'
+                      ? 'Сохранить графику (XML + INI)'
+                      : 'Save Graphics (XML + INI)'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* 1-Click Graphics Profiles Bar */}
+          <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-headline text-sm font-semibold text-on-surface">
+                {lang === 'ru'
+                  ? 'Готовые профили графики в 1 клик'
+                  : '1-Click Graphics Profiles'}
+              </span>
+              <span className="font-mono text-[11px] text-on-surface-variant">
+                XML: {unifiedDoc?.xml.exists ? 'OK' : lang === 'ru' ? 'создастся авто' : 'auto-create'} • INI:{' '}
+                {unifiedDoc?.ini.exists ? 'OK' : lang === 'ru' ? 'создастся авто' : 'auto-create'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+              {UNIFIED_GRAPHICS_PROFILES.map((prof) => {
+                const isActive = graphicsActiveProfile === prof.id;
+                return (
+                  <button
+                    key={prof.id}
+                    type="button"
+                    disabled={graphicsSaving}
+                    onClick={() => void handleApplyUnifiedProfile(prof.id)}
+                    className={`p-2.5 rounded-xl border text-left transition-all disabled:opacity-50 ${
+                      isActive
+                        ? 'border-primary bg-surface-variant/35 shadow-xs'
+                        : 'border-outline-variant bg-surface-container-low hover:border-primary/50 hover:bg-surface-container'
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-on-surface">
+                      {lang === 'ru' ? prof.labelRu : prof.labelEn}
+                    </div>
+                    <div className="text-[10px] text-on-surface-variant mt-0.5 leading-snug">
+                      {lang === 'ru' ? prof.subRu : prof.subEn}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 5 Visual Categories */}
+          {graphicsLoading ? (
+            <div className="bg-surface-container-lowest border border-outline-variant rounded-xl p-8 text-center text-sm text-on-surface-variant">
+              ...
+            </div>
+          ) : (
+            <div className="flex flex-col gap-4">
+              {GRAPHICS_EDITOR_CATEGORIES.map((cat) => (
+                <div
+                  key={cat.id}
+                  className="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-col gap-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-outline-variant">
+                    <div className="flex items-center gap-2">
+                      <Icon name={cat.icon} size={18} className="text-primary" />
+                      <div>
+                        <h4 className="font-headline text-sm font-bold text-on-surface">
+                          {lang === 'ru' ? cat.titleRu : cat.titleEn}
+                        </h4>
+                        <p className="text-[11px] text-on-surface-variant">
+                          {lang === 'ru' ? cat.descRu : cat.descEn}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-surface-container-low border border-outline-variant text-on-surface-variant">
+                      {cat.fields.length} {lang === 'ru' ? 'парам.' : 'params'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {cat.fields.map((field) => {
+                      const val = getGraphicsFieldValue(field);
+                      const label = lang === 'ru' ? field.labelRu : field.labelEn;
+                      const tip = lang === 'ru' ? field.tipRu : field.tipEn;
+
+                      if (field.control === 'toggle') {
+                        const checked = val.toLowerCase() === 'true' || val.toLowerCase() === 'on';
+                        return (
+                          <Tooltip key={field.id} className="block" text={tip}>
+                            <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex items-center justify-between gap-3 hover:border-primary/50 transition-colors cursor-pointer">
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-on-surface truncate">
+                                  {label}
+                                </div>
+                                <div className="font-mono text-[10px] text-on-surface-variant truncate">
+                                  {field.target.toUpperCase()} • {field.key}
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) =>
+                                  setGraphicsFieldValue(
+                                    field,
+                                    field.target === 'xml'
+                                      ? e.target.checked
+                                        ? 'true'
+                                        : 'false'
+                                      : e.target.checked
+                                        ? 'on'
+                                        : 'off'
+                                  )
+                                }
+                                className="w-4 h-4 accent-primary shrink-0"
+                              />
+                            </label>
+                          </Tooltip>
+                        );
+                      }
+
+                      if (field.control === 'slider') {
+                        const parsed = Number.parseFloat(val);
+                        const numVal = Number.isFinite(parsed)
+                          ? parsed
+                          : Number.parseFloat(field.defaultValue) || 1;
+                        const dec = field.decimals ?? 2;
+                        return (
+                          <Tooltip key={field.id} className="block" text={tip}>
+                            <div className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex flex-col gap-1.5 hover:border-primary/50 transition-colors">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-on-surface truncate">
+                                  {label}
+                                </span>
+                                <span className="font-mono text-xs text-primary font-semibold tabular-nums">
+                                  {dec === 0 ? Math.round(numVal) : numVal.toFixed(dec)}
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={field.min ?? 0}
+                                max={field.max ?? 10}
+                                step={field.step ?? 0.05}
+                                value={numVal}
+                                onChange={(e) => {
+                                  const n = Number(e.target.value);
+                                  setGraphicsFieldValue(
+                                    field,
+                                    dec === 0 ? String(Math.round(n)) : n.toFixed(6)
+                                  );
+                                }}
+                                className="w-full rw-slider"
+                              />
+                              <div className="flex items-center justify-between font-mono text-[10px] text-on-surface-variant">
+                                <span>{field.key}</span>
+                                <span>
+                                  {field.min}–{field.max}
+                                </span>
+                              </div>
+                            </div>
+                          </Tooltip>
+                        );
+                      }
+
+                      // Select control
+                      const opts = field.options ?? [];
+                      const hasCurrent = opts.some((o) => o.value === val);
+                      return (
+                        <Tooltip key={field.id} className="block" text={tip}>
+                          <label className="p-3 rounded-lg bg-surface-container-low border border-outline-variant flex flex-col gap-1.5 hover:border-primary/50 transition-colors">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-on-surface truncate">
+                                {label}
+                              </span>
+                              <span className="font-mono text-[10px] text-on-surface-variant">
+                                {field.target === 'ini' ? `[${field.section}]` : 'XML'}
+                              </span>
+                            </div>
+                            <select
+                              value={val}
+                              onChange={(e) => setGraphicsFieldValue(field, e.target.value)}
+                              className="px-2.5 py-1.5 rounded-md border border-outline-variant bg-surface-container-lowest font-mono text-xs text-on-surface focus:outline-none focus:border-primary"
+                            >
+                              {!hasCurrent && <option value={val}>{val}</option>}
+                              {opts.map((o) => (
+                                <option key={o.value} value={o.value}>
+                                  {lang === 'ru' ? o.labelRu : o.labelEn}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </Tooltip>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

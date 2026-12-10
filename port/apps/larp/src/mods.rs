@@ -54,17 +54,14 @@ pub fn mfg_loaded() -> bool {
 /// environment's, or the settings menu's start option) or
 /// `LARP_MFG_UNLOCKER_DLL`.
 fn mfg_asked() -> bool {
-    std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || larp_hle::mfg::enabled()
+    larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some() || larp_hle::mfg::enabled()
 }
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
 /// `mfg` folders, falling back to a `winmm.dll` proxy beside `larp.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
-    if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(explicit) = larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL") {
         return vec![explicit];
     }
     let mut dirs = Vec::new();
@@ -186,7 +183,7 @@ pub fn load_mfg() {
     if !mfg_asked() {
         return;
     }
-    let explicit_dll = std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
+    let explicit_dll = larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some();
     let searched = mfg_candidates();
     let dll = searched.iter().find(|p| p.is_file()).cloned();
     let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
@@ -437,14 +434,502 @@ pub fn load_mods() {
 }
 
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
-/// own), and `mods\`, in that order. `host` (from `host_name::apply`,
-/// called before anything else that can load a mod) is dropped, and the main
-/// module's real name back, when they are loaded.
+/// own), any `xinput1_4.dll` proxy beside `larp.exe` (such as VISE), and `mods\`,
+/// in that order. `host` (from `host_name::apply`, called before anything else
+/// that can load a mod) is dropped, and the main module's real name back, when
+/// they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
     load_mfg();
     load_winmm(host.shown_as());
+    load_xinput_proxy(host.shown_as());
     load_mods();
     drop(host);
+}
+
+/// Loads an `xinput1_4.dll` proxy sitting beside `larp.exe` (for example VISE's
+/// `xinput1_4.dll` -> `vise_core.dll` loader) only during `--execute` runs.
+/// Because `larp-hle::gameinput` loads `xinput1_4.dll` dynamically rather than
+/// statically importing it, CLI-only commands (`pack-cache`, `zip-logs`, `config`)
+/// never trigger `xinput1_4.dll` / `vise_core.dll` or overwrite `vise.log`.
+#[cfg(windows)]
+fn load_xinput_proxy(host_name: Option<&str>) {
+    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let Some(beside) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("xinput1_4.dll")))
+        .filter(|p| p.is_file())
+    else {
+        return;
+    };
+    let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
+    match load_library(&beside) {
+        Ok(()) => {
+            tracing::info!(path = %beside.display(), host = %host, "xinput1_4.dll proxy loaded");
+            let _ = writeln!(
+                std::io::stdout(),
+                "mods           xinput1_4.dll: {} (proxy beside larp); program {host} while it loaded",
+                beside.display()
+            );
+        }
+        Err(code) => {
+            tracing::warn!(
+                path = %beside.display(),
+                error = code,
+                "xinput1_4.dll proxy beside larp.exe failed to load"
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn load_xinput_proxy(_host_name: Option<&str>) {}
+
+/// A `mov r64, gs:[0x58]` site inside `vise_core.dll` that reads `tls_array[0]`
+/// for the title's static TLS block (`+0x1454` in `read_title_tls_thunk` or
+/// `+0x1478` in `script_handler_probe_thunk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViseTlsSite {
+    /// Offset of the 9-byte `mov r64, gs:[0x58]` inside the section slice.
+    offset: usize,
+    /// Destination 64-bit register number (`0..16`, never RSP `4`).
+    reg: u8,
+    /// Title TLS field offset matched (`0x1454` or `0x1478`).
+    tls_field: u32,
+}
+
+/// Checks whether `slice` starts with a bare `mov dst_r64, [src_reg]`
+/// (slot-0 TLS load without any scaled index register like `[rax + rdx*8]`).
+fn is_slot0_load_from(slice: &[u8], src_reg: u8) -> bool {
+    if slice.len() < 3 {
+        return false;
+    }
+    let rex = slice[0];
+    if rex & 0xF8 != 0x48 {
+        return false;
+    }
+    let rex_b = (rex & 1) != 0;
+    if rex_b != (src_reg >= 8) {
+        return false;
+    }
+    if slice[1] != 0x8B {
+        return false;
+    }
+    let modrm = slice[2];
+    let low = src_reg & 7;
+    match low {
+        // `[rsp]` / `[r12]` requires SIB byte `0x24` (scale=1, index=none, base=4).
+        4 => slice.len() >= 4 && (modrm & 0xC7) == 0x04 && slice[3] == 0x24,
+        // `[rbp]` / `[r13]` uses mod=01 + disp8=0 (mod=00 is RIP-relative).
+        5 => slice.len() >= 4 && (modrm & 0xC7) == 0x45 && slice[3] == 0x00,
+        _ => (modrm & 0xC7) == low,
+    }
+}
+
+/// Scans an executable section of `vise_core.dll` for `mov r64, gs:[0x58]`
+/// instructions that load `tls_array[0]` (bare `[reg]`) and reference the title's
+/// TLS thread-id (`+0x1454`) or script-handler (`+0x1478`) offsets nearby.
+///
+/// VISE's own C++ `thread_local` accesses index `gs:[0x58]` with a SIB scaled
+/// register (`[rax + rcx*8]` / `[rax + rdx*8]`) and never dereference bare
+/// `[reg]`, so they are never matched.
+fn find_vise_tls_sites(code: &[u8]) -> Vec<ViseTlsSite> {
+    const LOAD_LEN: usize = 9;
+    const SLOT0_WINDOW: usize = 20;
+    const FIELD_WINDOW: usize = 128;
+    const FIELD_TLS_ID: [u8; 4] = 0x1454u32.to_le_bytes();
+    const FIELD_SCRIPT_HANDLER: [u8; 4] = 0x1478u32.to_le_bytes();
+
+    let mut sites = Vec::new();
+    let mut i = 0;
+    while i + LOAD_LEN <= code.len() {
+        let c = &code[i..i + LOAD_LEN];
+        let rex = c[1];
+        if c[0] == 0x65
+            && (rex == 0x48 || rex == 0x4C)
+            && c[2] == 0x8B
+            && (c[3] & 0xC7) == 0x04
+            && c[4..9] == [0x25, 0x58, 0, 0, 0]
+        {
+            let reg = ((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+            if reg != 4 {
+                let after = &code[i + LOAD_LEN..code.len().min(i + LOAD_LEN + SLOT0_WINDOW)];
+                let has_slot0 = (0..after.len()).any(|off| is_slot0_load_from(&after[off..], reg));
+                if has_slot0 {
+                    let field_span = &code[i + LOAD_LEN..code.len().min(i + FIELD_WINDOW)];
+                    let tls_field = if field_span.windows(4).any(|w| w == FIELD_TLS_ID) {
+                        Some(0x1454)
+                    } else if field_span.windows(4).any(|w| w == FIELD_SCRIPT_HANDLER) {
+                        Some(0x1478)
+                    } else {
+                        None
+                    };
+                    if let Some(tls_field) = tls_field {
+                        sites.push(ViseTlsSite { offset: i, reg, tls_field });
+                        i += LOAD_LEN;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    sites
+}
+
+/// Emits a null-safe register thunk:
+/// `mov r64, gs:[0x58]; test r64, r64; jz +lea_len; lea r64, [r64 + slot*8]; ret`.
+fn build_vise_tls_thunk(reg: u8, title_slot: u32) -> Vec<u8> {
+    let r = reg >> 3;
+    let low = reg & 7;
+    let disp = (title_slot * 8).to_le_bytes();
+    let lea_len: u8 = if low == 4 { 8 } else { 7 };
+    let mut code = Vec::with_capacity(24);
+    // mov r64, gs:[0x58]
+    code.extend([0x65, 0x48 | (r << 2), 0x8B, (low << 3) | 4, 0x25, 0x58, 0, 0, 0]);
+    // test r64, r64
+    code.extend([0x48 | (r << 2) | r, 0x85, 0xC0 | (low << 3) | low]);
+    // jz +lea_len (preserves null pointer if ThreadLocalStoragePointer is 0)
+    code.extend([0x74, lea_len]);
+    // lea r64, [r64 + title_slot * 8]
+    code.extend([0x48 | (r << 2) | r, 0x8D, 0x80 | (low << 3) | low]);
+    if low == 4 {
+        code.push(0x24); // SIB for [r12 + disp32]
+    }
+    code.extend(disp);
+    // ret
+    code.push(0xC3);
+    code
+}
+
+/// Patches `vise_core.dll` (whether already loaded via `xinput1_4.dll` or `mods\`,
+/// or loaded later asynchronously by `xinput1_4.dll`'s bootstrap thread) so its
+/// hardcoded `tls_array[0]` reads in `read_title_tls_thunk` (`+0x1454`) and
+/// `script_handler_probe_thunk` (`+0x1478`) read `tls_array[title_slot]` instead.
+#[cfg(windows)]
+pub fn patch_vise_core_tls(title_slot: u32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    static TITLE_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
+    TITLE_SLOT.store(title_slot, Ordering::Release);
+
+    if title_slot == 0 {
+        tracing::debug!("vise: title TLS index is 0; no vise_core.dll TLS patch needed");
+        return;
+    }
+
+    const VISE_CORE: [u16; 14] = [
+        b'v' as u16, b'i' as u16, b's' as u16, b'e' as u16, b'_' as u16, b'c' as u16,
+        b'o' as u16, b'r' as u16, b'e' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
+        b'l' as u16, 0,
+    ];
+    // SAFETY: NUL-terminated UTF-16 DLL name.
+    let module = unsafe { GetModuleHandleW(VISE_CORE.as_ptr()) };
+    if !module.is_null() {
+        // SAFETY: `module` is the live mapped base of `vise_core.dll`.
+        unsafe { patch_vise_core_module(module as usize, title_slot) };
+    }
+
+    // Also register a one-shot ntdll DLL load notification so if `xinput1_4.dll`
+    // spawns a background thread that loads `vise_core.dll` after this point,
+    // it is patched the moment it maps into the process.
+    register_vise_dll_watcher(&TITLE_SLOT);
+}
+
+#[cfg(not(windows))]
+pub fn patch_vise_core_tls(_title_slot: u32) {}
+
+#[cfg(windows)]
+fn register_vise_dll_watcher(title_slot: &'static std::sync::atomic::AtomicU32) {
+    use std::ffi::c_void;
+    use std::sync::Once;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    const LDR_DLL_NOTIFICATION_REASON_LOADED: u32 = 1;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        max_length: u16,
+        buffer: *const u16,
+    }
+
+    #[repr(C)]
+    struct LdrDllLoadedNotificationData {
+        flags: u32,
+        full_dll_name: *const UnicodeString,
+        base_dll_name: *const UnicodeString,
+        dll_base: *mut c_void,
+        size_of_image: u32,
+    }
+
+    type LdrDllNotificationFn =
+        unsafe extern "system" fn(u32, *const LdrDllLoadedNotificationData, *mut c_void);
+    type LdrRegisterDllNotificationFn = unsafe extern "system" fn(
+        u32,
+        LdrDllNotificationFn,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32;
+
+    unsafe extern "system" fn on_dll_event(
+        reason: u32,
+        data: *const LdrDllLoadedNotificationData,
+        context: *mut c_void,
+    ) {
+        if reason != LDR_DLL_NOTIFICATION_REASON_LOADED || data.is_null() || context.is_null() {
+            return;
+        }
+        // SAFETY: ntdll provides a valid `LdrDllLoadedNotificationData` on load.
+        let data = unsafe { &*data };
+        if data.base_dll_name.is_null() || data.dll_base.is_null() {
+            return;
+        }
+        // SAFETY: valid `UNICODE_STRING` describing the DLL basename.
+        let base_name = unsafe { &*data.base_dll_name };
+        if base_name.buffer.is_null() || base_name.length == 0 {
+            return;
+        }
+        let units = usize::from(base_name.length / 2);
+        // SAFETY: `buffer` holds `units` UTF-16 code units.
+        let slice = unsafe { std::slice::from_raw_parts(base_name.buffer, units) };
+        let is_vise_core = slice.len() == 13
+            && slice
+                .iter()
+                .zip(b"vise_core.dll")
+                .all(|(&w, &b)| w <= 0x7f && (w as u8).eq_ignore_ascii_case(&b));
+        if !is_vise_core {
+            return;
+        }
+        // SAFETY: `context` is `&TITLE_SLOT` with `'static` lifetime.
+        let slot = unsafe { &*(context as *const std::sync::atomic::AtomicU32) }.load(Ordering::Acquire);
+        if slot != 0 && slot != u32::MAX {
+            // SAFETY: `data.dll_base` is the newly mapped `vise_core.dll`.
+            unsafe { patch_vise_core_module(data.dll_base as usize, slot) };
+        }
+    }
+
+    static REGISTERED: Once = Once::new();
+    REGISTERED.call_once(|| {
+        const NTDLL: [u16; 10] = [
+            b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, b'.' as u16,
+            b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        // SAFETY: `ntdll.dll` is always mapped in every Win32 process.
+        let ntdll = unsafe { GetModuleHandleW(NTDLL.as_ptr()) };
+        if ntdll.is_null() {
+            return;
+        }
+        // SAFETY: valid module handle and NUL-terminated ASCII export name.
+        let Some(proc) = (unsafe { GetProcAddress(ntdll, c"LdrRegisterDllNotification".as_ptr().cast()) }) else {
+            return;
+        };
+        // SAFETY: matches Windows SDK `LdrRegisterDllNotification` prototype.
+        let register: LdrRegisterDllNotificationFn = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, LdrRegisterDllNotificationFn>(proc)
+        };
+        let mut cookie: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `on_dll_event` and `title_slot` both live for `'static`.
+        let status = unsafe {
+            register(
+                0,
+                on_dll_event,
+                (title_slot as *const std::sync::atomic::AtomicU32) as *mut c_void,
+                &mut cookie,
+            )
+        };
+        if status == 0 {
+            tracing::debug!("vise: registered LdrRegisterDllNotification watcher for late-loaded vise_core.dll");
+        }
+    });
+}
+
+#[cfg(windows)]
+unsafe fn patch_vise_core_module(base: usize, title_slot: u32) {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    const MEM_COMMIT: u32 = 0x0000_1000;
+    const MEM_RESERVE: u32 = 0x0000_2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn VirtualAlloc(address: *const c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+        fn VirtualProtect(address: *const c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+        fn FlushInstructionCache(process: *mut c_void, base_address: *const c_void, size: usize) -> i32;
+    }
+
+    static PATCHED_BASES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    {
+        let mut patched = PATCHED_BASES.lock().unwrap_or_else(|e| e.into_inner());
+        if patched.contains(&base) {
+            return;
+        }
+        patched.push(base);
+    }
+
+    // Parse PE32+ headers of `vise_core.dll` directly in memory.
+    // SAFETY: `base` is a mapped PE image from `GetModuleHandleW` / `LdrRegisterDllNotification`.
+    let dos_magic = unsafe { (base as *const u16).read_unaligned() };
+    if dos_magic != 0x5A4D {
+        return;
+    }
+    let e_lfanew = unsafe { ((base + 0x3C) as *const u32).read_unaligned() } as usize;
+    if e_lfanew > 0x1000 {
+        return;
+    }
+    let nt_sig = unsafe { ((base + e_lfanew) as *const u32).read_unaligned() };
+    if nt_sig != 0x0000_4550 {
+        return;
+    }
+    let num_sections = unsafe { ((base + e_lfanew + 6) as *const u16).read_unaligned() } as usize;
+    let opt_size = unsafe { ((base + e_lfanew + 20) as *const u16).read_unaligned() } as usize;
+    let opt_magic = unsafe { ((base + e_lfanew + 24) as *const u16).read_unaligned() };
+    if opt_magic != 0x020B || opt_size < 0x40 {
+        return;
+    }
+    let size_of_image = unsafe { ((base + e_lfanew + 24 + 56) as *const u32).read_unaligned() } as usize;
+    let sec_table = base + e_lfanew + 24 + opt_size;
+
+    const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    const THUNK_STRIDE: usize = 32;
+
+    let mut matches: Vec<(usize, ViseTlsSite)> = Vec::new();
+    for s in 0..num_sections {
+        let hdr = sec_table + s * 40;
+        let vsize = unsafe { ((hdr + 8) as *const u32).read_unaligned() } as usize;
+        let vaddr = unsafe { ((hdr + 12) as *const u32).read_unaligned() } as usize;
+        let chars = unsafe { ((hdr + 36) as *const u32).read_unaligned() };
+        if chars & SCN_MEM_EXECUTE == 0 || vsize == 0 || vaddr + vsize > size_of_image {
+            continue;
+        }
+        // SAFETY: executable section mapped inside `vise_core.dll`.
+        let code = unsafe { std::slice::from_raw_parts((base + vaddr) as *const u8, vsize) };
+        for site in find_vise_tls_sites(code) {
+            matches.push((vaddr, site));
+        }
+    }
+
+    if matches.is_empty() {
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            title_slot,
+            "vise: vise_core.dll loaded, but no hardcoded tls_array[0] (+0x1454/+0x1478) sites matched"
+        );
+        return;
+    }
+
+    // Allocate one executable page within rel32 reach of `vise_core.dll` for per-register thunks.
+    let granule = 0x1_0000usize;
+    let above = (base + size_of_image).next_multiple_of(granule);
+    let mut thunk_page: *mut u8 = std::ptr::null_mut();
+    for k in 0..(1usize << 14) {
+        for hint in [
+            base.checked_sub(granule + k * granule),
+            Some(above + k * granule),
+        ] {
+            let Some(hint) = hint else { continue };
+            let p = unsafe {
+                VirtualAlloc(
+                    hint as *const c_void,
+                    4096,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            if !p.is_null() {
+                thunk_page = p.cast();
+                break;
+            }
+        }
+        if !thunk_page.is_null() {
+            break;
+        }
+    }
+    if thunk_page.is_null() {
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            title_slot,
+            "vise: could not allocate TLS thunk page within rel32 reach of vise_core.dll"
+        );
+        return;
+    }
+
+    for reg in 0..16u8 {
+        if reg == 4 {
+            continue;
+        }
+        let code = build_vise_tls_thunk(reg, title_slot);
+        debug_assert!(code.len() <= THUNK_STRIDE);
+        // SAFETY: `thunk_page` holds 4096 writable bytes (`16 * 32 = 512`).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                code.as_ptr(),
+                thunk_page.add(usize::from(reg) * THUNK_STRIDE),
+                code.len(),
+            );
+        }
+    }
+    let mut old = 0u32;
+    if unsafe { VirtualProtect(thunk_page.cast(), 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
+        tracing::warn!("vise: VirtualProtect(RX) on TLS thunk page failed");
+        return;
+    }
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), thunk_page.cast(), 4096);
+    }
+
+    let thunk_base = thunk_page as usize;
+    let mut patched_rvas = Vec::new();
+    for (sec_rva, site) in matches {
+        let rva = sec_rva + site.offset;
+        let addr = base + rva;
+        let target = thunk_base + usize::from(site.reg) * THUNK_STRIDE;
+        let Ok(rel) = i32::try_from(target as i64 - (addr as i64 + 5)) else {
+            tracing::warn!(rva = format_args!("{rva:#x}"), "vise: TLS thunk out of rel32 reach");
+            continue;
+        };
+        let mut patch = [0u8; 9];
+        patch[0] = 0xE8; // call rel32
+        patch[1..5].copy_from_slice(&rel.to_le_bytes());
+        patch[5..9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]); // 4-byte NOP
+
+        let mut prev = 0u32;
+        if unsafe { VirtualProtect(addr as *const c_void, 9, PAGE_EXECUTE_READWRITE, &mut prev) } == 0 {
+            tracing::warn!(rva = format_args!("{rva:#x}"), "vise: VirtualProtect(RWX) failed");
+            continue;
+        }
+        // SAFETY: page is RWX and `addr..addr+9` is the matched `mov r64, gs:[0x58]`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(patch.as_ptr(), addr as *mut u8, 9);
+            let _ = VirtualProtect(addr as *const c_void, 9, prev, &mut prev);
+            let _ = FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, 9);
+        }
+        patched_rvas.push(format!("{rva:#x}(r{},+{:#x})", site.reg, site.tls_field));
+    }
+
+    if !patched_rvas.is_empty() {
+        let summary = patched_rvas.join(", ");
+        tracing::info!(
+            base = format_args!("{base:#x}"),
+            title_slot,
+            offset = format_args!("+{:#x}", title_slot * 8),
+            sites = %summary,
+            "vise: patched vise_core.dll hardcoded tls_array[0] reads to title TLS slot"
+        );
+        let _ = writeln!(
+            std::io::stdout(),
+            "mods           vise_core.dll: redirected title TLS slot 0 -> {title_slot} (+{:#x}) at {summary}",
+            title_slot * 8
+        );
+    }
 }
 
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
@@ -799,7 +1284,7 @@ mod fg_choice_tests {
 
     #[test]
     fn mfg_candidates_falls_back_to_winmm_beside_exe() {
-        if std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+        if larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some() {
             return;
         }
         let cands = mfg_candidates();
@@ -808,5 +1293,89 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+}
+
+#[cfg(test)]
+mod vise_tls_tests {
+    use super::{ViseTlsSite, build_vise_tls_thunk, find_vise_tls_sites, is_slot0_load_from};
+
+    #[test]
+    fn matches_both_live_vise_core_thunks_and_skips_vise_own_tls() {
+        // Exact bytes from vise_core.dll read_title_tls_thunk (RVA 0x200a0..0x20110)
+        let thunk1: &[u8] = &[
+            0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x20,
+            // +0x0a: mov rdi, gs:[0x58] (title TLS slot 0 -> must match!)
+            0x65, 0x48, 0x8b, 0x3c, 0x25, 0x58, 0x00, 0x00, 0x00,
+            0x48, 0x8b, 0xf1, 0x48, 0x85, 0xff, 0x74, 0x5c, 0x48, 0x8b, 0x3f,
+            0x48, 0x85, 0xff, 0x74, 0x54,
+            // +0x23: VISE's own _tls_index access (uses [rax + rdx*8] SIB -> must NOT match!)
+            0x8b, 0x15, 0x5f, 0x86, 0x11, 0x00,
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x5c, 0x24, 0x30, 0x4c, 0x89, 0x74, 0x24, 0x38,
+            0xb9, 0x08, 0x00, 0x00, 0x00, 0x4c, 0x8b, 0x34, 0xd0,
+            0x4c, 0x03, 0xf1, 0x49, 0x3b, 0x3e, 0x74, 0x18,
+            0xba, 0x04, 0x00, 0x00, 0x00,
+            0x48, 0x8d, 0x8f, 0x54, 0x14, 0x00, 0x00,
+            0xe8, 0x22, 0x45, 0xff, 0xff, 0x84, 0xc0, 0x74, 0x0b,
+            0x49, 0x89, 0x3e, 0x8b, 0x87, 0x54, 0x14, 0x00, 0x00, 0x89, 0x06,
+        ];
+        // Exact bytes from vise_core.dll script_handler_probe_thunk (RVA 0x21ff0..0x22030)
+        let thunk2: &[u8] = &[
+            // +0x00: mov rax, gs:[0x58] (title TLS slot 0 -> must match!)
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00,
+            0x48, 0x85, 0xc0, 0x74, 0x33, 0x48, 0x8b, 0x10,
+            0x48, 0x85, 0xd2, 0x74, 0x2b,
+            0x48, 0x8b, 0x82, 0x78, 0x14, 0x00, 0x00,
+            0x48, 0x85, 0xc0, 0x74, 0x1f, 0x48, 0x8b, 0x40, 0x08,
+        ];
+        assert_eq!(
+            find_vise_tls_sites(thunk1),
+            vec![ViseTlsSite { offset: 0x0a, reg: 7, tls_field: 0x1454 }]
+        );
+        assert_eq!(
+            find_vise_tls_sites(thunk2),
+            vec![ViseTlsSite { offset: 0x00, reg: 0, tls_field: 0x1478 }]
+        );
+    }
+
+    #[test]
+    fn slot0_detector_rejects_indexed_tls_and_accepts_extended_regs() {
+        // `mov r14, [rax + rdx*8]` -> SIB indexed, NOT slot 0
+        assert!(!is_slot0_load_from(&[0x4c, 0x8b, 0x34, 0xd0], 0));
+        // `mov rdi, [rdi]` -> slot 0 from reg 7
+        assert!(is_slot0_load_from(&[0x48, 0x8b, 0x3f], 7));
+        // `mov rdx, [rax]` -> slot 0 from reg 0
+        assert!(is_slot0_load_from(&[0x48, 0x8b, 0x10], 0));
+        // `mov rax, [r12]` -> slot 0 from reg 12 (REX.B=1, SIB=0x24)
+        assert!(is_slot0_load_from(&[0x49, 0x8b, 0x04, 0x24], 12));
+        // `mov rax, [r13 + 0]` -> slot 0 from reg 13 (REX.B=1, mod=01, disp8=0)
+        assert!(is_slot0_load_from(&[0x49, 0x8b, 0x45, 0x00], 13));
+    }
+
+    #[test]
+    fn thunk_encoding_is_null_safe_and_compact() {
+        let rax_thunk = build_vise_tls_thunk(0, 2);
+        assert_eq!(
+            rax_thunk,
+            vec![
+                0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0, // mov rax, gs:[0x58]
+                0x48, 0x85, 0xC0, // test rax, rax
+                0x74, 0x07, // jz +7
+                0x48, 0x8D, 0x80, 0x10, 0, 0, 0, // lea rax, [rax + 0x10]
+                0xC3, // ret
+            ]
+        );
+        let r12_thunk = build_vise_tls_thunk(12, 1);
+        assert_eq!(
+            r12_thunk,
+            vec![
+                0x65, 0x4C, 0x8B, 0x24, 0x25, 0x58, 0, 0, 0, // mov r12, gs:[0x58]
+                0x4D, 0x85, 0xE4, // test r12, r12
+                0x74, 0x08, // jz +8
+                0x4D, 0x8D, 0xA4, 0x24, 0x08, 0, 0, 0, // lea r12, [r12 + 0x08]
+                0xC3, // ret
+            ]
+        );
     }
 }

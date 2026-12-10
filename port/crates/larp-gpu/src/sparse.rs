@@ -231,6 +231,8 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 /// Whether [`send`] has immediate work (`to_map` or `dead` non-empty):
 /// set under [`SPARSE`]'s lock by [`sync_pending_flags`], read without it.
 static PENDING_IMMEDIATE: AtomicBool = AtomicBool::new(false);
+static PENDING_MAPS: AtomicBool = AtomicBool::new(false);
+static PENDING_DEAD: AtomicBool = AtomicBool::new(false);
 
 /// Raw timestamp `at` of `idle.front()`, or `u64::MAX` when `idle` is empty.
 /// Read dynamically with [`idle_us`] inside [`fast_should_enter`] so a sudden
@@ -245,11 +247,15 @@ static NEXT_IDLE_DUE_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[inline]
 fn sync_pending_flags(r: &Registry) {
-    let imm = !r.to_map.is_empty() || !r.dead.is_empty();
+    let has_maps = !r.to_map.is_empty();
+    let has_dead = !r.dead.is_empty();
+    let imm = has_maps || has_dead;
     let front_at = r.idle.front().map_or(u64::MAX, |&(at, ..)| at);
     let due = if front_at == u64::MAX { u64::MAX } else { front_at.saturating_add(idle_us()) };
     NEXT_IDLE_AT_US.store(front_at, Ordering::Release);
     NEXT_IDLE_DUE_US.store(due, Ordering::Release);
+    PENDING_MAPS.store(has_maps, Ordering::Release);
+    PENDING_DEAD.store(has_dead, Ordering::Release);
     PENDING_IMMEDIATE.store(imm, Ordering::Release);
     PENDING.store(imm || front_at != u64::MAX, Ordering::Release);
 }
@@ -265,6 +271,18 @@ fn fast_should_enter(now_fn: impl FnOnce() -> u64) -> bool {
     }
     let due = front_at.saturating_add(idle_us());
     now_fn() >= due
+}
+
+/// Lock-free check whether any idle or dead sparse tile unmaps are due
+/// (called at the `present()` frame boundary so mid-frame submits never stall
+/// async compute on `SEND_TILES` unmaps).
+#[inline]
+pub(crate) fn has_unmaps_due() -> bool {
+    if PENDING_DEAD.load(Ordering::Acquire) {
+        return true;
+    }
+    let front_at = NEXT_IDLE_AT_US.load(Ordering::Acquire);
+    front_at != u64::MAX && crate::host::now_us() >= front_at.saturating_add(idle_us())
 }
 
 /// The device's tiled resources tier, asked once (-1: not yet).
@@ -636,10 +654,31 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
+/// Sends only immediate new tile mappings (`to_map`), skipping idle/dead unmaps
+/// so mid-frame submissions on `larp-submit` never trigger cross-queue
+/// `SEND_TILES` compute waits. Idle/dead unmaps run at frame boundary via
+/// [`send_unmaps`].
+pub(crate) fn send_maps(host: &crate::host::Host) {
+    if !PENDING_MAPS.load(Ordering::Acquire) {
+        return;
+    }
+    send_inner(host, true, false);
+}
+
+/// Sends due idle and dead tile unmaps (called at the `present()` frame boundary
+/// under `Host::submitted.lock()`).
+pub(crate) fn send_unmaps(host: &crate::host::Host) {
+    if !has_unmaps_due() {
+        return;
+    }
+    send_inner(host, false, true);
+}
+
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
+#[allow(dead_code)]
 pub(crate) fn send(host: &crate::host::Host) {
     if crate::perf_flags::opt_sparse_fast_pending() {
         if !fast_should_enter(crate::host::now_us) {
@@ -648,6 +687,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     } else if !PENDING.load(Ordering::Acquire) {
         return;
     }
+    send_inner(host, true, true);
+}
+
+fn send_inner(host: &crate::host::Host, do_maps: bool, do_unmaps: bool) {
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
@@ -657,56 +700,60 @@ pub(crate) fn send(host: &crate::host::Host) {
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
-        for (id, c) in std::mem::take(to_map) {
-            let Some(e) = buffers.get_mut(&id) else { continue };
-            let Some(k) = e.chunks.get_mut(&c) else { continue };
-            if k.mapped {
-                continue;
+        if do_maps {
+            for (id, c) in std::mem::take(to_map) {
+                let Some(e) = buffers.get_mut(&id) else { continue };
+                let Some(k) = e.chunks.get_mut(&c) else { continue };
+                if k.mapped {
+                    continue;
+                }
+                k.mapped = true;
+                geometry |= e.class == Class::Geometry;
+                let tiles = (e.chunk / TILE) as u32;
+                maps.push(Op {
+                    resource: e.resource.clone(),
+                    tile: c * tiles,
+                    tiles,
+                    heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
+                });
+                MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
+                MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
             }
-            k.mapped = true;
-            geometry |= e.class == Class::Geometry;
-            let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
-                resource: e.resource.clone(),
-                tile: c * tiles,
-                tiles,
-                heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
-            });
-            MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
-            MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        let idle_limit = idle_us();
-        while let Some(&(at, id, c)) = idle.front() {
-            if at + idle_limit > now {
-                break;
-            }
-            idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
-            }
-            let Some(k) = e.chunks.remove(&c) else { continue };
-            let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
-            back.push(k.tiles);
-            let class = e.class as usize;
-            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
-        }
-        for id in std::mem::take(dead) {
-            let Some(e) = buffers.remove(&id) else { continue };
-            let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
-            for (c, k) in e.chunks {
+        if do_unmaps {
+            let idle_limit = idle_us();
+            while let Some(&(at, id, c)) = idle.front() {
+                if at + idle_limit > now {
+                    break;
+                }
+                idle.pop_front();
+                let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
+                if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                    continue;
+                }
+                let Some(k) = e.chunks.remove(&c) else { continue };
+                let tiles = (e.chunk / TILE) as u32;
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
+                let class = e.class as usize;
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
                 HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             }
-            RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
-            BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
-            ended.push(e.resource);
+            for id in std::mem::take(dead) {
+                let Some(e) = buffers.remove(&id) else { continue };
+                let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+                for (c, k) in e.chunks {
+                    unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                    back.push(k.tiles);
+                    MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+                    UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+                    HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+                }
+                RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
+                BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
+                ended.push(e.resource);
+            }
         }
         sync_pending_flags(&r);
     }

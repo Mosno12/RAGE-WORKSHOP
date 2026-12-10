@@ -429,44 +429,115 @@ pub fn patch_ini_keys(existing: Option<&str>, updates: &[(&str, &str, &str)]) ->
     result
 }
 
-pub fn optiscaler_updates_for_mode<'a>(
+/// Normalizes raw `OptiScaler.ini` `ShortcutKey` values (`"auto"`, `"0x2d"`, decimal `"45"`, `"-1"`)
+/// into canonical uppercase hex (`"0x2D"`, default `"0x24"` Home, or `"-1"` disabled).
+pub fn normalize_shortcut_key(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        return "0x24".into(); // VK_HOME (no collision with VISE F4/Insert or FGShortcutKey End)
+    }
+    if t == "-1" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("disabled") {
+        return "-1".into();
+    }
+    if let Some(hex_part) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        if let Ok(val) = u32::from_str_radix(hex_part.trim(), 16) {
+            return format!("0x{val:02X}");
+        }
+    }
+    if let Ok(val) = t.parse::<u32>() {
+        return format!("0x{val:02X}");
+    }
+    "0x24".into()
+}
+
+pub fn detect_xefg_max_multiplier(xefg_ready: bool, xefg_version: Option<&str>) -> u8 {
+    if !xefg_ready {
+        return 0;
+    }
+    if let Some((maj, min, _)) = xefg_version.and_then(parse_version_triple) {
+        if maj == 1 && min <= 3 {
+            // Intel XeFG 1.3.x caps at 2x on NVIDIA GPUs
+            return 2;
+        }
+        return 4;
+    }
+    2
+}
+
+pub fn optiscaler_updates_for_mode_ext(
     mode: &str,
-    shortcut_key: &'a str,
-) -> Vec<(&'static str, &'static str, &'a str)> {
-    let key = if shortcut_key.trim().is_empty() {
-        "0x2D" // VK_INSERT
-    } else {
-        shortcut_key.trim()
-    };
+    shortcut_key: &str,
+    manual_input_polling: bool,
+) -> Vec<(&'static str, &'static str, String)> {
+    let key = normalize_shortcut_key(shortcut_key);
+    let polling_val = if manual_input_polling { "true" } else { "false" }.to_string();
 
-    let (enabled, fg_input, fg_output, xefg_interp, dx12_up) = match mode {
-        "dlss_xefg_3x" => ("true", "dlssg", "xefg", "2", "dlss"),
-        "dlss_xefg_4x" => ("true", "dlssg", "xefg", "3", "dlss"),
-        "dlss_fsrfg" => ("true", "dlssg", "fsrfg", "1", "dlss"),
-        "dlss_nukems" => ("true", "nukems", "nukems", "1", "dlss"),
-        "upscaler_only" | "off" => ("false", "nofg", "nofg", "1", "dlss"),
+    let (enabled, fg_input, fg_output, xefg_interp, dx12_up, hook_orig_nvngx) = match mode {
+        "dlss_sl_mfg_3x" => ("false", "nofg", "nofg", "1", "dlss", "true"),
+        "dlss_xefg_3x" => ("true", "dlssg", "xefg", "2", "dlss", "false"),
+        "dlss_xefg_4x" => ("true", "dlssg", "xefg", "3", "dlss", "false"),
+        "dlss_fsrfg" => ("true", "dlssg", "fsrfg", "1", "dlss", "false"),
+        "dlss_nukems" => ("true", "nukems", "nukems", "1", "dlss", "false"),
+        "upscaler_only" | "off" => ("false", "nofg", "nofg", "1", "dlss", "false"),
         // Default recommended: DLSS via Streamline + Intel XeFG 2x (zero UI/edge artifacts)
-        _ => ("true", "dlssg", "xefg", "1", "dlss"),
+        _ => ("true", "dlssg", "xefg", "1", "dlss", "false"),
     };
 
-    vec![
-        ("Upscalers", "Dx12Upscaler", dx12_up),
-        ("FrameGen", "Enabled", enabled),
-        ("FrameGen", "FGInput", fg_input),
-        ("FrameGen", "FGOutput", fg_output),
-        ("FrameGen", "DisableHudless", "false"),
-        ("FrameGen", "PreserveSwapChain", "true"),
-        ("XeFG", "InterpolationCount", xefg_interp),
-        ("XeFG", "DepthInverted", "true"),
-        ("XeFG", "ForceBorderless", "true"),
-        ("Menu", "OverlayMenu", "true"),
-        ("Menu", "ShortcutKey", key),
-        ("Menu", "DisableSplash", "false"),
-        ("Spoofing", "StreamlineSpoofing", "true"),
-        ("InitFlags", "AutoExposure", "true"),
-        ("InitFlags", "HDR", "true"),
-        ("InitFlags", "DepthInverted", "true"),
-    ]
+    let mut updates: Vec<(&'static str, &'static str, String)> = vec![
+        ("Upscalers", "Dx12Upscaler", dx12_up.into()),
+        ("FrameGen", "Enabled", enabled.into()),
+        ("FrameGen", "FGInput", fg_input.into()),
+        ("FrameGen", "FGOutput", fg_output.into()),
+        ("FrameGen", "DisableHudless", "false".into()),
+        ("FrameGen", "PreserveSwapChain", "true".into()),
+        ("Hooks", "HookOriginalNvngxOnly", hook_orig_nvngx.into()),
+        ("XeFG", "InterpolationCount", xefg_interp.into()),
+        ("XeFG", "DepthInverted", "true".into()),
+        ("XeFG", "ForceBorderless", "true".into()),
+        ("Menu", "OverlayMenu", "true".into()),
+        ("Menu", "ShortcutKey", key.clone()),
+        ("Menu", "DisableSplash", "false".into()),
+        ("Hotfix", "ManualInputPolling", polling_val),
+        ("Spoofing", "StreamlineSpoofing", "true".into()),
+        ("InitFlags", "AutoExposure", "true".into()),
+        ("InitFlags", "HDR", "true".into()),
+        ("InitFlags", "DepthInverted", "true".into()),
+    ];
+    if key == "0x23" {
+        // Avoid collision with OptiScaler's default FGShortcutKey=0x23 (End)
+        updates.push(("Menu", "FGShortcutKey", "-1".into()));
+    }
+    updates
+}
+
+pub fn optiscaler_shortcut_only_updates(
+    shortcut_key: &str,
+    manual_input_polling: bool,
+) -> Vec<(&'static str, &'static str, String)> {
+    let key = normalize_shortcut_key(shortcut_key);
+    let mut updates = vec![
+        ("Menu", "ShortcutKey", key.clone()),
+        (
+            "Hotfix",
+            "ManualInputPolling",
+            if manual_input_polling { "true" } else { "false" }.into(),
+        ),
+    ];
+    if key == "0x23" {
+        updates.push(("Menu", "FGShortcutKey", "-1".into()));
+    }
+    updates
+}
+
+fn apply_owned_ini_updates(
+    existing: Option<&str>,
+    updates: &[(&'static str, &'static str, String)],
+) -> String {
+    let refs: Vec<(&str, &str, &str)> = updates
+        .iter()
+        .map(|(s, k, v)| (*s, *k, v.as_str()))
+        .collect();
+    patch_ini_keys(existing, &refs)
 }
 
 pub fn scan_downloads_for_archives() -> Vec<DetectedDownloadArchive> {
@@ -558,6 +629,8 @@ pub fn get_upscaler_stack_status(cfg: &LauncherConfig) -> UpscalerStackStatus {
             dx12_upscaler: None,
             xefg_interpolation: None,
             shortcut_key: None,
+            manual_input_polling: None,
+            xefg_max_multiplier: 0,
             streamline_dir: String::new(),
             streamline_ready: false,
             streamline_dll_count: 0,
@@ -647,6 +720,25 @@ pub fn get_upscaler_stack_status(cfg: &LauncherConfig) -> UpscalerStackStatus {
                 && is_optiscaler_update_available(opti_tag.as_deref(), opti_ver.as_deref(), lat)
         });
 
+    let xefg_ready = xefg_dll.is_file() && xell_dll.is_file();
+    let xefg_ver = read_pe_file_version(&xefg_dll)
+        .or_else(|| xefg_dll.is_file().then(|| "present".into()));
+    let xefg_max_multiplier = detect_xefg_max_multiplier(xefg_ready, xefg_ver.as_deref());
+
+    let manual_input_polling = ini_raw
+        .as_deref()
+        .and_then(|s| parse_ini_key(s, "Hotfix", "ManualInputPolling"))
+        .and_then(|v| {
+            let l = v.to_ascii_lowercase();
+            if l == "true" || l == "1" {
+                Some(true)
+            } else if l == "false" || l == "0" {
+                Some(false)
+            } else {
+                None
+            }
+        });
+
     UpscalerStackStatus {
         bin_dir: bin_dir.to_string_lossy().to_string(),
         optiscaler_installed: opti_detected.is_some(),
@@ -671,7 +763,10 @@ pub fn get_upscaler_stack_status(cfg: &LauncherConfig) -> UpscalerStackStatus {
             .and_then(|s| parse_ini_key(s, "XeFG", "InterpolationCount")),
         shortcut_key: ini_raw
             .as_deref()
-            .and_then(|s| parse_ini_key(s, "Menu", "ShortcutKey")),
+            .and_then(|s| parse_ini_key(s, "Menu", "ShortcutKey"))
+            .map(|k| normalize_shortcut_key(&k)),
+        manual_input_polling,
+        xefg_max_multiplier,
         streamline_dir: sl_dir.to_string_lossy().to_string(),
         streamline_ready: sl_interposer.is_some()
             && sl_dlss_g.is_some()
@@ -681,9 +776,8 @@ pub fn get_upscaler_stack_status(cfg: &LauncherConfig) -> UpscalerStackStatus {
         dlss_version: pick_ver("nvngx_dlss.dll"),
         dlssg_version: pick_ver("nvngx_dlssg.dll"),
         dlssd_version: pick_ver("nvngx_dlssd.dll"),
-        xefg_ready: xefg_dll.is_file() && xell_dll.is_file(),
-        xefg_version: read_pe_file_version(&xefg_dll)
-            .or_else(|| xefg_dll.is_file().then(|| "present".into())),
+        xefg_ready,
+        xefg_version: xefg_ver,
         xess_version: read_pe_file_version(&xess_dll)
             .or_else(|| xess_dll.is_file().then(|| "present".into())),
         fakenvapi_present: fakenvapi_dll.is_file(),
@@ -1056,8 +1150,9 @@ pub fn install_optiscaler_from_extracted(
     } else {
         fs::read_to_string(src_dir.join("OptiScaler.ini")).ok()
     };
-    let updates = optiscaler_updates_for_mode(mode, shortcut_key);
-    let patched_ini = patch_ini_keys(template_ini.as_deref(), &updates);
+    let norm_key = normalize_shortcut_key(shortcut_key);
+    let updates = optiscaler_updates_for_mode_ext(mode, &norm_key, true);
+    let patched_ini = apply_owned_ini_updates(template_ini.as_deref(), &updates);
     fs::write(&ini_dst, patched_ini)
         .map_err(|e| format!("Не удалось записать OptiScaler.ini: {e}"))?;
     installed_files.push("OptiScaler.ini".to_string());
@@ -1068,7 +1163,7 @@ pub fn install_optiscaler_from_extracted(
         release_tag: version_tag.to_string(),
         proxy_file: "dxgi.dll".to_string(),
         mode: mode.to_string(),
-        shortcut_key: shortcut_key.to_string(),
+        shortcut_key: norm_key,
         installed_files,
     };
     if let Ok(json) = serde_json::to_string_pretty(&marker) {
@@ -1272,8 +1367,13 @@ pub fn configure_optiscaler(
         .ok_or_else(|| "Не задан исполняемый файл активного порта.".to_string())?;
     let ini_path = bin_dir.join("OptiScaler.ini");
     let existing = fs::read_to_string(&ini_path).ok();
-    let updates = optiscaler_updates_for_mode(mode, shortcut_key);
-    let patched = patch_ini_keys(existing.as_deref(), &updates);
+    let norm_key = normalize_shortcut_key(shortcut_key);
+    let updates = optiscaler_updates_for_mode_ext(
+        mode,
+        &norm_key,
+        cfg.launch_options.optiscaler_manual_input_polling,
+    );
+    let patched = apply_owned_ini_updates(existing.as_deref(), &updates);
     fs::write(&ini_path, patched)
         .map_err(|e| format!("Не удалось обновить OptiScaler.ini: {e}"))?;
 
@@ -1283,7 +1383,7 @@ pub fn configure_optiscaler(
             release_tag: prev_m.release_tag,
             proxy_file: proxy.to_string(),
             mode: mode.to_string(),
-            shortcut_key: shortcut_key.to_string(),
+            shortcut_key: norm_key,
             installed_files: prev_m.installed_files,
         };
         if let Ok(json) = serde_json::to_string_pretty(&marker) {
@@ -1291,6 +1391,50 @@ pub fn configure_optiscaler(
         }
     }
 
+    Ok(get_upscaler_stack_status(cfg))
+}
+
+/// Patches ONLY `[Menu] ShortcutKey` (plus `FGShortcutKey=-1` if End `0x23` is chosen)
+/// and `[Hotfix] ManualInputPolling` in `OptiScaler.ini`, NEVER clobbering `[FrameGen]` or `[XeFG]`.
+pub fn set_optiscaler_shortcut_in_dir(
+    bin_dir: &Path,
+    shortcut_key: &str,
+    manual_input_polling: bool,
+) -> Result<(), String> {
+    let ini_path = bin_dir.join("OptiScaler.ini");
+    let existing = fs::read_to_string(&ini_path).ok();
+    let norm_key = normalize_shortcut_key(shortcut_key);
+    let updates = optiscaler_shortcut_only_updates(&norm_key, manual_input_polling);
+    let patched = apply_owned_ini_updates(existing.as_deref(), &updates);
+    fs::write(&ini_path, patched)
+        .map_err(|e| format!("Не удалось обновить клавишу в OptiScaler.ini: {e}"))?;
+
+    if let Some((proxy, ver, _, prev_m)) = detect_optiscaler_proxy(bin_dir) {
+        let marker = OptiScalerMarker {
+            version: ver.unwrap_or_else(|| "installed".into()),
+            release_tag: prev_m.release_tag,
+            proxy_file: proxy.to_string(),
+            mode: prev_m.mode,
+            shortcut_key: norm_key,
+            installed_files: prev_m.installed_files,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&marker) {
+            let _ = fs::write(bin_dir.join(OPTISCALER_MARKER_FILE), json);
+        }
+    }
+    Ok(())
+}
+
+pub fn set_optiscaler_shortcut(
+    cfg: &LauncherConfig,
+    shortcut_key: &str,
+    manual_input_polling: bool,
+) -> Result<UpscalerStackStatus, String> {
+    if let Some(bin_dir) = active_bin_dir(cfg) {
+        if detect_optiscaler_proxy(&bin_dir).is_some() || bin_dir.join("OptiScaler.ini").is_file() {
+            set_optiscaler_shortcut_in_dir(&bin_dir, shortcut_key, manual_input_polling)?;
+        }
+    }
     Ok(get_upscaler_stack_status(cfg))
 }
 
@@ -1334,29 +1478,37 @@ pub fn uninstall_optiscaler(cfg: &LauncherConfig) -> Result<UpscalerStackStatus,
 }
 
 /// Ensures `OptiScaler.ini` matches `LaunchOptions` right before launch when OptiScaler is present.
-pub fn sync_optiscaler_before_launch(bin_dir: &Path, optiscaler_mode: &str, frame_gen: &str) {
+/// Always syncs `ShortcutKey` + `ManualInputPolling` (even when `optiscaler_mode == "auto"`).
+pub fn sync_optiscaler_before_launch(bin_dir: &Path, opts: &LaunchOptions) {
     if is_optiscaler_dxgi_present(bin_dir).is_none() {
         return;
     }
-    let mode_trimmed = optiscaler_mode.trim();
+    let ini_path = bin_dir.join("OptiScaler.ini");
+    let existing = fs::read_to_string(&ini_path).ok();
+    let norm_key = normalize_shortcut_key(&opts.optiscaler_shortcut_key);
+    let mode_trimmed = opts.optiscaler_mode.trim();
+
     if mode_trimmed.eq_ignore_ascii_case("auto") || mode_trimmed.is_empty() {
+        let updates =
+            optiscaler_shortcut_only_updates(&norm_key, opts.optiscaler_manual_input_polling);
+        let patched = apply_owned_ini_updates(existing.as_deref(), &updates);
+        let _ = fs::write(&ini_path, patched);
         return;
     }
-    let effective_mode = if mode_trimmed == "dlss_xefg_2x" && frame_gen == "3x" {
+
+    let effective_mode = if mode_trimmed == "dlss_xefg_2x" && opts.frame_gen == "3x" {
         "dlss_xefg_3x"
-    } else if mode_trimmed == "dlss_xefg_2x" && frame_gen == "4x" {
+    } else if mode_trimmed == "dlss_xefg_2x" && opts.frame_gen == "4x" {
         "dlss_xefg_4x"
     } else {
         mode_trimmed
     };
-    let ini_path = bin_dir.join("OptiScaler.ini");
-    let existing = fs::read_to_string(&ini_path).ok();
-    let existing_key = existing
-        .as_deref()
-        .and_then(|s| parse_ini_key(s, "Menu", "ShortcutKey"))
-        .unwrap_or_else(|| "0x2D".into());
-    let updates = optiscaler_updates_for_mode(effective_mode, &existing_key);
-    let patched = patch_ini_keys(existing.as_deref(), &updates);
+    let updates = optiscaler_updates_for_mode_ext(
+        effective_mode,
+        &norm_key,
+        opts.optiscaler_manual_input_polling,
+    );
+    let patched = apply_owned_ini_updates(existing.as_deref(), &updates);
     let _ = fs::write(&ini_path, patched);
 }
 
@@ -1368,13 +1520,63 @@ mod tests {
     #[test]
     fn patch_ini_updates_existing_and_adds_missing_sections() {
         let sample = "[Upscalers]\r\nDx12Upscaler=auto\r\n\r\n[FrameGen]\r\nEnabled=auto\r\nFGInput=auto\r\n";
-        let out = patch_ini_keys(Some(sample), &optiscaler_updates_for_mode("dlss_xefg_2x", "0x2D"));
+        let updates = optiscaler_updates_for_mode_ext("dlss_xefg_2x", "0x2d", true);
+        let out = apply_owned_ini_updates(Some(sample), &updates);
         assert_eq!(parse_ini_key(&out, "Upscalers", "Dx12Upscaler").as_deref(), Some("dlss"));
         assert_eq!(parse_ini_key(&out, "FrameGen", "Enabled").as_deref(), Some("true"));
         assert_eq!(parse_ini_key(&out, "FrameGen", "FGInput").as_deref(), Some("dlssg"));
         assert_eq!(parse_ini_key(&out, "FrameGen", "FGOutput").as_deref(), Some("xefg"));
         assert_eq!(parse_ini_key(&out, "XeFG", "InterpolationCount").as_deref(), Some("1"));
         assert_eq!(parse_ini_key(&out, "Menu", "ShortcutKey").as_deref(), Some("0x2D"));
+        assert_eq!(parse_ini_key(&out, "Hotfix", "ManualInputPolling").as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn shortcut_only_patch_preserves_framegen_and_handles_end_key_and_mfg3x() {
+        assert_eq!(normalize_shortcut_key("auto"), "0x24");
+        assert_eq!(normalize_shortcut_key("0x2d"), "0x2D");
+        assert_eq!(normalize_shortcut_key("45"), "0x2D");
+        assert_eq!(normalize_shortcut_key("-1"), "-1");
+        assert_eq!(detect_xefg_max_multiplier(true, Some("1.3.1")), 2);
+        assert_eq!(detect_xefg_max_multiplier(true, Some("2.0.0")), 4);
+        assert_eq!(detect_xefg_max_multiplier(false, None), 0);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("dxgi.dll"), b"MZ...OptiScaler...").unwrap();
+        let ini_path = bin.join("OptiScaler.ini");
+        fs::write(
+            &ini_path,
+            "[FrameGen]\r\nEnabled=true\r\nFGInput=dlssg\r\nFGOutput=xefg\r\n[XeFG]\r\nInterpolationCount=2\r\n[Menu]\r\nShortcutKey=auto\r\n",
+        )
+        .unwrap();
+
+        // Changing shortcut to End (0x23) patches ONLY Menu + Hotfix and sets FGShortcutKey=-1 without touching [FrameGen] / [XeFG]
+        set_optiscaler_shortcut_in_dir(&bin, "0x23", true).unwrap();
+        let after = fs::read_to_string(&ini_path).unwrap();
+        assert_eq!(parse_ini_key(&after, "Menu", "ShortcutKey").as_deref(), Some("0x23"));
+        assert_eq!(parse_ini_key(&after, "Menu", "FGShortcutKey").as_deref(), Some("-1"));
+        assert_eq!(parse_ini_key(&after, "Hotfix", "ManualInputPolling").as_deref(), Some("true"));
+        assert_eq!(parse_ini_key(&after, "FrameGen", "FGOutput").as_deref(), Some("xefg"));
+        assert_eq!(parse_ini_key(&after, "XeFG", "InterpolationCount").as_deref(), Some("2"));
+
+        // Mode `dlss_sl_mfg_3x` disables OptiScaler FG and enables HookOriginalNvngxOnly=true
+        let mut opts = crate::config::builtin_presets()
+            .into_iter()
+            .find(|p| p.id == "OptiStreamlineMFG3x")
+            .unwrap()
+            .options;
+        opts.optiscaler_shortcut_key = "0x24".into();
+        sync_optiscaler_before_launch(&bin, &opts);
+        let mfg_ini = fs::read_to_string(&ini_path).unwrap();
+        assert_eq!(parse_ini_key(&mfg_ini, "Upscalers", "Dx12Upscaler").as_deref(), Some("dlss"));
+        assert_eq!(parse_ini_key(&mfg_ini, "FrameGen", "Enabled").as_deref(), Some("false"));
+        assert_eq!(parse_ini_key(&mfg_ini, "FrameGen", "FGInput").as_deref(), Some("nofg"));
+        assert_eq!(parse_ini_key(&mfg_ini, "FrameGen", "FGOutput").as_deref(), Some("nofg"));
+        assert_eq!(parse_ini_key(&mfg_ini, "Hooks", "HookOriginalNvngxOnly").as_deref(), Some("true"));
+        assert_eq!(parse_ini_key(&mfg_ini, "Menu", "ShortcutKey").as_deref(), Some("0x24"));
+        assert_eq!(parse_ini_key(&mfg_ini, "Hotfix", "ManualInputPolling").as_deref(), Some("true"));
     }
 
     #[test]

@@ -270,11 +270,13 @@ thread_local! {
 
 #[inline]
 fn host_sleep(ms: u32) {
-    if (1..=15).contains(&ms)
-        && hires_sleep_enabled()
-        && HIRES_TIMER.try_with(|t| t.sleep_ms(ms)).unwrap_or(false)
-    {
-        return;
+    if (1..=15).contains(&ms) {
+        if hires_sleep_enabled() && HIRES_TIMER.try_with(|t| t.sleep_ms(ms)).unwrap_or(false) {
+            return;
+        }
+        // Fallback when `HiResTimer` is disabled or unavailable: ensure 1 ms timer
+        // resolution (`timeBeginPeriod(1)`) so short waits do not overshoot to 15.6 ms.
+        runtime::use_console_timers();
     }
     // SAFETY: plain wait.
     unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };

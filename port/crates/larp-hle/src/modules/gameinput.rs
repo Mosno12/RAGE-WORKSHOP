@@ -59,16 +59,72 @@ pub fn stop_playstation_rumble() -> bool {
     }
 }
 
+/// Dynamically loaded `xinput1_4.dll` entry points so non-game CLI subcommands
+/// (`pack-cache`, `zip-logs`, `config`, `nv-profile`) never statically import
+/// `xinput1_4.dll` or trigger an `xinput1_4.dll` mod proxy (e.g. VISE) at process start.
+#[cfg(windows)]
+mod xinput_dyn {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XINPUT_VIBRATION};
+
+    type GetStateFn = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+    type SetStateFn = unsafe extern "system" fn(u32, *const XINPUT_VIBRATION) -> u32;
+
+    struct Api {
+        get_state: Option<GetStateFn>,
+        set_state: Option<SetStateFn>,
+    }
+
+    fn api() -> &'static Api {
+        static API: OnceLock<Api> = OnceLock::new();
+        API.get_or_init(|| {
+            const DLL: [u16; 14] = [
+                b'x' as u16, b'i' as u16, b'n' as u16, b'p' as u16, b'u' as u16, b't' as u16,
+                b'1' as u16, b'_' as u16, b'4' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
+                b'l' as u16, 0,
+            ];
+            // SAFETY: NUL-terminated UTF-16 DLL name.
+            let module = unsafe { LoadLibraryW(DLL.as_ptr()) };
+            if module.is_null() {
+                return Api { get_state: None, set_state: None };
+            }
+            // SAFETY: valid module handle and NUL-terminated ASCII symbol names.
+            unsafe {
+                let get_state = GetProcAddress(module, c"XInputGetState".as_ptr().cast())
+                    .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, GetStateFn>(p));
+                let set_state = GetProcAddress(module, c"XInputSetState".as_ptr().cast())
+                    .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, SetStateFn>(p));
+                Api { get_state, set_state }
+            }
+        })
+    }
+
+    pub(super) unsafe fn get_state(slot: u32, state: *mut XINPUT_STATE) -> u32 {
+        match api().get_state {
+            Some(f) => unsafe { f(slot, state) },
+            None => 1167, // ERROR_DEVICE_NOT_CONNECTED
+        }
+    }
+
+    pub(super) unsafe fn set_state(slot: u32, vibration: *const XINPUT_VIBRATION) -> u32 {
+        match api().set_state {
+            Some(f) => unsafe { f(slot, vibration) },
+            None => 1167, // ERROR_DEVICE_NOT_CONNECTED
+        }
+    }
+}
+
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
 /// an empty slot can take up to ~67 ms to answer.
 #[cfg(windows)]
 pub fn xinput_pad_present() -> bool {
-    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    use windows_sys::Win32::UI::Input::XboxController::XINPUT_STATE;
     (0..4u32).any(|slot| {
         let mut state = XINPUT_STATE::default();
         // SAFETY: room for the state.
-        unsafe { XInputGetState(slot, &mut state) == 0 }
+        unsafe { xinput_dyn::get_state(slot, &mut state) == 0 }
     })
 }
 
@@ -1708,8 +1764,7 @@ mod host {
         XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
         XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
         XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
-        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
-        XInputSetState,
+        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
@@ -1735,7 +1790,7 @@ mod host {
             let mut state = XINPUT_STATE::default();
             let asked = Instant::now();
             // SAFETY: room for the state.
-            let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
+            let found = unsafe { super::xinput_dyn::get_state(slot as u32, &mut state) } == 0;
             stats::get_state(asked.elapsed(), false);
             connected.store(found, Ordering::Relaxed);
         }
@@ -1822,7 +1877,7 @@ mod host {
                 let mut state = XINPUT_STATE::default();
                 let asked = Instant::now();
                 // SAFETY: room for the state.
-                let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+                let failed = unsafe { super::xinput_dyn::get_state(slot as u32, &mut state) } != 0;
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
                     ps_slot(slot, u64::MAX);
@@ -1866,7 +1921,7 @@ mod host {
                 };
                 let asked = Instant::now();
                 // SAFETY: a valid vibration; an empty slot just fails.
-                unsafe { XInputSetState(slot as u32, &speeds) };
+                unsafe { super::xinput_dyn::set_state(slot as u32, &speeds) };
                 stats::set_state(asked.elapsed());
             })
         }
@@ -1882,7 +1937,7 @@ mod host {
         for (slot, connected) in CONNECTED.iter().enumerate() {
             if connected.swap(false, Ordering::AcqRel) {
                 // SAFETY: plain struct; an empty slot just fails.
-                unsafe { XInputSetState(slot as u32, &zero) };
+                unsafe { super::xinput_dyn::set_state(slot as u32, &zero) };
             }
         }
     }

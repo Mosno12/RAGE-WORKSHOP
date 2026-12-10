@@ -55,6 +55,8 @@ pub struct PortProfile {
     pub github_repo: String,
     pub channel: String, // "main" | "release-candidate" | "nightly"
     pub installed_version: String,
+    #[serde(default)]
+    pub pinned_version: Option<String>,
     pub extra_args: String,
     pub is_builtin: bool,
 }
@@ -81,6 +83,10 @@ fn default_optiscaler_mode() -> String {
 
 fn default_shader_compile_mode() -> String {
     "precompile_all".into()
+}
+
+fn default_optiscaler_shortcut_key() -> String {
+    "0x24".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,9 +134,15 @@ pub struct LaunchOptions {
     #[serde(default)]
     pub dev_log: bool,
     #[serde(default = "default_optiscaler_mode")]
-    pub optiscaler_mode: String, // "auto" | "off" | "dlss_xefg_2x" | "dlss_xefg_3x" | "dlss_fsrfg" | "dlss_nukems"
+    pub optiscaler_mode: String, // "auto" | "off" | "dlss_xefg_2x" | "dlss_xefg_3x" | "dlss_sl_mfg_3x" | "dlss_fsrfg" | "dlss_nukems" | "upscaler_only"
     #[serde(default = "default_shader_compile_mode")]
     pub shader_compile_mode: String, // "precompile_all" | "on_the_fly"
+    #[serde(default = "default_optiscaler_shortcut_key")]
+    pub optiscaler_shortcut_key: String, // canonical VK hex e.g. "0x24" (Home)
+    #[serde(default = "default_true")]
+    pub optiscaler_manual_input_polling: bool,
+    #[serde(default = "default_true")]
+    pub auto_apply_graphics_profile: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,9 +302,18 @@ pub struct SettingsIniDoc {
     pub path: String,
     pub exists: bool,
     pub backup_exists: bool,
+    #[serde(default)]
+    pub original_backup_exists: bool,
     pub modified_at: Option<String>,
     pub size_bytes: u64,
     pub entries: Vec<IniEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedGraphicsDoc {
+    pub xml: SettingsXmlDoc,
+    pub ini: SettingsIniDoc,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -462,6 +483,10 @@ pub struct TaskProgressEvent {
 #[serde(rename_all = "camelCase")]
 pub struct ViseStatus {
     pub installed: bool,
+    #[serde(default)]
+    pub integrity_ok: bool,
+    #[serde(default)]
+    pub missing_files: Vec<String>,
     pub runner_dir: String,
     pub installed_version: Option<String>,
     pub latest_version: Option<String>,
@@ -545,6 +570,10 @@ pub struct UpscalerStackStatus {
     pub dx12_upscaler: Option<String>,
     pub xefg_interpolation: Option<String>,
     pub shortcut_key: Option<String>,
+    #[serde(default)]
+    pub manual_input_polling: Option<bool>,
+    #[serde(default)]
+    pub xefg_max_multiplier: u8,
     pub streamline_dir: String,
     pub streamline_ready: bool,
     pub streamline_dll_count: usize,

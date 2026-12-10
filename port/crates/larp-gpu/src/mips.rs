@@ -3251,6 +3251,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    if crate::perf_flags::opt_tex_workers()
+        && let Some(ref h) = hosted
+    {
+        let _ = h.texture(crate::texevents::Maker::Thread);
+    }
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]

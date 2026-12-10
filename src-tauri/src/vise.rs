@@ -28,10 +28,43 @@ const VISE_CONFLICT_FILES: &[&str] = &[
     "scripts/reminder.luau",
 ];
 
+/// Required VISE files that must all exist for a healthy trainer installation.
+pub const VISE_REQUIRED_FILES: &[&str] = &[
+    "xinput1_4.dll",
+    "vise_core.dll",
+    "profiles/1.0.2.1.json",
+    "profiles/natives.1.0.2.1.json",
+    "plugins/vise-menu.asi",
+    "vise.ini",
+];
+
+/// Verifies VISE installation & integrity inside `runner_dir`.
+/// Returns `(installed, integrity_ok, missing_files)`.
+pub fn check_vise_integrity(runner_dir: &Path) -> (bool, bool, Vec<String>) {
+    let has_core = runner_dir.join("vise_core.dll").is_file();
+    let has_menu = runner_dir.join("plugins/vise-menu.asi").is_file();
+    let has_marker = runner_dir.join(VISE_MARKER_FILE).is_file();
+    let has_xinput_bak = runner_dir.join("xinput1_4.dll").is_file()
+        && runner_dir.join("xinput1_4.dll.bak").is_file();
+    let installed = has_core || has_menu || has_marker || has_xinput_bak;
+
+    if !installed {
+        return (false, false, Vec::new());
+    }
+
+    let missing_files: Vec<String> = VISE_REQUIRED_FILES
+        .iter()
+        .filter(|rel| !runner_dir.join(rel).is_file())
+        .map(|s| (*s).to_string())
+        .collect();
+    let integrity_ok = missing_files.is_empty();
+    (true, integrity_ok, missing_files)
+}
+
 /// Disables conflicting or demo bundled VISE components inside `runner_dir`
-/// by renaming them to `.disabled` (non-destructive and reversible), and
-/// disables `enable_luau_watch` in `vise.ini` so VISE does not poll the disk
-/// every frame during gameplay.
+/// by renaming them to `.disabled` (non-destructive and reversible).
+/// Keeps `enable_luau_watch = true` and `enable_overlay = true` intact (and restores
+/// them if an older launcher version previously forced them to `false`).
 pub fn sanitize_vise_conflicts(runner_dir: &Path) -> Vec<String> {
     let mut disabled = Vec::new();
     for rel in VISE_CONFLICT_FILES {
@@ -54,6 +87,8 @@ pub fn sanitize_vise_conflicts(runner_dir: &Path) -> Vec<String> {
         }
     }
 
+    // Ensure `enable_luau_watch = true` and `enable_overlay = true` in `vise.ini`
+    // (heals installs where an older launcher previously set `enable_luau_watch = false`).
     let vise_ini = runner_dir.join("vise.ini");
     if let Ok(content) = fs::read_to_string(&vise_ini) {
         let mut changed = false;
@@ -61,10 +96,19 @@ pub fn sanitize_vise_conflicts(runner_dir: &Path) -> Vec<String> {
         for line in content.lines() {
             let trimmed = line.trim();
             if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("enable_luau_watch")
-                    && v.trim().eq_ignore_ascii_case("true")
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("enable_luau_watch")
+                    && val.eq_ignore_ascii_case("false")
                 {
-                    out_lines.push("enable_luau_watch = false".to_string());
+                    out_lines.push("enable_luau_watch = true".to_string());
+                    changed = true;
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("enable_overlay")
+                    && val.eq_ignore_ascii_case("false")
+                {
+                    out_lines.push("enable_overlay = true".to_string());
                     changed = true;
                     continue;
                 }
@@ -77,9 +121,7 @@ pub fn sanitize_vise_conflicts(runner_dir: &Path) -> Vec<String> {
             if content.ends_with('\n') {
                 next.push_str(newline);
             }
-            if fs::write(&vise_ini, next).is_ok() {
-                disabled.push("vise.ini (enable_luau_watch=false)".into());
-            }
+            let _ = fs::write(&vise_ini, next);
         }
     }
 
@@ -219,23 +261,31 @@ async fn fetch_latest_vise_release() -> Option<(String, String, String, Option<S
 
 pub async fn get_vise_status(cfg: &LauncherConfig) -> ViseStatus {
     let runner_dir = active_runner_dir(cfg);
-    let (installed, installed_version, has_log, has_backup_xinput, runner_dir_str) =
-        if let Some(ref dir) = runner_dir {
-            let has_core = dir.join("vise_core.dll").is_file();
-            let has_proxy = dir.join("xinput1_4.dll").is_file();
-            let marker = fs::read_to_string(dir.join(VISE_MARKER_FILE))
-                .ok()
-                .and_then(|s| serde_json::from_str::<ViseInstallMarker>(&s).ok());
-            (
-                has_core && has_proxy,
-                marker.map(|m| m.version),
-                dir.join("vise.log").is_file(),
-                dir.join("xinput1_4.dll.bak").is_file(),
-                dir.to_string_lossy().to_string(),
-            )
-        } else {
-            (false, None, false, false, String::new())
-        };
+    let (
+        installed,
+        integrity_ok,
+        missing_files,
+        installed_version,
+        has_log,
+        has_backup_xinput,
+        runner_dir_str,
+    ) = if let Some(ref dir) = runner_dir {
+        let (inst, ok, missing) = check_vise_integrity(dir);
+        let marker = fs::read_to_string(dir.join(VISE_MARKER_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str::<ViseInstallMarker>(&s).ok());
+        (
+            inst,
+            ok,
+            missing,
+            marker.map(|m| m.version),
+            dir.join("vise.log").is_file(),
+            dir.join("xinput1_4.dll.bak").is_file(),
+            dir.to_string_lossy().to_string(),
+        )
+    } else {
+        (false, false, Vec::new(), None, false, false, String::new())
+    };
 
     let latest = fetch_latest_vise_release().await;
     let (latest_version, latest_asset_name, latest_asset_url, latest_sha_url) = match latest {
@@ -245,6 +295,8 @@ pub async fn get_vise_status(cfg: &LauncherConfig) -> ViseStatus {
 
     ViseStatus {
         installed,
+        integrity_ok,
+        missing_files,
         runner_dir: runner_dir_str,
         installed_version,
         latest_version,
@@ -497,6 +549,26 @@ pub fn extract_vise_bundle(
 pub fn uninstall_vise(cfg: &LauncherConfig) -> Result<(), String> {
     let runner_dir = active_runner_dir(cfg)
         .ok_or_else(|| "Active port executable directory is not configured.".to_string())?;
+
+    // Guard against half-deleted DLLs when game/port is still running and locking xinput1_4.dll / vise_core.dll.
+    let running = crate::github::find_running_processes_in_dir(&runner_dir);
+    if !running.is_empty() {
+        return Err(crate::github::format_port_running_error(&runner_dir, &running));
+    }
+
+    // Delete core DLLs first and propagate errors so we never delete profiles/ while leaving locked DLLs behind!
+    for core_dll in ["xinput1_4.dll", "vise_core.dll", "plugins/vise-menu.asi"] {
+        let p = runner_dir.join(core_dll);
+        if p.is_file() {
+            fs::remove_file(&p).map_err(|e| {
+                format!(
+                    "Не удалось удалить {} (закройте GTA 6 перед удалением VISE): {e}",
+                    p.display()
+                )
+            })?;
+        }
+    }
+
     let marker_path = runner_dir.join(VISE_MARKER_FILE);
     if let Ok(txt) = fs::read_to_string(&marker_path) {
         if let Ok(marker) = serde_json::from_str::<ViseInstallMarker>(&txt) {
@@ -504,30 +576,35 @@ pub fn uninstall_vise(cfg: &LauncherConfig) -> Result<(), String> {
                 if let Some(clean) = sanitize_rel(rel) {
                     let target = runner_dir.join(&clean);
                     if target.is_file() {
-                        let _ = fs::remove_file(&target);
+                        fs::remove_file(&target).map_err(|e| {
+                            format!("Не удалось удалить {}: {e}", target.display())
+                        })?;
                     }
                     let disabled_variant = runner_dir.join(format!("{rel}.disabled"));
                     if disabled_variant.is_file() {
-                        let _ = fs::remove_file(&disabled_variant);
+                        fs::remove_file(&disabled_variant).map_err(|e| {
+                            format!("Не удалось удалить {}: {e}", disabled_variant.display())
+                        })?;
                     }
                 }
             }
         }
-        let _ = fs::remove_file(&marker_path);
+        if marker_path.is_file() {
+            fs::remove_file(&marker_path)
+                .map_err(|e| format!("Не удалось удалить маркер VISE: {e}"))?;
+        }
     }
 
-    for core_file in [
-        "xinput1_4.dll",
-        "vise_core.dll",
+    for extra_file in [
         "plugins/vise-mnk.asi.disabled",
         "plugins/vise-mnk.ini",
         "plugins/hello.asi.disabled",
         "scripts/vise_trainer.luau.disabled",
         "scripts/reminder.luau.disabled",
     ] {
-        let p = runner_dir.join(core_file);
+        let p = runner_dir.join(extra_file);
         if p.is_file() {
-            let _ = fs::remove_file(p);
+            fs::remove_file(&p).map_err(|e| format!("Не удалось удалить {}: {e}", p.display()))?;
         }
     }
     // Remove empty VISE subdirs if empty
@@ -540,7 +617,8 @@ pub fn uninstall_vise(cfg: &LauncherConfig) -> Result<(), String> {
     // Restore backed-up xinput1_4.dll if one existed before VISE
     let backup = runner_dir.join("xinput1_4.dll.bak");
     if backup.is_file() {
-        let _ = fs::rename(&backup, runner_dir.join("xinput1_4.dll"));
+        fs::rename(&backup, runner_dir.join("xinput1_4.dll"))
+            .map_err(|e| format!("Не удалось восстановить xinput1_4.dll.bak: {e}"))?;
     }
     Ok(())
 }
@@ -573,6 +651,10 @@ mod tests {
             zw.write_all(b"VISE_CORE").unwrap();
             zw.start_file("VISE/vise.ini", opts).unwrap();
             zw.write_all(b"tick_hz = 60").unwrap();
+            zw.start_file("VISE/profiles/1.0.2.1.json", opts).unwrap();
+            zw.write_all(b"{}").unwrap();
+            zw.start_file("VISE/profiles/natives.1.0.2.1.json", opts).unwrap();
+            zw.write_all(b"{}").unwrap();
             zw.start_file("VISE/plugins/vise-menu.asi", opts).unwrap();
             zw.write_all(b"MENU").unwrap();
             zw.start_file("VISE/plugins/vise-mnk.asi", opts).unwrap();
@@ -594,10 +676,26 @@ mod tests {
         assert!(files.iter().any(|f| f == "scripts/reminder.luau.disabled"));
         assert_eq!(fs::read(runner_dir.join("xinput1_4.dll")).unwrap(), b"VISE_PROXY");
         assert_eq!(fs::read(runner_dir.join("xinput1_4.dll.bak")).unwrap(), b"ORIG_XINPUT");
+        // enable_luau_watch MUST stay true (never rewritten to false!)
         assert_eq!(
             fs::read_to_string(runner_dir.join("vise.ini")).unwrap(),
-            "[vise]\ntick_hz = 120\nenable_luau_watch = false\n"
+            "[vise]\ntick_hz = 120\nenable_luau_watch = true\n"
         );
+        // Full integrity check passes
+        let (inst, ok, missing) = check_vise_integrity(&runner_dir);
+        assert!(inst);
+        assert!(ok);
+        assert!(missing.is_empty());
+
+        // Removing a profile marks VISE as installed but damaged/incomplete
+        fs::remove_file(runner_dir.join("profiles/1.0.2.1.json")).unwrap();
+        let (inst2, ok2, missing2) = check_vise_integrity(&runner_dir);
+        assert!(inst2);
+        assert!(!ok2);
+        assert_eq!(missing2, vec!["profiles/1.0.2.1.json"]);
+        // Restore profile before uninstall test
+        fs::write(runner_dir.join("profiles/1.0.2.1.json"), b"{}").unwrap();
+
         assert!(runner_dir.join("plugins/vise-menu.asi").is_file());
         assert!(!runner_dir.join("plugins/vise-mnk.asi").exists());
         assert!(runner_dir.join("plugins/vise-mnk.asi.disabled").is_file());
@@ -617,5 +715,10 @@ mod tests {
         assert!(!runner_dir.join("scripts/vise_trainer.luau.disabled").exists());
         assert!(!runner_dir.join("scripts/reminder.luau.disabled").exists());
         assert_eq!(fs::read(runner_dir.join("xinput1_4.dll")).unwrap(), b"ORIG_XINPUT");
+
+        // After clean uninstall, non-VISE original xinput1_4.dll alone does NOT count as VISE installed
+        let (inst3, ok3, _) = check_vise_integrity(&runner_dir);
+        assert!(!inst3);
+        assert!(!ok3);
     }
 }

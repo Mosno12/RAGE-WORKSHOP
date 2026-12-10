@@ -20,8 +20,8 @@ use crate::models::{
     CacheStatus, GithubCheckResponse, GithubInstallResult, IniEntry, IntegrityReport,
     LaunchPresetInfo, LauncherConfig, LogFileInfo, ModEntry, ModInstallResult, NvProfileStatus,
     PortDiskStatus, PortProfile, ProcessStatus, RuDubStatus, SavesOverview, ScanResult,
-    SettingsIniDoc, SettingsXmlDoc, SystemDiagnostics, UpscalerStackStatus, ViseStatus,
-    WorkshopHealthSummary, XmlParam,
+    SettingsIniDoc, SettingsXmlDoc, SystemDiagnostics, UnifiedGraphicsDoc, UpscalerStackStatus,
+    ViseStatus, WorkshopHealthSummary, XmlParam,
 };
 use crate::runner::RunningGame;
 
@@ -241,24 +241,26 @@ async fn install_or_update_port_cmd(
         &port.channel,
         include_prereleases,
         &port.installed_version,
+        port.pinned_version.as_deref(),
         disk.installed && disk.managed,
         env!("CARGO_PKG_VERSION"),
         &cfg.github_token,
     )
     .await;
 
+    let latest_tag_for_pin = check.latest_release.as_ref().map(|r| r.tag_name.clone());
+
     let (rel, asset_mode, asset) = if let Some(ref wanted_tag) = target_tag_clean {
-        let found = check
+        let found = match check
             .releases
             .iter()
-            .find(|r| r.tag_name.eq_ignore_ascii_case(wanted_tag))
+            .find(|r| github::is_same_release_tag(&r.tag_name, wanted_tag))
             .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "Release '{}' was not found on github.com/{}.",
-                    wanted_tag, port.github_repo
-                )
-            })?;
+        {
+            Some(r) => r,
+            None => github::fetch_release_by_tag(&port.github_repo, wanted_tag, &cfg.github_token)
+                .await?,
+        };
         let (mode, picked_asset) =
             github::pick_release_asset(&found.assets, disk.installed && disk.managed);
         let asset = picked_asset.ok_or_else(|| {
@@ -271,7 +273,7 @@ async fn install_or_update_port_cmd(
     } else {
         let rel = check.latest_release.ok_or_else(|| {
             format!(
-                "No published release found on github.com/{} yet.",
+                "No published release found on {} yet.",
                 port.github_repo
             )
         })?;
@@ -306,7 +308,19 @@ async fn install_or_update_port_cmd(
     let updated_cfg = {
         let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
         if let Some(p) = guard.ports.iter_mut().find(|p| p.id == port_id) {
-            p.installed_version = rel.tag_name;
+            let installed_tag = rel.tag_name.clone();
+            // Pin version if the user explicitly picked a tag older than the latest available release,
+            // and clear the pin when updating to latest (or newer).
+            if target_tag_clean.is_some()
+                && latest_tag_for_pin
+                    .as_deref()
+                    .is_some_and(|lat| github::is_version_newer(&installed_tag, lat))
+            {
+                p.pinned_version = Some(installed_tag.clone());
+            } else {
+                p.pinned_version = None;
+            }
+            p.installed_version = installed_tag;
             p.install_dir = install_dir.to_string_lossy().to_string();
             if let Some(ref exe) = res.exe_path {
                 p.exe_path = exe.clone();
@@ -368,6 +382,7 @@ async fn uninstall_port_cmd(
         p.install_dir = String::new();
         p.shader_replace_dir = String::new();
         p.installed_version = "not-installed".into();
+        p.pinned_version = None;
     }
     config::save_config(&guard)?;
     Ok(guard.clone())
@@ -514,6 +529,55 @@ fn save_settings_ini_cmd(
 }
 
 #[tauri::command]
+async fn load_unified_graphics_cmd(
+    state: State<'_, AppState>,
+) -> Result<UnifiedGraphicsDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || configs::load_unified_graphics(&cfg))
+        .await
+        .map_err(|e| format!("Load unified graphics failed: {e}"))?
+}
+
+#[tauri::command]
+fn save_unified_graphics_cmd(
+    state: State<'_, AppState>,
+    xml_params: Vec<XmlParam>,
+    ini_entries: Vec<IniEntry>,
+) -> Result<UnifiedGraphicsDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    configs::save_unified_graphics(&cfg, &xml_params, &ini_entries)
+}
+
+#[tauri::command]
+fn apply_unified_graphics_profile_cmd(
+    state: State<'_, AppState>,
+    profile: String,
+) -> Result<UnifiedGraphicsDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    configs::apply_unified_graphics_profile(&cfg, &profile)
+}
+
+#[tauri::command]
+fn restore_unified_graphics_original_cmd(
+    state: State<'_, AppState>,
+) -> Result<UnifiedGraphicsDoc, String> {
+    let cfg = {
+        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.clone()
+    };
+    configs::restore_unified_graphics_original(&cfg)
+}
+
+#[tauri::command]
 async fn get_saves_overview_cmd(state: State<'_, AppState>) -> Result<SavesOverview, String> {
     let cfg = {
         let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
@@ -610,6 +674,7 @@ async fn check_github_updates_cmd(
     let installed_ver = matched_port
         .map(|p| p.installed_version.clone())
         .unwrap_or_default();
+    let pinned_ver = matched_port.and_then(|p| p.pinned_version.clone());
     let installed_on_disk = matched_port
         .map(|p| config::port_disk_status(&cfg, p).installed)
         .unwrap_or(false);
@@ -619,6 +684,7 @@ async fn check_github_updates_cmd(
         &eff_channel,
         eff_include_pre,
         &installed_ver,
+        pinned_ver.as_deref(),
         installed_on_disk,
         env!("CARGO_PKG_VERSION"),
         &cfg.github_token,
@@ -670,6 +736,7 @@ async fn install_github_release_cmd(
     if let Ok(mut guard) = state.config.lock() {
         if let Some(port) = guard.ports.iter_mut().find(|p| p.id == port_id) {
             port.installed_version = tag_name;
+            port.pinned_version = None;
             port.install_dir = install_dir.to_string_lossy().to_string();
             if let Some(ref exe) = res.exe_path {
                 port.exe_path = exe.clone();
@@ -679,6 +746,7 @@ async fn install_github_release_cmd(
                 }
             }
         }
+        config::normalize_ports(&mut guard);
         let _ = config::save_config(&guard);
         config::sync_port_config_files(&guard, &port_id);
     }
@@ -1091,13 +1159,37 @@ async fn configure_optiscaler_cmd(
     mode: String,
     shortcut_key: String,
 ) -> Result<UpscalerStackStatus, String> {
+    let norm_key = optiscaler::normalize_shortcut_key(&shortcut_key);
     let cfg = {
-        let guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.launch_options.optiscaler_shortcut_key = norm_key.clone();
+        let _ = config::save_config(&guard);
         guard.clone()
     };
-    tauri::async_runtime::spawn_blocking(move || optiscaler::configure_optiscaler(&cfg, &mode, &shortcut_key))
+    tauri::async_runtime::spawn_blocking(move || optiscaler::configure_optiscaler(&cfg, &mode, &norm_key))
         .await
         .map_err(|e| format!("OptiScaler config task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_optiscaler_shortcut_cmd(
+    state: State<'_, AppState>,
+    shortcut_key: String,
+    manual_input_polling: bool,
+) -> Result<UpscalerStackStatus, String> {
+    let norm_key = optiscaler::normalize_shortcut_key(&shortcut_key);
+    let cfg = {
+        let mut guard = state.config.lock().map_err(|_| "Config lock error".to_string())?;
+        guard.launch_options.optiscaler_shortcut_key = norm_key.clone();
+        guard.launch_options.optiscaler_manual_input_polling = manual_input_polling;
+        let _ = config::save_config(&guard);
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        optiscaler::set_optiscaler_shortcut(&cfg, &norm_key, manual_input_polling)
+    })
+    .await
+    .map_err(|e| format!("OptiScaler shortcut task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1225,6 +1317,10 @@ pub fn run() {
             restore_settings_xml_original_cmd,
             load_settings_ini_cmd,
             save_settings_ini_cmd,
+            load_unified_graphics_cmd,
+            save_unified_graphics_cmd,
+            apply_unified_graphics_profile_cmd,
+            restore_unified_graphics_original_cmd,
             get_saves_overview_cmd,
             create_save_backup_cmd,
             restore_save_backup_cmd,
@@ -1256,6 +1352,7 @@ pub fn run() {
             install_optiscaler_cmd,
             install_streamline_archives_cmd,
             configure_optiscaler_cmd,
+            set_optiscaler_shortcut_cmd,
             uninstall_optiscaler_cmd,
             get_workshop_health_cmd,
         ])

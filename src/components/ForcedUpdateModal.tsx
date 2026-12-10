@@ -143,13 +143,13 @@ export const ForcedUpdateModal: React.FC<ForcedUpdateModalProps> = ({
           )}
 
           <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
-            {effectiveError && !isDownloading && onSkipOffline && (
+            {!isDownloading && onSkipOffline && (
               <button
                 type="button"
                 onClick={onSkipOffline}
-                className="px-4 py-2.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-semibold text-on-surface-variant hover:text-on-surface"
+                className="px-4 py-2.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-semibold text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
               >
-                {lang === 'ru' ? 'Пропустить сейчас' : 'Skip for now'}
+                {lang === 'ru' ? 'Позже / Остаться' : 'Later / Stay'}
               </button>
             )}
 

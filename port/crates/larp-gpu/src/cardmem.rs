@@ -356,6 +356,9 @@ pub fn note_gpu_paging_stall() {
         BUDGET_OVER.store(true, Relaxed);
         BUDGET_CRITICAL.store(true, Relaxed);
         crate::texheap::set_budget_tight(true);
+        if auto_mip_drop_enabled(phys) {
+            update_auto_texture_drop(true, true, true, u64::MAX, 0, now);
+        }
         (now, prev, was_active)
     };
     if !was_active || now >= prev {
@@ -629,6 +632,17 @@ fn look() -> (Option<Figures>, u64) {
     BUDGET_TIGHT.store(tight_256, Relaxed);
     BUDGET_OVER.store(over, Relaxed);
     BUDGET_CRITICAL.store(critical, Relaxed);
+    if let Some(f) = l.figures {
+        let normal_target = normal_budget_opt.map_or_else(|| f.target(), |nb| target_for(nb, tuned, env_margin));
+        update_auto_texture_drop(
+            auto_mip_drop_enabled(phys),
+            critical,
+            stall_relatched,
+            f.used,
+            normal_target,
+            crate::host::now_us(),
+        );
+    }
     if tuned {
         let tight = tight_256
             || l.figures.is_some_and(|f| f.used.saturating_add(crate::texheap::block_size()) >= f.target());
@@ -697,6 +711,143 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// chooses.
 pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
+}
+
+/// Headroom below normal `target` required to begin clearing [`auto_texture_drop`] (512 MiB).
+const AUTO_DROP_CLEAR_HEADROOM: u64 = 512 << 20;
+/// Continuous duration VRAM must stay `>= 512 MiB` below normal `target` before clearing (10 s).
+const AUTO_DROP_CLEAR_US: u64 = 10_000_000;
+
+/// Automatic pressure-driven mip-band drop (`0` normal, `1` under critical / paging-stall pressure).
+static AUTO_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct AutoDropState {
+    drop_levels: u32,
+    clear_since_us: u64,
+}
+
+static AUTO_DROP_STATE: Mutex<AutoDropState> = Mutex::new(AutoDropState {
+    drop_levels: 0,
+    clear_since_us: 0,
+});
+
+fn parse_auto_mip_drop_env(value: Option<&str>) -> Option<bool> {
+    let v = value?.trim();
+    if v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else if v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn auto_mip_drop_enabled_for(tuned: bool, wine: bool, physical_vram: u64, env_override: Option<bool>) -> bool {
+    match env_override {
+        Some(explicit) => explicit,
+        None => tuned && !wine && physical_vram > 0 && physical_vram < SMALL_CARD_BUDGET,
+    }
+}
+
+fn auto_mip_drop_enabled(physical_vram: u64) -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| parse_auto_mip_drop_env(std::env::var("LARP_AUTO_MIP_DROP").ok().as_deref()));
+    auto_mip_drop_enabled_for(opt_vram_tune(), crate::host::on_wine(), physical_vram, env)
+}
+
+/// Pure hysteresis state step for [`auto_texture_drop`].
+///
+/// - When `enabled` and (`critical` or `paging_stall`): latches `drop_levels = 1`
+///   and resets the recovery timer.
+/// - While latched at `1`: clears back to `0` only after `!critical && !paging_stall`
+///   AND `used + 512 MiB <= target` continuously for `>= 10 s`.
+/// - When `!enabled`: stays `0`.
+fn step_auto_texture_drop(
+    state: &mut AutoDropState,
+    enabled: bool,
+    critical: bool,
+    paging_stall: bool,
+    used: u64,
+    target: u64,
+    now_us: u64,
+) -> u32 {
+    if !enabled {
+        state.drop_levels = 0;
+        state.clear_since_us = 0;
+        return 0;
+    }
+    if critical || paging_stall {
+        state.drop_levels = 1;
+        state.clear_since_us = 0;
+        return 1;
+    }
+    if state.drop_levels > 0 {
+        let clear_floor = target.saturating_sub(AUTO_DROP_CLEAR_HEADROOM);
+        if used <= clear_floor && target > AUTO_DROP_CLEAR_HEADROOM {
+            let now = now_us.max(1);
+            if state.clear_since_us == 0 {
+                state.clear_since_us = now;
+            } else if now.saturating_sub(state.clear_since_us) >= AUTO_DROP_CLEAR_US {
+                state.drop_levels = 0;
+                state.clear_since_us = 0;
+            }
+        } else {
+            state.clear_since_us = 0;
+        }
+    }
+    state.drop_levels
+}
+
+fn update_auto_texture_drop(
+    enabled: bool,
+    critical: bool,
+    paging_stall: bool,
+    used: u64,
+    target: u64,
+    now_us: u64,
+) {
+    let (prev, next) = {
+        let mut s = AUTO_DROP_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = s.drop_levels;
+        let next = step_auto_texture_drop(&mut s, enabled, critical, paging_stall, used, target, now_us);
+        AUTO_TEXTURE_DROP.store(u64::from(next), Relaxed);
+        (prev, next)
+    };
+    if prev != next {
+        if next > 0 {
+            tracing::info!(
+                auto_drop = next,
+                used_mb = used >> 20,
+                target_mb = target >> 20,
+                critical,
+                paging_stall,
+                "card memory: VRAM pressure critical; temporarily dropping streamed texture detail by 1 band (LARP_AUTO_MIP_DROP=0 to disable)"
+            );
+        } else {
+            tracing::info!(
+                used_mb = used >> 20,
+                target_mb = target >> 20,
+                "card memory: VRAM recovered >= 512 MiB below target for 10 s; restoring full streamed texture detail"
+            );
+        }
+    }
+}
+
+/// Lock-free automatic mip-band drop (`0` normal, `1` under critical / paging-stall
+/// VRAM pressure on `< 10 GiB` GPUs). Combined with the user's explicit
+/// `texture_drop()` in `stream_band`.
+#[inline]
+pub fn auto_texture_drop() -> u32 {
+    AUTO_TEXTURE_DROP.load(Relaxed) as u32
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -794,6 +945,35 @@ pub(crate) fn share_pool() -> bool {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
     })
+}
+
+/// Whether the small host copies are packed into heaps they share
+/// (`crate::copyheaps`): on Windows for cards whose budget is under
+/// [`SHARE_UNDER`] (`< 10 GiB`, covering 8 GB NVIDIA and AMD cards), packing
+/// up to four 64 KiB copies per 256 KiB heap to cut WDDM allocation / residency
+/// overhead and driver rounding waste. `LARP_PACK_COPIES=1` or `0` overrides
+/// for the run.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| packs_on(crate::host::on_wine(), f.budget))
+        }),
+    })
+}
+
+/// [`pack_copies`]' rule by the card: any `< 10 GiB` card on native Windows.
+/// Under Wine (`vkd3d-proton`), small committed buffers are suballocated inside
+/// vkd3d already, so packing stays off unless `LARP_PACK_COPIES=1`.
+fn packs_on(wine: bool, budget: u64) -> bool {
+    !wine && budget > 0 && budget < SHARE_UNDER
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -1166,5 +1346,75 @@ mod tests {
 
         let f4 = Figures { budget: 3500 * mib, system: 3500 * mib, used: 2000 * mib };
         assert!(place_limit_for(f4, true, None, None) <= target_for(f4.budget, true, None));
+    }
+
+    #[test]
+    fn pack_copies_applies_to_all_under_10gb_windows_cards_and_skips_wine() {
+        use super::packs_on;
+
+        let gb = |n: u64| n << 30;
+        // 8 GB NVIDIA RTX 5060 / 8 GB AMD cards on Windows (~6.5-7.4 GB budget): packed.
+        assert!(packs_on(false, gb(6) + (512 << 20)));
+        assert!(packs_on(false, gb(10) - 1));
+        // >= 10 GB cards and Wine stay committed by default.
+        assert!(!packs_on(false, gb(10)));
+        assert!(!packs_on(false, gb(15)));
+        assert!(!packs_on(false, 0));
+        assert!(!packs_on(true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, gb(10) - 1));
+    }
+
+    #[test]
+    fn auto_texture_drop_latches_on_critical_and_clears_after_10s_with_512mib_headroom() {
+        use super::{
+            AUTO_DROP_CLEAR_HEADROOM, AUTO_DROP_CLEAR_US, AutoDropState,
+            auto_mip_drop_enabled_for, parse_auto_mip_drop_env, step_auto_texture_drop,
+        };
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let target = 6263 * MIB;
+        let clear_floor = target - AUTO_DROP_CLEAR_HEADROOM;
+
+        // Default enablement: < 10 GiB tuned non-Wine only; explicit env always wins.
+        assert!(auto_mip_drop_enabled_for(true, false, 7895 * MIB, None));
+        assert!(!auto_mip_drop_enabled_for(true, false, 12 * GIB, None));
+        assert!(!auto_mip_drop_enabled_for(false, false, 7895 * MIB, None));
+        assert!(!auto_mip_drop_enabled_for(true, true, 7895 * MIB, None));
+        assert!(!auto_mip_drop_enabled_for(true, false, 7895 * MIB, parse_auto_mip_drop_env(Some("0"))));
+        assert!(auto_mip_drop_enabled_for(false, false, 12 * GIB, parse_auto_mip_drop_env(Some("1"))));
+
+        let mut s = AutoDropState::default();
+        // Normal play: stays 0.
+        assert_eq!(step_auto_texture_drop(&mut s, true, false, false, 6000 * MIB, target, 1_000_000), 0);
+        // Critical triggers latch -> 1.
+        assert_eq!(step_auto_texture_drop(&mut s, true, true, false, 6450 * MIB, target, 2_000_000), 1);
+        // Dropping below target but < 512 MiB headroom does NOT start timer.
+        assert_eq!(step_auto_texture_drop(&mut s, true, false, false, clear_floor + 1, target, 3_000_000), 1);
+        assert_eq!(s.clear_since_us, 0);
+        // Reaching >= 512 MiB below target starts timer at t = 4s.
+        assert_eq!(step_auto_texture_drop(&mut s, true, false, false, clear_floor, target, 4_000_000), 1);
+        assert_eq!(s.clear_since_us, 4_000_000);
+        // Still latched at 9.999 s after start.
+        assert_eq!(
+            step_auto_texture_drop(&mut s, true, false, false, clear_floor, target, 4_000_000 + AUTO_DROP_CLEAR_US - 1),
+            1
+        );
+        // A brief excursion above clear_floor resets the 10 s recovery window.
+        assert_eq!(step_auto_texture_drop(&mut s, true, false, false, clear_floor + 16 * MIB, target, 15_000_000), 1);
+        assert_eq!(s.clear_since_us, 0);
+        // Restart recovery at t = 20 s; clears cleanly at t = 30 s.
+        assert_eq!(step_auto_texture_drop(&mut s, true, false, false, clear_floor - 64 * MIB, target, 20_000_000), 1);
+        assert_eq!(
+            step_auto_texture_drop(&mut s, true, false, false, clear_floor - 64 * MIB, target, 20_000_000 + AUTO_DROP_CLEAR_US - 1),
+            1
+        );
+        assert_eq!(
+            step_auto_texture_drop(&mut s, true, false, false, clear_floor - 64 * MIB, target, 20_000_000 + AUTO_DROP_CLEAR_US),
+            0
+        );
+        // Paging stall also latches -> 1, and disabling resets to 0.
+        assert_eq!(step_auto_texture_drop(&mut s, true, false, true, 5000 * MIB, target, 40_000_000), 1);
+        assert_eq!(step_auto_texture_drop(&mut s, false, true, true, 6800 * MIB, target, 41_000_000), 0);
     }
 }

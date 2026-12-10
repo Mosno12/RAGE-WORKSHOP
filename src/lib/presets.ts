@@ -92,10 +92,11 @@ export function adjustBudgetForConsole(
 
   let adjusted = budget;
   if (consoleModel === 'series-x' && adjusted === 2816) {
-    adjusted = heavy ? 3328 : 3456;
+    adjusted = 3840;
   } else if (consoleModel === 'series-s' && (adjusted === 3328 || adjusted === 3456)) {
-    adjusted = 2816;
+    adjusted = 3840;
   }
+  void heavy;
 
   // Prevent TileHeap boot crashes on 6 GB class discrete GPUs if a manual budget dips too low.
   if (primaryGpuVramMib >= 5000 && primaryGpuVramMib < 7600 && adjusted < 2432) {
@@ -128,9 +129,14 @@ export function applyPresetToOptions(
     devLog: prev.devLog,
     hiresSleep: prev.hiresSleep,
     preloadThreads: prev.preloadThreads,
-    mfgUnlocker: preset.options.mfgUnlocker || prev.mfgUnlocker,
+    mfgUnlocker: preset.options.mfgUnlocker,
     noTearing: prev.noTearing,
     shaderCompileMode: prev.shaderCompileMode || preset.options.shaderCompileMode || 'precompile_all',
+    optiscalerShortcutKey: prev.optiscalerShortcutKey || preset.options.optiscalerShortcutKey || '0x24',
+    optiscalerManualInputPolling:
+      prev.optiscalerManualInputPolling ?? preset.options.optiscalerManualInputPolling ?? true,
+    autoApplyGraphicsProfile:
+      prev.autoApplyGraphicsProfile ?? preset.options.autoApplyGraphicsProfile ?? true,
   };
 }
 

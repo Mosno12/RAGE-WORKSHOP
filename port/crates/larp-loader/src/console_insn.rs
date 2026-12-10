@@ -27,7 +27,7 @@ use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
 use std::sync::Mutex;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 #[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
@@ -608,6 +608,7 @@ fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
 
 /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced;
 /// `None` if they cross the 16-byte boundary.
+#[cfg(test)]
 fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
     let offset = at & 15;
     if offset + patch.len() > 16 {
@@ -772,6 +773,108 @@ thread_local! {
     static DECODED: std::cell::Cell<DecodeCache> = const { std::cell::Cell::new(DecodeCache::EMPTY) };
 }
 
+/// Maximum distinct `monitorx`/`mwaitx` wait sites tracked in [`WAIT_SITES`].
+const SITES: usize = 64;
+
+/// Lock-free record of wait sites tried by [`patch_wait`]: each non-zero entry
+/// holds a site address and whether it was patched (`true`) or refused (`false`).
+/// Written only while [`REPLACING`] is held; read lock-free by any faulting thread.
+#[cfg(windows)]
+struct Sites {
+    addrs: [AtomicU64; SITES],
+    patched: [AtomicBool; SITES],
+}
+
+#[cfg(windows)]
+impl Sites {
+    const fn new() -> Self {
+        Self {
+            addrs: [const { AtomicU64::new(0) }; SITES],
+            patched: [const { AtomicBool::new(false) }; SITES],
+        }
+    }
+
+    fn find(&self, at: u64) -> Option<bool> {
+        use std::sync::atomic::Ordering::Acquire;
+        if at == 0 {
+            return None;
+        }
+        for i in 0..SITES {
+            let entry = self.addrs[i].load(Acquire);
+            if entry == 0 {
+                return None;
+            }
+            if entry == at {
+                return Some(self.patched[i].load(Relaxed));
+            }
+        }
+        None
+    }
+
+    fn full(&self) -> bool {
+        self.addrs[SITES - 1].load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    fn put(&self, at: u64, patched: bool) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if at == 0 {
+            return;
+        }
+        for i in 0..SITES {
+            let entry = self.addrs[i].load(Acquire);
+            if entry == at {
+                return;
+            }
+            if entry == 0 {
+                self.patched[i].store(patched, Relaxed);
+                self.addrs[i].store(at, Release);
+                return;
+            }
+        }
+    }
+}
+
+/// Wait sites tried (`patch_wait`).
+#[cfg(windows)]
+static WAIT_SITES: Sites = Sites::new();
+/// Wait sites patched, refused, and skipped because [`WAIT_SITES`] was full (diagnostics).
+#[cfg(windows)]
+static SITES_PATCHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static SITES_REFUSED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static SITES_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// Decides, once before any title code runs, whether `monitorx` and `mwaitx`
+/// are patched where they fault (`LARP_PATCH_WAITS`, default ON).
+#[cfg(windows)]
+pub(crate) fn configure() {
+    let on = patches_waits();
+    tracing::debug!(
+        patch_waits = on,
+        tpause = tpause_waits(),
+        "console instructions: wait patching configured"
+    );
+}
+
+#[cfg(not(windows))]
+pub(crate) fn configure() {}
+
+/// Whether `[at, at + len)` lies in a mapped title code section.
+/// `None` when the image list lock is busy (try again later).
+#[cfg(windows)]
+fn check_title_code(at: usize, len: u32) -> Option<bool> {
+    #[cfg(test)]
+    {
+        let _ = (at, len);
+        Some(true)
+    }
+    #[cfg(not(test))]
+    {
+        crate::threads::in_title_code(at, len)
+    }
+}
+
 /// Exceptions handled (diagnostics).
 #[cfg(windows)]
 static EMULATED: AtomicU64 = AtomicU64::new(0);
@@ -787,21 +890,49 @@ static PATCHED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// Serializes code-page `VirtualProtect` + atomic patching so two threads never
-/// race on restoring the page's original protection.
+/// Non-blocking guard serializing code-page `VirtualProtect` + atomic patching
+/// inside the VEH handler so two threads never race on restoring protection and
+/// a faulting thread never blocks on a mutex.
 #[cfg(windows)]
-static PATCHING: Mutex<()> = Mutex::new(());
+static REPLACING: AtomicBool = AtomicBool::new(false);
 /// Reserved RWX stub regions `(base, used)` within `jmp rel32` reach of patched sites.
 #[cfg(windows)]
 static STUBS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Lock-free mirror of `(base, end)` for every allocated stub region so
+/// [`in_stubs`] inside the VEH handler never contends on [`STUBS`].
+#[cfg(windows)]
+static STUB_RANGES: [(AtomicUsize, AtomicUsize); 32] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 32];
+
+#[cfg(windows)]
+fn publish_stub_range(index: usize, base: usize, end: usize) {
+    use std::sync::atomic::Ordering::Release;
+    if let Some((b, e)) = STUB_RANGES.get(index) {
+        b.store(base, Relaxed);
+        e.store(end, Release);
+    }
+}
 
 /// Whether `target` lies inside one of our allocated JIT stub regions.
 #[cfg(windows)]
 fn in_stubs(target: usize) -> bool {
-    let stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    stubs
-        .iter()
-        .any(|&(base, used)| target >= base && target < base + used)
+    use std::sync::atomic::Ordering::Acquire;
+    for (b, e) in &STUB_RANGES {
+        let end = e.load(Acquire);
+        if end == 0 {
+            break;
+        }
+        let base = b.load(Relaxed);
+        if target >= base && target < end {
+            return true;
+        }
+    }
+    if let Ok(stubs) = STUBS.try_lock() {
+        return stubs
+            .iter()
+            .any(|&(base, used)| target >= base && target < base + used);
+    }
+    false
 }
 
 /// Reserves a 64 KiB RWX region within `jmp rel32` reach of `at`.
@@ -827,21 +958,44 @@ fn near(at: usize) -> Option<usize> {
 }
 
 /// Allocates and writes a stub generated by `body` into a `STUBS` region within
-/// `jmp rel32` reach of `at`.
+/// `jmp rel32` reach of `at`. Performs `VirtualAlloc` outside the `STUBS` lock
+/// so concurrent threads never contend during region reservation.
 #[cfg(windows)]
 fn put_stub(at: usize, body: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<usize> {
     let reach = |place: usize| jump(at, place).is_some() && jump(at, place + STUBS_LEN).is_some();
-    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    let room = match stubs
-        .iter()
-        .position(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN)
-    {
-        Some(i) => i,
-        None => {
-            stubs.push((near(at)?, 0));
-            stubs.len() - 1
+    let lock_stubs = || {
+        #[cfg(test)]
+        {
+            Some(STUBS.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+        #[cfg(not(test))]
+        {
+            STUBS.try_lock().ok()
         }
     };
+    {
+        let mut stubs = lock_stubs()?;
+        if let Some(i) = stubs
+            .iter()
+            .position(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN)
+        {
+            let (place, used) = &mut stubs[i];
+            let stub = *place + *used;
+            let body = body(stub)?;
+            if *used + body.len() > STUBS_LEN {
+                return None;
+            }
+            // SAFETY: inside our RWX stub region, not yet reachable by any jump.
+            unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len()) };
+            *used += body.len().next_multiple_of(16);
+            publish_stub_range(i, *place, *place + *used);
+            return Some(stub);
+        }
+    }
+    let new_place = near(at)?;
+    let mut stubs = lock_stubs()?;
+    stubs.push((new_place, 0));
+    let room = stubs.len() - 1;
     let (place, used) = &mut stubs[room];
     let stub = *place + *used;
     let body = body(stub)?;
@@ -851,60 +1005,116 @@ fn put_stub(at: usize, body: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<us
     // SAFETY: inside our RWX stub region, not yet reachable by any jump.
     unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len()) };
     *used += body.len().next_multiple_of(16);
+    publish_stub_range(room, *place, *place + *used);
     Some(stub)
 }
 
-/// Atomically replaces `N` bytes at `at` (which must equal `was`) with `new` using a
-/// single aligned 16-byte CAS (`cmpxchg16b`). Returns true if already patched or newly
-/// patched, false if `at..at+N` crosses a 16-byte boundary or cannot be made writable.
+/// Acquires [`REPLACING`]: non-blocking in production VEH handlers, spinning
+/// with yield in unit tests where parallel test cases invoke `emulate` once.
+#[cfg(windows)]
+fn acquire_replacing() -> bool {
+    #[cfg(test)]
+    {
+        while REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        true
+    }
+    #[cfg(not(test))]
+    {
+        !REPLACING.swap(true, std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Atomically replaces `N` bytes at `at` (which must equal `was`) with `new`
+/// using an aligned 8-byte CAS (`AtomicU64`) or 16-byte CAS (`cmpxchg16b`).
+/// Caller must hold [`REPLACING`].
 ///
 /// # Safety
 /// `at` points to mapped code and `new` is semantically equivalent to `was`.
 #[cfg(windows)]
-unsafe fn patch<const N: usize>(at: usize, was: [u8; N], new: [u8; N]) -> bool {
+unsafe fn patch_locked<const N: usize>(
+    at: usize,
+    was: [u8; N],
+    new: [u8; N],
+) -> Result<(), &'static str> {
     #[cfg(target_arch = "x86_64")]
     {
         use std::sync::atomic::Ordering::SeqCst;
-        if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
-            return false;
+        let fits8 = (at & 7) + N <= 8;
+        let fits16 = (at & 15) + N <= 16;
+        if !fits16 {
+            return Err("crosses a 16-byte boundary");
         }
-        let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-        let word = (at & !15) as *mut u128;
-        let here = (at & 15)..(at & 15) + N;
+        if !fits8 && !std::is_x86_feature_detected!("cmpxchg16b") {
+            return Err("no 16-byte compare-exchange");
+        }
+        let width = if fits8 { 8usize } else { 16usize };
+        let word = (at & !(width - 1)) as *mut u8;
+        let offset = at - (word as usize);
+        let here = offset..offset + N;
         let mut old = 0u32;
-        // SAFETY: aligned 16-byte block inside one mapped code page, temporarily RWX.
+        // SAFETY: aligned 8- or 16-byte block inside one mapped code page, temporarily RWX.
         unsafe {
-            if VirtualProtect(word.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                return false;
+            if VirtualProtect(word.cast(), width, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err("its protection cannot be changed");
             }
-            let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
-            let done = loop {
+            let swap = |now: u128, next: u128| -> u128 {
+                if width == 8 {
+                    let cell = AtomicU64::from_ptr(word.cast());
+                    let found = cell.compare_exchange(now as u64, next as u64, SeqCst, SeqCst);
+                    u128::from(found.unwrap_or_else(|found| found))
+                } else {
+                    std::arch::x86_64::cmpxchg16b(word.cast(), now, next, SeqCst, SeqCst)
+                }
+            };
+            let mut now = swap(0, 0);
+            let mut done = Err("its bytes kept changing");
+            for _ in 0..4 {
                 let bytes = &now.to_le_bytes()[here.clone()];
                 if bytes == new {
-                    break true;
+                    done = Ok(());
+                    break;
                 }
-                let Some(next_word) = (bytes == was)
-                    .then(|| with_patch(now, at, &new))
-                    .flatten()
-                else {
-                    break false;
-                };
-                let there = std::arch::x86_64::cmpxchg16b(word, now, next_word, SeqCst, SeqCst);
+                if bytes != was {
+                    done = Err("its bytes did not match");
+                    break;
+                }
+                let mut next_bytes = now.to_le_bytes();
+                next_bytes[here.clone()].copy_from_slice(&new);
+                let next_word = u128::from_le_bytes(next_bytes);
+                let there = swap(now, next_word);
                 if there == now {
-                    break true;
+                    done = Ok(());
+                    break;
                 }
                 now = there;
-            };
-            let _ = VirtualProtect(word.cast(), 16, old, &mut old);
-            let _ = FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+            }
+            let _ = VirtualProtect(word.cast(), width, old, &mut old);
+            let _ = FlushInstructionCache(GetCurrentProcess(), word.cast(), width);
             done
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = (at, was, new);
-        false
+        Err("unsupported architecture")
     }
+}
+
+/// Non-blocking wrapper around [`patch_locked`] acquiring [`REPLACING`].
+///
+/// # Safety
+/// `at` points to mapped code and `new` is semantically equivalent to `was`.
+#[cfg(windows)]
+unsafe fn patch<const N: usize>(at: usize, was: [u8; N], new: [u8; N]) -> bool {
+    if !acquire_replacing() {
+        return false;
+    }
+    // SAFETY: forwarded from caller; `REPLACING` is held.
+    let ok = unsafe { patch_locked(at, was, new) }.is_ok();
+    REPLACING.store(false, std::sync::atomic::Ordering::Release);
+    ok
 }
 
 /// Checks whether `[va, va + bytes)` is committed and readable (no `PAGE_NOACCESS` or
@@ -929,7 +1139,10 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
         return false;
     };
     let cmp = [x, y, z];
-    if (at & 15) + 5 > 16 || clzero_stub(at, at, cmp).is_none() {
+    if (at & 15) + 5 > 16
+        || check_title_code(at, 12) != Some(true)
+        || clzero_stub(at, at, cmp).is_none()
+    {
         return false;
     }
     let Some(stub) = put_stub(at, |stub| clzero_stub(at, stub, cmp)) else {
@@ -942,47 +1155,116 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     unsafe { patch::<5>(at, [a, b, c, d, e], jmp) }
 }
 
-/// JIT-patches `mov ecx, imm32; xor eax, eax; mwaitx` (with `mwaitx` at `at`) by
-/// replacing `mov ecx, imm32` at `at - 7` with a jump to a `tpause` stub.
+/// Prepares a `tpause` JIT stub for `mov ecx, imm32; xor eax, eax; mwaitx`
+/// (with `mwaitx` at `at`) outside [`REPLACING`], returning `(start, old5, jmp5)`.
 ///
 /// # Safety
 /// `at` points to an `mwaitx` in mapped title code.
 #[cfg(windows)]
-unsafe fn patch_mwaitx_tpause(at: usize) -> bool {
-    let Some(start) = at.checked_sub(7) else {
-        return false;
-    };
-    if !tpause_waits() || (start & 15) + 5 > 16 || !readable_range(start, 7) {
-        return false;
+unsafe fn prepare_mwaitx_tpause(at: usize) -> Option<(usize, [u8; 5], [u8; 5])> {
+    let start = at.checked_sub(7)?;
+    if !tpause_waits()
+        || (start & 15) + 5 > 16
+        || check_title_code(start, 7) != Some(true)
+        || !readable_range(start, 7)
+    {
+        return None;
     }
     let mut before = [0u8; 7];
     // SAFETY: `readable_range(start, 7)` succeeded above.
     unsafe { std::ptr::copy_nonoverlapping(start as *const u8, before.as_mut_ptr(), 7) };
     let [0xb9, a, b, c, d, 0x31 | 0x33, 0xc0] = before else {
-        return false;
+        return None;
     };
     let imm = u32::from_le_bytes([a, b, c, d]);
-    let Some(stub) = put_stub(start, |stub| tpause_stub(at + 3, imm, stub)) else {
-        return false;
-    };
-    let Some(jmp) = jump(start, stub) else {
-        return false;
-    };
-    // SAFETY: `start` is mapped title code and `stub` preserves registers and exits at `at + 3`.
-    let done = unsafe {
-        patch::<5>(
-            start,
-            [before[0], before[1], before[2], before[3], before[4]],
-            jmp,
-        )
-    };
-    if done {
-        tracing::info!(
-            at = format_args!("{at:#x}"),
-            "mwaitx patched to tpause stub (LARP_WAIT_TPAUSE=0 for pause)"
-        );
+    let stub = put_stub(start, |stub| tpause_stub(at + 3, imm, stub))?;
+    let jmp = jump(start, stub)?;
+    Some((start, [before[0], before[1], before[2], before[3], before[4]], jmp))
+}
+
+/// Patches a faulting `monitorx` or `mwaitx` at `at` once, recording the site
+/// in [`WAIT_SITES`] (up to [`SITES`] = 64 sites). When the table is full,
+/// warns once and leaves additional sites on the software emulation path.
+///
+/// # Safety
+/// `at` is the faulting instruction address with at least 3 readable bytes in `code`.
+#[cfg(windows)]
+unsafe fn patch_wait(at: u64, op: Op, code: &[u8]) {
+    if !patches_waits() || code.len() < 3 || WAIT_SITES.find(at).is_some() {
+        return;
     }
-    done
+    if WAIT_SITES.full() {
+        if SITES_FULL.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                "console instructions: all {SITES} wait sites are taken; waits at other sites are emulated at every execution"
+            );
+        }
+        return;
+    }
+    let replacement = match op {
+        Op::Monitorx => [0x0f, 0x1f, 0x00], // 3-byte NOP
+        Op::Mwaitx => [0xf3, 0x90, 0x90],   // pause; nop
+        _ => return,
+    };
+    // Prepare any `tpause` stub before acquiring `REPLACING` so `VirtualAlloc`
+    // never runs while holding the code-patching guard.
+    let prepared_tpause = if matches!(op, Op::Mwaitx) {
+        // SAFETY: `at` is the faulting `mwaitx` in mapped code.
+        unsafe { prepare_mwaitx_tpause(at as usize) }
+    } else {
+        None
+    };
+    if !acquire_replacing() {
+        return;
+    }
+    // Another thread may have tried the site, or taken the last slot,
+    // meanwhile; a site is patched only when it can be remembered.
+    if WAIT_SITES.find(at).is_none() && !WAIT_SITES.full() {
+        let tried = match check_title_code(at as usize, 3) {
+            None => Ok(false),
+            Some(false) => Err("outside the title's code"),
+            Some(true) => {
+                if let Some((start, old5, jmp5)) = prepared_tpause
+                    && unsafe { patch_locked::<5>(start, old5, jmp5) }.is_ok()
+                {
+                    tracing::info!(
+                        at = format_args!("{at:#x}"),
+                        "mwaitx patched to tpause stub (LARP_WAIT_TPAUSE=0 for pause)"
+                    );
+                    Ok(true)
+                } else {
+                    // SAFETY: `at` lies in mapped title code and `REPLACING` is held.
+                    unsafe {
+                        patch_locked::<3>(at as usize, [code[0], code[1], code[2]], replacement)
+                    }
+                    .map(|()| true)
+                }
+            }
+        };
+        match tried {
+            Ok(false) => {}
+            Ok(true) => {
+                WAIT_SITES.put(at, true);
+                SITES_PATCHED.fetch_add(1, Relaxed);
+                PATCHED.fetch_add(1, Relaxed);
+                let name = op.kind().0;
+                tracing::debug!(
+                    at = format_args!("{at:#x}"),
+                    "console instruction: patched {name} in place"
+                );
+            }
+            Err(why) => {
+                WAIT_SITES.put(at, false);
+                SITES_REFUSED.fetch_add(1, Relaxed);
+                tracing::debug!(
+                    at = format_args!("{at:#x}"),
+                    "console instruction: wait left to emulation: {why}"
+                );
+            }
+        }
+    }
+    REPLACING.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// JIT-patches an immediate-form SSE4a `extrq`/`insertq` at `at` (5..=8 bytes) to an
@@ -993,7 +1275,7 @@ unsafe fn patch_mwaitx_tpause(at: usize) -> bool {
 #[cfg(windows)]
 unsafe fn patch_sse4a(at: usize, code: &[u8], op: Op) -> bool {
     let len = code.len();
-    if !(5..=8).contains(&len) || (at & 15) + len > 16 {
+    if !(5..=8).contains(&len) || (at & 15) + len > 16 || check_title_code(at, len as u32) != Some(true) {
         return false;
     }
     let Some(stub) = put_stub(at, |stub| sse4a_stub(at, len, op, stub)) else {
@@ -1101,7 +1383,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         }
         decoded
     };
-    let Some(op) = decoded.op else { return 0 };
+    let Some(op) = decoded.op else {
+        // Another thread may have patched a wait site right as this thread faulted on it.
+        return if WAIT_SITES.find(rip) == Some(true) { -1 } else { 0 };
+    };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next, &bytes[..valid_len]) } {
         return 0;
@@ -1118,6 +1403,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         tracing::debug!(
             emulated = count,
             patched = PATCHED.load(Relaxed),
+            wait_sites_patched = SITES_PATCHED.load(Relaxed),
+            wait_sites_refused = SITES_REFUSED.load(Relaxed),
+            wait_sites_full = SITES_FULL.load(Relaxed),
             memory_queries = QUERIES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
@@ -1186,28 +1474,15 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64, code: &[u8]) -> bool {
             *r = u64::from(processor);
         }
         Op::Monitorx => {
-            if insn_len == 3
-                && code.len() >= 3
-                && patches_waits()
-                // SAFETY: 3-byte `monitorx` in mapped title code replaced by 3-byte NOP.
-                && unsafe { patch::<3>(rip as usize, [code[0], code[1], code[2]], [0x0f, 0x1f, 0x00]) }
-            {
-                PATCHED.fetch_add(1, Relaxed);
+            if insn_len == 3 && code.len() >= 3 {
+                // SAFETY: 3-byte `monitorx` in mapped title code.
+                unsafe { patch_wait(rip, Op::Monitorx, code) };
             }
         }
         Op::Mwaitx => {
-            if insn_len == 3 && code.len() >= 3 && patches_waits() {
-                // SAFETY: `mwaitx` in mapped title code; replaced with `tpause` stub or `pause; nop`.
-                let done = if unsafe { patch_mwaitx_tpause(rip as usize) } {
-                    true
-                } else {
-                    unsafe {
-                        patch::<3>(rip as usize, [code[0], code[1], code[2]], [0xf3, 0x90, 0x90])
-                    }
-                };
-                if done {
-                    PATCHED.fetch_add(1, Relaxed);
-                }
+            if insn_len == 3 && code.len() >= 3 {
+                // SAFETY: 3-byte `mwaitx` in mapped title code.
+                unsafe { patch_wait(rip, Op::Mwaitx, code) };
             }
             std::hint::spin_loop();
         }
@@ -1462,25 +1737,27 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     if shift > 48 {
         return false;
     }
-    let Ok(_guard) = PATCHING.try_lock() else {
+    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
         return false;
-    };
+    }
     let jump = (0xeb | u64::from(displacement as u8) << 8) << shift;
     let mask = 0xffff << shift;
     let mut old = 0;
     // SAFETY: an aligned word of code, made writable while it changes and
     // given its protection back; the store is atomic, so a thread running
     // the code sees the old instruction or the jump.
-    unsafe {
+    let writable = unsafe {
         let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
         if writable {
             let cell = AtomicU64::from_ptr(word as *mut u64);
-            let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
+            let _ = cell.try_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
             let _ = VirtualProtect(word as *const _, 8, old, &mut old);
             let _ = FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);
         }
         writable
-    }
+    };
+    REPLACING.store(false, std::sync::atomic::Ordering::Release);
+    writable
 }
 
 #[cfg(all(test, windows))]
@@ -1791,5 +2068,19 @@ mod tests {
             assert_eq!(emulate(&mut ctx), 0);
             VirtualFree(code as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn wait_sites_table_tracks_entries_and_reports_full_at_capacity() {
+        let sites = Sites::new();
+        assert!(!sites.full());
+        for i in 1..=SITES as u64 {
+            assert_eq!(sites.find(i * 16), None);
+            sites.put(i * 16, i % 2 == 0);
+        }
+        assert!(sites.full());
+        assert_eq!(sites.find(16), Some(false));
+        assert_eq!(sites.find(32), Some(true));
+        assert_eq!(sites.find((SITES as u64 + 1) * 16), None);
     }
 }

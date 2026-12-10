@@ -81,11 +81,28 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const startupCheckedRef = useRef(false);
   const ghReqSeqRef = useRef(0);
+  const githubCheckRef = useRef<GithubCheckResponse | null>(null);
   const pendingSaveRef = useRef<Promise<void>>(Promise.resolve());
   const saveSeqRef = useRef(0);
   const configRef = useRef<LauncherConfig | null>(null);
   const flushLaunchDraftRef = useRef<(() => void) | null>(null);
   const lastCompileDoneRef = useRef<{ at: number; message: string } | null>(null);
+
+  const updateGithubCheck = useCallback(
+    (
+      next:
+        | GithubCheckResponse
+        | null
+        | ((prev: GithubCheckResponse | null) => GithubCheckResponse | null)
+    ) => {
+      setGithubCheck((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next;
+        githubCheckRef.current = resolved;
+        return resolved;
+      });
+    },
+    []
+  );
 
   const registerFlushLaunchDraft = useCallback((fn: (() => void) | null) => {
     flushLaunchDraftRef.current = fn;
@@ -111,27 +128,26 @@ export const App: React.FC = () => {
     root.lang = config.language;
   }, [config]);
 
-  const refreshWorkshopHealth = useCallback(
-    async (ghOverride?: GithubCheckResponse | null) => {
-      try {
-        const gh = ghOverride !== undefined ? ghOverride : githubCheck;
-        const summary = await api.getWorkshopHealth(
-          gh && gh.reachable
-            ? {
-                launcherUpToDate: !gh.launcherUpdateAvailable,
-                latestLauncherTag: gh.latestRelease?.tagName ?? null,
-                portUpToDate: !gh.hasUpdate,
-                latestPortTag: gh.latestRelease?.tagName ?? null,
-              }
-            : undefined
-        );
-        setWorkshopHealth(summary);
-      } catch {
-        // non-fatal
-      }
-    },
-    [githubCheck]
-  );
+  const refreshWorkshopHealth = useCallback(async (ghOverride?: GithubCheckResponse | null) => {
+    try {
+      const gh = ghOverride !== undefined ? ghOverride : githubCheckRef.current;
+      const isLauncherRepo =
+        Boolean(gh?.repo) && gh!.repo.toLowerCase().includes('mosno12/rage-workshop');
+      const summary = await api.getWorkshopHealth(
+        gh && gh.reachable
+          ? {
+              launcherUpToDate: isLauncherRepo ? !gh.launcherUpdateAvailable : null,
+              latestLauncherTag: isLauncherRepo ? (gh.latestRelease?.tagName ?? null) : null,
+              portUpToDate: !gh.hasUpdate,
+              latestPortTag: gh.latestRelease?.tagName ?? null,
+            }
+          : undefined
+      );
+      setWorkshopHealth(summary);
+    } catch {
+      // non-fatal
+    }
+  }, []);
 
   const refreshDiskTimerRef = useRef<number | null>(null);
 
@@ -174,17 +190,25 @@ export const App: React.FC = () => {
   }, [notify]);
 
   const checkGithub = useCallback(
-    async (repoOverride?: string, channelOverride?: string) => {
+    async (
+      repoOverride?: string,
+      channelOverride?: string,
+      options?: { silent?: boolean }
+    ) => {
       const seq = ++ghReqSeqRef.current;
       setGhLoading(true);
       try {
         const res = await api.checkGithubUpdates(repoOverride, channelOverride);
         if (seq !== ghReqSeqRef.current) return;
-        setGithubCheck(res);
-        setForcedUpdateDismissed(false);
+        updateGithubCheck(res);
+        if (options?.silent) {
+          setForcedUpdateDismissed(true);
+        } else {
+          setForcedUpdateDismissed(false);
+        }
         void refreshWorkshopHealth(res);
       } catch (err) {
-        if (seq === ghReqSeqRef.current) {
+        if (seq === ghReqSeqRef.current && !options?.silent) {
           notify('error', String(err));
         }
       } finally {
@@ -193,7 +217,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [notify, refreshWorkshopHealth]
+    [notify, refreshWorkshopHealth, updateGithubCheck]
   );
 
   useEffect(() => {
@@ -217,9 +241,10 @@ export const App: React.FC = () => {
         setShowWizard(!cfg.onboardingCompleted);
 
         void loadDiagnostics();
-        if (cfg.autoCheckUpdates && !startupCheckedRef.current) {
+        if (!startupCheckedRef.current) {
           startupCheckedRef.current = true;
-          void checkGithub();
+          // Always populate top-bar release switcher on startup; suppress ForcedUpdateModal when autoCheckUpdates is off
+          void checkGithub(undefined, undefined, { silent: !cfg.autoCheckUpdates });
         }
       } catch (err) {
         notify('error', String(err));
@@ -399,6 +424,23 @@ export const App: React.FC = () => {
         ? `Выбран пресет: ${preset.nameRu}`
         : `Selected preset: ${preset.nameEn}`
     );
+    if (
+      (nextOptions.autoApplyGraphicsProfile ?? true) &&
+      preset.recommendedXmlProfile &&
+      !preset.isCompileProfile
+    ) {
+      void api
+        .applyUnifiedGraphicsProfile(preset.recommendedXmlProfile)
+        .then(() => {
+          notify(
+            'success',
+            latest.language === 'ru'
+              ? `Профиль графики (XML + INI): ${preset.recommendedXmlProfile}`
+              : `Graphics profile (XML + INI): ${preset.recommendedXmlProfile}`
+          );
+        })
+        .catch(() => undefined);
+    }
   };
 
   const handleToggleDevLog = useCallback(
@@ -531,12 +573,17 @@ export const App: React.FC = () => {
   const handleInstallOrUpdatePort = async (
     portId: string,
     targetTag?: string | null,
-    stopRunning = false
+    stopRunning = false,
+    options?: { silentModal?: boolean }
   ) => {
     const current = configRef.current ?? config;
     if (!current) return;
     setInstallingPortId(portId);
-    setForcingUpdate(true);
+    if (!options?.silentModal) {
+      setForcingUpdate(true);
+    } else {
+      setForcedUpdateDismissed(true);
+    }
     setForcedUpdateError(null);
     setDownloadProgress(null);
     try {
@@ -555,15 +602,18 @@ export const App: React.FC = () => {
         .toLowerCase();
 
       // Optimistically resolve ForcedUpdateModal immediately so UI never hangs on `v1.3.0 -> v1.3.0`
-      // while GitHub re-verification finishes quietly in the background.
+      // while re-verification finishes quietly in the background.
       if (portId === updated.activePortId) {
-        setGithubCheck((prev) => {
+        updateGithubCheck((prev) => {
           if (!prev?.latestRelease) return prev;
           const latestNorm = prev.latestRelease.tagName
             .trim()
             .replace(/^[vV]+/, '')
             .toLowerCase();
-          if (installedTagNorm && installedTagNorm === latestNorm) {
+          if (
+            (installedTagNorm && installedTagNorm === latestNorm) ||
+            Boolean(installedPort?.pinnedVersion)
+          ) {
             return {
               ...prev,
               hasUpdate: Boolean(prev.launcherUpdateAvailable),
@@ -586,16 +636,27 @@ export const App: React.FC = () => {
       );
 
       void refreshDiskStatusNow();
-      void checkGithub();
+      void checkGithub(undefined, undefined, {
+        silent: Boolean(options?.silentModal) || !updated.autoCheckUpdates,
+      });
     } catch (err) {
       const rawErr = String(err);
-      setForcedUpdateError(rawErr);
+      if (!options?.silentModal) {
+        setForcedUpdateError(rawErr);
+      }
       setDownloadProgress(null);
       notify('error', formatFriendlyUpdateError(rawErr, current.language));
     } finally {
       setInstallingPortId(null);
       setForcingUpdate(false);
     }
+  };
+
+  const handleSwitchPortVersion = (tagName: string) => {
+    const current = configRef.current ?? config;
+    const port = current?.ports.find((p) => p.id === current.activePortId) ?? current?.ports[0];
+    if (!port || !tagName) return;
+    void handleInstallOrUpdatePort(port.id, tagName, false, { silentModal: true });
   };
 
   const handleChangePortChannel = async (
@@ -613,7 +674,7 @@ export const App: React.FC = () => {
       configRef.current = updated;
       setConfig(updated);
       if (portId === updated.activePortId) {
-        await checkGithub(target.githubRepo, channel);
+        await checkGithub(target.githubRepo, channel, { silent: !updated.autoCheckUpdates });
       }
       notify(
         'info',
@@ -654,7 +715,8 @@ export const App: React.FC = () => {
     tagName: string,
     assetUrl: string,
     assetName: string,
-    sha256AssetUrl: string | null
+    sha256AssetUrl: string | null,
+    stopRunning = false
   ) => {
     const current = configRef.current ?? config;
     if (!current || !activePort) return;
@@ -678,6 +740,7 @@ export const App: React.FC = () => {
         assetName,
         sha256AssetUrl,
         taskId: newTaskId('gh'),
+        stopRunning,
       });
       const fresh = await api.getConfig();
       configRef.current = fresh;
@@ -693,7 +756,7 @@ export const App: React.FC = () => {
         `${tagName}: ${res.filesExtracted} files • ${shaText} (${res.sha256.slice(0, 12)}...)`
       );
       void refreshDiskStatusNow();
-      void checkGithub();
+      void checkGithub(undefined, undefined, { silent: true });
     } catch (err) {
       const rawErr = String(err);
       setDownloadProgress(null);
@@ -746,7 +809,10 @@ export const App: React.FC = () => {
         lang={config.language}
         theme={config.theme}
         activePort={activePort}
+        githubCheck={githubCheck}
+        installingPortId={installingPortId}
         showWizardButton={!showWizard}
+        onSwitchPortVersion={handleSwitchPortVersion}
         onToggleLang={handleToggleLang}
         onToggleTheme={handleToggleTheme}
         onOpenWizard={() => setShowWizard(true)}
@@ -780,12 +846,14 @@ export const App: React.FC = () => {
               installingPortId={installingPortId}
               workshopHealth={workshopHealth}
               globalTask={globalTask}
+              downloadProgress={downloadProgress}
               compileProgress={compileProgress}
               activeTab={activeTab}
               checkingIntegrity={checkingIntegrity}
               onSelectTab={setActiveTab}
               onChangeConsole={handleChangeConsole}
               onSelectPreset={handleSelectPreset}
+              onSwitchPortVersion={handleSwitchPortVersion}
               onLaunch={() => void handleLaunch()}
               onStop={() => void handleStop()}
               onCompileAllShaders={() => void handleCompileAllShaders()}
@@ -824,7 +892,7 @@ export const App: React.FC = () => {
                     configRef.current = next;
                     setConfig(next);
                     void refreshDiskStatus();
-                    void checkGithub();
+                    void checkGithub(undefined, undefined, { silent: !next.autoCheckUpdates });
                   }}
                   onInstallOrUpdatePort={handleInstallOrUpdatePort}
                   onChangePortChannel={handleChangePortChannel}
@@ -893,6 +961,28 @@ export const App: React.FC = () => {
             setForcedUpdateDismissed(true);
             setForcedUpdateError(null);
             setDownloadProgress(null);
+            // If user chooses "Later / Stay" on a port update (not launcher self-update),
+            // pin their current port version so they aren't trapped in a repeat loop on restart.
+            const gh = githubCheckRef.current;
+            const cur = configRef.current;
+            const port = cur?.ports.find((p) => p.id === cur.activePortId);
+            if (
+              gh &&
+              !gh.launcherUpdateAvailable &&
+              port &&
+              port.installedVersion &&
+              port.installedVersion !== 'local' &&
+              port.installedVersion !== 'not-installed'
+            ) {
+              void api
+                .upsertPort({ ...port, pinnedVersion: port.installedVersion }, true)
+                .then((saved) => {
+                  configRef.current = saved;
+                  setConfig(saved);
+                  updateGithubCheck((prev) => (prev ? { ...prev, hasUpdate: false } : prev));
+                })
+                .catch(() => undefined);
+            }
           }}
         />
       )}

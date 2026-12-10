@@ -18,6 +18,7 @@ export interface PortProfile {
   githubRepo: string;
   channel: string;
   installedVersion: string;
+  pinnedVersion?: string | null;
   extraArgs: string;
   isBuiltin: boolean;
 }
@@ -56,6 +57,9 @@ export interface LaunchOptions {
   devLog: boolean;
   optiscalerMode: string;
   shaderCompileMode: string;
+  optiscalerShortcutKey?: string;
+  optiscalerManualInputPolling?: boolean;
+  autoApplyGraphicsProfile?: boolean;
 }
 
 export interface LauncherConfig {
@@ -215,9 +219,15 @@ export interface SettingsIniDoc {
   path: string;
   exists: boolean;
   backupExists: boolean;
+  originalBackupExists?: boolean;
   modifiedAt: string | null;
   sizeBytes: number;
   entries: IniEntry[];
+}
+
+export interface UnifiedGraphicsDoc {
+  xml: SettingsXmlDoc;
+  ini: SettingsIniDoc;
 }
 
 export interface SaveBackupEntry {
@@ -353,6 +363,8 @@ export interface ToastItem {
 
 export interface ViseStatus {
   installed: boolean;
+  integrityOk?: boolean;
+  missingFiles?: string[];
   runnerDir: string;
   installedVersion: string | null;
   latestVersion: string | null;
@@ -421,6 +433,8 @@ export interface UpscalerStackStatus {
   dx12Upscaler: string | null;
   xefgInterpolation: string | null;
   shortcutKey: string | null;
+  manualInputPolling?: boolean | null;
+  xefgMaxMultiplier?: number;
   streamlineDir: string;
   streamlineReady: boolean;
   streamlineDllCount: number;

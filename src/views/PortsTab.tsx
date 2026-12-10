@@ -249,7 +249,7 @@ export const PortsTab: React.FC<PortsTabProps> = ({
                           }`}
                         >
                           {installed
-                            ? `${lang === 'ru' ? 'Установлен' : 'Installed'} • ${port.installedVersion}`
+                            ? `${lang === 'ru' ? 'Установлен' : 'Installed'} • ${port.installedVersion}${port.pinnedVersion ? ' 📌' : ''}`
                             : lang === 'ru'
                               ? 'Не установлен'
                               : 'Not installed'}

@@ -17,12 +17,21 @@ use crate::models::{
 #[derive(Debug, Deserialize)]
 struct ApiRelease {
     tag_name: String,
+    #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
     published_at: Option<String>,
-    html_url: String,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
     draft: bool,
+    #[serde(default)]
     assets: Vec<ApiAsset>,
 }
 
@@ -30,52 +39,195 @@ struct ApiRelease {
 struct ApiAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
     size: u64,
+    #[serde(default)]
     content_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ApiCommit {
     sha: String,
-    html_url: String,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    created: Option<String>,
     commit: ApiCommitInner,
 }
 
 #[derive(Debug, Deserialize)]
 struct ApiCommitInner {
+    #[serde(default)]
     message: String,
+    #[serde(default)]
     author: Option<ApiCommitAuthor>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ApiCommitAuthor {
+    #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
     date: Option<String>,
 }
 
-fn normalize_repo(repo: &str) -> String {
-    let trimmed = repo.trim().trim_end_matches('/').trim_end_matches(".git");
-    if let Some(idx) = trimmed.find("github.com/") {
-        trimmed[idx + "github.com/".len()..].to_string()
-    } else {
-        trimmed.to_string()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgeKind {
+    GitHub,
+    Gitea,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoSpec {
+    pub kind: ForgeKind,
+    pub base_url: String,
+    pub slug: String,
+}
+
+impl RepoSpec {
+    pub fn display_repo(&self) -> String {
+        match self.kind {
+            ForgeKind::GitHub => self.slug.clone(),
+            ForgeKind::Gitea => format!("{}/{}", self.base_url, self.slug),
+        }
+    }
+
+    pub fn web_url(&self) -> String {
+        format!("{}/{}", self.base_url, self.slug)
+    }
+
+    pub fn releases_api_url(&self) -> String {
+        match self.kind {
+            ForgeKind::GitHub => format!("https://api.github.com/repos/{}/releases?per_page=25", self.slug),
+            ForgeKind::Gitea => format!("{}/api/v1/repos/{}/releases?limit=25", self.base_url, self.slug),
+        }
+    }
+
+    pub fn release_by_tag_api_url(&self, tag: &str) -> String {
+        match self.kind {
+            ForgeKind::GitHub => format!("https://api.github.com/repos/{}/releases/tags/{tag}", self.slug),
+            ForgeKind::Gitea => format!("{}/api/v1/repos/{}/releases/tags/{tag}", self.base_url, self.slug),
+        }
+    }
+
+    pub fn commits_api_url(&self) -> String {
+        match self.kind {
+            ForgeKind::GitHub => format!("https://api.github.com/repos/{}/commits?sha=main&per_page=15", self.slug),
+            ForgeKind::Gitea => format!("{}/api/v1/repos/{}/commits?limit=15", self.base_url, self.slug),
+        }
     }
 }
 
-fn build_client(token: &str) -> Result<reqwest::Client, String> {
+pub fn parse_repo_spec(repo_raw: &str) -> RepoSpec {
+    let trimmed = repo_raw.trim().trim_end_matches('/').trim_end_matches(".git");
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if let Some((host, path)) = rest.split_once('/') {
+            let slug = path.trim_matches('/').to_string();
+            if host.eq_ignore_ascii_case("github.com") {
+                return RepoSpec {
+                    kind: ForgeKind::GitHub,
+                    base_url: "https://github.com".into(),
+                    slug,
+                };
+            }
+            return RepoSpec {
+                kind: ForgeKind::Gitea,
+                base_url: format!("{scheme}://{host}"),
+                slug,
+            };
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find("github.com/") {
+        return RepoSpec {
+            kind: ForgeKind::GitHub,
+            base_url: "https://github.com".into(),
+            slug: trimmed[idx + "github.com/".len()..].trim_matches('/').to_string(),
+        };
+    }
+    if let Some(idx) = lower.find("git.larpcity.xyz/") {
+        return RepoSpec {
+            kind: ForgeKind::Gitea,
+            base_url: "https://git.larpcity.xyz".into(),
+            slug: trimmed[idx + "git.larpcity.xyz/".len()..].trim_matches('/').to_string(),
+        };
+    }
+    RepoSpec {
+        kind: ForgeKind::GitHub,
+        base_url: "https://github.com".into(),
+        slug: trimmed.to_string(),
+    }
+}
+
+fn api_release_to_info(spec: &RepoSpec, r: ApiRelease) -> GithubReleaseInfo {
+    let sha_url = r
+        .assets
+        .iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            l.ends_with(".sha256") || l.contains("sha256")
+        })
+        .map(|a| a.browser_download_url.clone());
+
+    let assets = r
+        .assets
+        .into_iter()
+        .map(|a| GithubAsset {
+            name: a.name,
+            download_url: a.browser_download_url,
+            size_bytes: a.size,
+            content_type: a.content_type.unwrap_or_default(),
+        })
+        .collect();
+
+    let fallback_html = format!("{}/releases/tag/{}", spec.web_url(), r.tag_name);
+    let published = r
+        .published_at
+        .filter(|s| !s.is_empty())
+        .or_else(|| r.created_at.filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+
+    GithubReleaseInfo {
+        tag_name: r.tag_name.clone(),
+        name: r.name.filter(|s| !s.is_empty()).unwrap_or(r.tag_name),
+        body: r.body.unwrap_or_default(),
+        published_at: published,
+        html_url: r.html_url.filter(|s| !s.is_empty()).unwrap_or(fallback_html),
+        prerelease: r.prerelease,
+        assets,
+        sha256_asset_url: sha_url,
+    }
+}
+
+pub fn parse_api_releases_json(spec: &RepoSpec, raw_json: &str) -> Result<Vec<GithubReleaseInfo>, String> {
+    let api_rels: Vec<ApiRelease> =
+        serde_json::from_str(raw_json).map_err(|e| format!("Parse releases JSON: {e}"))?;
+    Ok(api_rels
+        .into_iter()
+        .filter(|r| !r.draft)
+        .map(|r| api_release_to_info(spec, r))
+        .collect())
+}
+
+fn build_client(spec: &RepoSpec, token: &str) -> Result<reqwest::Client, String> {
     let mut headers = reqwest::header::HeaderMap::new();
+    let accept = match spec.kind {
+        ForgeKind::GitHub => "application/vnd.github+json",
+        ForgeKind::Gitea => "application/json",
+    };
     headers.insert(
         reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static("application/vnd.github+json"),
+        reqwest::header::HeaderValue::from_static(accept),
     );
-    if !token.trim().is_empty() {
+    // Only send GitHub token to GitHub hosts (avoid 401 from Gitea on foreign GitHub PATs).
+    if spec.kind == ForgeKind::GitHub && !token.trim().is_empty() {
         let val = format!("Bearer {}", token.trim());
         if let Ok(hv) = reqwest::header::HeaderValue::from_str(&val) {
             headers.insert(reqwest::header::AUTHORIZATION, hv);
         }
     }
     reqwest::Client::builder()
-        .user_agent("RAGE-Workshop/1.0")
+        .user_agent("RAGE-Workshop/1.4")
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
@@ -277,17 +429,70 @@ fn is_launcher_exe_asset(name: &str) -> bool {
     l.ends_with(".exe") && (l.contains("launcher") || l == "rage-workshop.exe")
 }
 
-/// Compares two semantic version tags (`v1.2.0` vs `1.3.0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Alpha(String),
+}
+
+fn tokenize_prerelease(pre: &str) -> Vec<PreIdent> {
+    let mut out = Vec::new();
+    for seg in pre
+        .split(|c: char| matches!(c, '.' | '-' | '_' | '+'))
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(n) = seg.parse::<u64>() {
+            out.push(PreIdent::Num(n));
+            continue;
+        }
+        // Split trailing digits (e.g. `test1` -> `[Alpha("test"), Num(1)]`, `rc3` -> `[Alpha("rc"), Num(3)]`)
+        let digit_start = seg
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_digit())
+            .last()
+            .map(|(i, _)| i);
+        if let Some(idx) = digit_start {
+            if idx > 0 {
+                if let Ok(n) = seg[idx..].parse::<u64>() {
+                    out.push(PreIdent::Alpha(seg[..idx].to_ascii_lowercase()));
+                    out.push(PreIdent::Num(n));
+                    continue;
+                }
+            }
+        }
+        out.push(PreIdent::Alpha(seg.to_ascii_lowercase()));
+    }
+    out
+}
+
+fn compare_prerelease(a: &[PreIdent], b: &[PreIdent]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (x, y) {
+            (PreIdent::Num(nx), PreIdent::Num(ny)) => nx.cmp(ny),
+            (PreIdent::Num(_), PreIdent::Alpha(_)) => Ordering::Less,
+            (PreIdent::Alpha(_), PreIdent::Num(_)) => Ordering::Greater,
+            (PreIdent::Alpha(sx), PreIdent::Alpha(sy)) => sx.cmp(sy),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Compares two semantic version tags (`v1.2.0`, `v1.3.1-rc.2`, `v1.3.1-rc.3-test1`, `v1.3.1`).
 /// Returns `true` when `candidate` is strictly newer than `current`.
 pub fn is_version_newer(current: &str, candidate: &str) -> bool {
-    let parse_nums = |s: &str| -> Option<(Vec<u32>, bool)> {
+    let parse_ver = |s: &str| -> Option<(Vec<u32>, Option<Vec<PreIdent>>)> {
         let trimmed = s.trim().trim_start_matches(['v', 'V']);
         if trimmed.is_empty() {
             return None;
         }
-        let (core, is_pre) = match trimmed.split_once('-') {
-            Some((c, _)) => (c, true),
-            None => (trimmed, false),
+        let (core, pre_opt) = match trimmed.split_once('-') {
+            Some((c, pre)) => (c, Some(tokenize_prerelease(pre))),
+            None => (trimmed, None),
         };
         let parts: Vec<u32> = core
             .split('.')
@@ -296,11 +501,11 @@ pub fn is_version_newer(current: &str, candidate: &str) -> bool {
         if parts.is_empty() {
             None
         } else {
-            Some((parts, is_pre))
+            Some((parts, pre_opt))
         }
     };
 
-    match (parse_nums(current), parse_nums(candidate)) {
+    match (parse_ver(current), parse_ver(candidate)) {
         (Some((mut a, a_pre)), Some((mut b, b_pre))) => {
             let len = a.len().max(b.len());
             a.resize(len, 0);
@@ -308,8 +513,12 @@ pub fn is_version_newer(current: &str, candidate: &str) -> bool {
             if b != a {
                 return b > a;
             }
-            // Same numeric core: stable (pre=false) is newer than pre-release (pre=true)
-            a_pre && !b_pre
+            match (a_pre, b_pre) {
+                (None, None) => false,
+                (Some(_), None) => true,  // stable > pre-release
+                (None, Some(_)) => false, // pre-release < stable
+                (Some(ap), Some(bp)) => compare_prerelease(&bp, &ap) == std::cmp::Ordering::Greater,
+            }
         }
         _ => {
             let a = current.trim().trim_start_matches(['v', 'V']);
@@ -344,7 +553,8 @@ pub fn cleanup_self_update_artifacts() {
 }
 
 pub fn is_launcher_self_repo(repo: &str) -> bool {
-    repo.eq_ignore_ascii_case("Mosno12/RAGE-WORKSHOP")
+    let spec = parse_repo_spec(repo);
+    spec.kind == ForgeKind::GitHub && spec.slug.eq_ignore_ascii_case("Mosno12/RAGE-WORKSHOP")
 }
 
 fn tag_tokens(tag: &str) -> Vec<String> {
@@ -363,9 +573,13 @@ pub fn is_amd_release_tag(tag: &str) -> bool {
     tag_tokens(tag).iter().any(|t| t == "amd")
 }
 
-/// Returns true for non-Windows-NVIDIA platform-specific tags (`-linux`, `-amd`).
+pub fn is_arc_release_tag(tag: &str) -> bool {
+    tag_tokens(tag).iter().any(|t| t == "arc")
+}
+
+/// Returns true for non-Windows-NVIDIA platform-specific tags (`-linux`, `-amd`, `-arc`).
 pub fn is_non_windows_nvidia_tag(tag: &str) -> bool {
-    is_linux_release_tag(tag) || is_amd_release_tag(tag)
+    is_linux_release_tag(tag) || is_amd_release_tag(tag) || is_arc_release_tag(tag)
 }
 
 /// Returns true when the tag name itself denotes a pre-release (`-rc`, `-alpha`, `-beta`, `-pre`, `-nightly`).
@@ -554,11 +768,11 @@ pub fn pick_release_asset(assets: &[GithubAsset], already_installed: bool) -> (S
         .collect();
 
     let find_matching = |needle: &str| -> Option<GithubAsset> {
-        // Prefer standard Windows zip (non-amd-specific first)
+        // Prefer standard Windows zip (non-amd/non-arc-specific first)
         zips.iter()
             .find(|a| {
                 let l = a.name.to_ascii_lowercase();
-                l.contains(needle) && !l.contains("-amd")
+                l.contains(needle) && !l.contains("-amd") && !l.contains("-arc")
             })
             .or_else(|| {
                 zips.iter()
@@ -583,17 +797,78 @@ pub fn pick_release_asset(assets: &[GithubAsset], already_installed: bool) -> (S
     }
 }
 
+/// Fetches a single release by exact tag name from either GitHub or Gitea/Forgejo.
+/// Allows installing any historical release even if it's older than the top-25 page.
+pub async fn fetch_release_by_tag(
+    repo_raw: &str,
+    tag: &str,
+    token: &str,
+) -> Result<GithubReleaseInfo, String> {
+    let spec = parse_repo_spec(repo_raw);
+    let tag_clean = tag.trim();
+    if spec.slug.is_empty() || !spec.slug.contains('/') {
+        return Err("Repository is not configured".into());
+    }
+    if tag_clean.is_empty() {
+        return Err("Release tag is empty".into());
+    }
+    let client = build_client(&spec, token)?;
+    let url = spec.release_by_tag_api_url(tag_clean);
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let api_rel = resp
+                .json::<ApiRelease>()
+                .await
+                .map_err(|e| format!("Invalid release JSON for tag {tag_clean}: {e}"))?;
+            Ok(api_release_to_info(&spec, api_rel))
+        }
+        Ok(resp) if resp.status().as_u16() == 403 && spec.kind == ForgeKind::GitHub => {
+            // Rate-limited GitHub fallback via expanded_assets web endpoint
+            let (assets, sha_url) = fetch_expanded_assets(&client, &spec.slug, tag_clean).await;
+            if assets.is_empty() {
+                return Err(format!(
+                    "Release '{tag_clean}' not accessible on github.com/{} (HTTP 403)",
+                    spec.slug
+                ));
+            }
+            Ok(GithubReleaseInfo {
+                tag_name: tag_clean.to_string(),
+                name: tag_clean.to_string(),
+                body: String::new(),
+                published_at: String::new(),
+                html_url: format!("https://github.com/{}/releases/tag/{tag_clean}", spec.slug),
+                prerelease: is_prerelease_tag_name(tag_clean),
+                assets,
+                sha256_asset_url: sha_url,
+            })
+        }
+        Ok(resp) => Err(format!(
+            "Release '{tag_clean}' was not found on {} (HTTP {}).",
+            spec.web_url(),
+            resp.status().as_u16()
+        )),
+        Err(e) => Err(format!(
+            "Network error fetching release '{tag_clean}' from {}: {e}",
+            spec.web_url()
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn check_github_updates(
     repo_raw: &str,
     channel: &str,
     include_prereleases: bool,
     installed_version: &str,
+    pinned_version: Option<&str>,
     port_installed_on_disk: bool,
     current_launcher_version: &str,
     token: &str,
 ) -> GithubCheckResponse {
-    let repo = normalize_repo(repo_raw);
-    let normalized_channel = if is_launcher_self_repo(&repo) {
+    let spec = parse_repo_spec(repo_raw);
+    let repo = spec.display_repo();
+    let is_self = is_launcher_self_repo(&repo);
+    let normalized_channel = if is_self {
         "main".to_string()
     } else if channel.eq_ignore_ascii_case("release-candidate") {
         "release-candidate".to_string()
@@ -602,7 +877,7 @@ pub async fn check_github_updates(
     } else {
         "main".to_string()
     };
-    let eff_include_pre = !is_launcher_self_repo(&repo)
+    let eff_include_pre = !is_self
         && (include_prereleases
             || normalized_channel == "release-candidate"
             || normalized_channel == "nightly");
@@ -624,16 +899,16 @@ pub async fn check_github_updates(
         checked_at: now.clone(),
     };
 
-    if repo.is_empty() || !repo.contains('/') {
+    if spec.slug.is_empty() || !spec.slug.contains('/') {
         return empty_err("Repository is not configured".into());
     }
 
-    let client = match build_client(token) {
+    let client = match build_client(&spec, token) {
         Ok(c) => c,
         Err(e) => return empty_err(e),
     };
 
-    let rel_url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
+    let rel_url = spec.releases_api_url();
     let mut releases_vec: Vec<GithubReleaseInfo> = Vec::new();
     let mut reachable = false;
     let mut status_message = String::new();
@@ -645,65 +920,36 @@ pub async fn check_github_updates(
             let status = resp.status();
             if status.is_success() {
                 reachable = true;
-                if let Ok(api_rels) = resp.json::<Vec<ApiRelease>>().await {
-                    for r in api_rels.into_iter().filter(|r| !r.draft) {
-                        let sha_url = r
-                            .assets
-                            .iter()
-                            .find(|a| {
-                                let l = a.name.to_ascii_lowercase();
-                                l.ends_with(".sha256") || l.contains("sha256")
-                            })
-                            .map(|a| a.browser_download_url.clone());
-
-                        let assets = r
-                            .assets
-                            .into_iter()
-                            .map(|a| GithubAsset {
-                                name: a.name,
-                                download_url: a.browser_download_url,
-                                size_bytes: a.size,
-                                content_type: a.content_type.unwrap_or_default(),
-                            })
-                            .collect();
-
-                        releases_vec.push(GithubReleaseInfo {
-                            tag_name: r.tag_name.clone(),
-                            name: r.name.filter(|s| !s.is_empty()).unwrap_or(r.tag_name),
-                            body: r.body.unwrap_or_default(),
-                            published_at: r.published_at.unwrap_or_default(),
-                            html_url: r.html_url,
-                            prerelease: r.prerelease,
-                            assets,
-                            sha256_asset_url: sha_url,
-                        });
+                if let Ok(raw_body) = resp.text().await {
+                    if let Ok(parsed) = parse_api_releases_json(&spec, &raw_body) {
+                        releases_vec = parsed;
                     }
                 }
             } else if status.as_u16() == 404 {
                 status_message = format!("Repository '{repo}' not found (HTTP 404)");
-            } else if status.as_u16() == 403 {
+            } else if status.as_u16() == 403 && spec.kind == ForgeKind::GitHub {
                 api_rate_limited = true;
                 // Fallback to GitHub web releases HTML (no REST API rate limit!).
                 let mut web_ok = false;
-                if !is_launcher_self_repo(&repo) || eff_include_pre {
+                if !is_self || eff_include_pre {
                     if let Ok(list_resp) = client
-                        .get(format!("https://github.com/{repo}/releases"))
+                        .get(format!("https://github.com/{}/releases", spec.slug))
                         .send()
                         .await
                     {
                         if list_resp.status().is_success() {
                             if let Ok(html) = list_resp.text().await {
-                                let tags = parse_release_tags_from_html(&repo, &html);
+                                let tags = parse_release_tags_from_html(&spec.slug, &html);
                                 let win_tags: Vec<String> = tags
                                     .into_iter()
                                     .filter(|t| !is_linux_release_tag(t))
-                                    .take(4)
+                                    .take(6)
                                     .collect();
                                 if !win_tags.is_empty() {
                                     reachable = true;
                                     web_ok = true;
                                     let futs = win_tags.iter().map(|tag| {
-                                        fetch_expanded_assets(&client, &repo, tag)
+                                        fetch_expanded_assets(&client, &spec.slug, tag)
                                     });
                                     let results = futures_util::future::join_all(futs).await;
                                     for (tag, (assets, sha_url)) in
@@ -716,7 +962,8 @@ pub async fn check_github_updates(
                                             body: String::new(),
                                             published_at: String::new(),
                                             html_url: format!(
-                                                "https://github.com/{repo}/releases/tag/{tag}"
+                                                "https://github.com/{}/releases/tag/{tag}",
+                                                spec.slug
                                             ),
                                             prerelease: is_pre,
                                             assets,
@@ -732,7 +979,7 @@ pub async fn check_github_updates(
                 }
                 if !web_ok {
                     if let Ok(web_resp) = client
-                        .get(format!("https://github.com/{repo}/releases/latest"))
+                        .get(format!("https://github.com/{}/releases/latest", spec.slug))
                         .send()
                         .await
                     {
@@ -746,7 +993,7 @@ pub async fn check_github_updates(
                                 && final_url.contains("/releases/tag/")
                             {
                                 let (assets, sha_url) =
-                                    fetch_expanded_assets(&client, &repo, tag).await;
+                                    fetch_expanded_assets(&client, &spec.slug, tag).await;
                                 releases_vec.push(GithubReleaseInfo {
                                     tag_name: tag.to_string(),
                                     name: tag.to_string(),
@@ -765,11 +1012,11 @@ pub async fn check_github_updates(
                     }
                 }
             } else {
-                status_message = format!("GitHub API returned HTTP {}", status.as_u16());
+                status_message = format!("Forge API returned HTTP {}", status.as_u16());
             }
         }
         Err(e) => {
-            status_message = format!("Network error contacting GitHub: {e}");
+            status_message = format!("Network error contacting {}: {e}", spec.base_url);
         }
     }
 
@@ -781,52 +1028,54 @@ pub async fn check_github_updates(
         eff_include_pre,
     );
 
-    // Fetch recent commits on `main` (skip redundant REST calls when already rate-limited with 403)
+    // Fetch recent commits (skip redundant REST calls when already rate-limited with 403)
     let mut commits: Vec<GithubCommitInfo> = Vec::new();
     if !api_rate_limited {
-        for curl in [
-            format!("https://api.github.com/repos/{repo}/commits?sha=main&per_page=10"),
-        ] {
-            if let Ok(resp) = client.get(&curl).send().await {
-                if resp.status().is_success() {
-                    reachable = true;
-                    if let Ok(api_commits) = resp.json::<Vec<ApiCommit>>().await {
-                        commits = api_commits
-                            .into_iter()
-                            .map(|c| {
-                                let short_sha = c.sha.chars().take(7).collect();
-                                let first_line = c
-                                    .commit
-                                    .message
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim()
-                                    .to_string();
-                                let author = c
-                                    .commit
-                                    .author
-                                    .as_ref()
-                                    .and_then(|a| a.name.clone())
-                                    .unwrap_or_default();
-                                let date = c
-                                    .commit
-                                    .author
-                                    .as_ref()
-                                    .and_then(|a| a.date.clone())
-                                    .unwrap_or_default();
-                                GithubCommitInfo {
-                                    sha: c.sha,
-                                    short_sha,
-                                    message: first_line,
-                                    author,
-                                    date,
-                                    html_url: c.html_url,
-                                }
-                            })
-                            .collect();
-                        break;
-                    }
+        let curl = spec.commits_api_url();
+        if let Ok(resp) = client.get(&curl).send().await {
+            if resp.status().is_success() {
+                reachable = true;
+                if let Ok(api_commits) = resp.json::<Vec<ApiCommit>>().await {
+                    commits = api_commits
+                        .into_iter()
+                        .map(|c| {
+                            let short_sha: String = c.sha.chars().take(7).collect();
+                            let first_line = c
+                                .commit
+                                .message
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let author = c
+                                .commit
+                                .author
+                                .as_ref()
+                                .and_then(|a| a.name.clone())
+                                .unwrap_or_default();
+                            let date = c
+                                .commit
+                                .author
+                                .as_ref()
+                                .and_then(|a| a.date.clone())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| c.created.filter(|s| !s.is_empty()))
+                                .unwrap_or_default();
+                            let html_url = c
+                                .html_url
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| format!("{}/commit/{}", spec.web_url(), c.sha));
+                            GithubCommitInfo {
+                                sha: c.sha,
+                                short_sha,
+                                message: first_line,
+                                author,
+                                date,
+                                html_url,
+                            }
+                        })
+                        .collect();
                 }
             }
         }
@@ -844,7 +1093,7 @@ pub async fn check_github_updates(
     let mut launcher_update_available = false;
     let mut launcher_asset_name = None;
     let mut launcher_asset_url = None;
-    if is_launcher_self_repo(&repo) {
+    if is_self {
         let stable_launcher_rel = selectable_releases.iter().find(|r| {
             !r.prerelease
                 && !is_prerelease_tag_name(&r.tag_name)
@@ -863,9 +1112,15 @@ pub async fn check_github_updates(
         }
     }
 
-    // Trigger mandatory update ONLY when installed port is strictly outdated (never trap uninstalled port
-    // or a newer local build!) or when a strictly newer launcher binary is available.
+    // Respect user's explicitly pinned version so older versions never trap in an update loop.
+    let is_pinned = pinned_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|pin| is_same_release_tag(installed_version, pin));
+
+    // Trigger update ONLY when installed port is strictly outdated, NOT pinned, and has a downloadable asset.
     let port_update_needed = port_installed_on_disk
+        && !is_pinned
         && !installed_version.eq_ignore_ascii_case("local")
         && !installed_version.eq_ignore_ascii_case("not-installed")
         && latest_release.as_ref().is_some_and(|rel| {
@@ -879,6 +1134,8 @@ pub async fn check_github_updates(
         if let Some(ref rel) = latest_release {
             status_message = if !port_installed_on_disk {
                 format!("Ready to install {} (FULL)", rel.tag_name)
+            } else if is_pinned {
+                format!("Pinned at {} (latest {})", installed_version, rel.tag_name)
             } else if has_update {
                 format!("Update {} available", rel.tag_name)
             } else {
@@ -1305,6 +1562,70 @@ pub async fn download_and_install_release(
     })
 }
 
+/// Generates a UTF-8 safe Windows `.cmd` self-update swap script that:
+/// - Sets `chcp 65001 >nul` so Cyrillic/Unicode user profile paths work reliably.
+/// - Explicitly checks `errorlevel 1` on BOTH `move /Y` and `copy /Y`.
+/// - Verifies that `{cur_str}` exists AND matches `{new_str}` byte size before deleting `{new_str}` or exiting 0.
+/// - Cleanly retries inside `:do_swap` if the old binary is briefly locked by Windows/AV.
+pub fn build_self_update_cmd_script(
+    pid: u32,
+    cur_str: &str,
+    old_str: &str,
+    new_str: &str,
+    cur_dir: &str,
+) -> String {
+    format!(
+        "@echo off\r\n\
+         chcp 65001 >nul\r\n\
+         setlocal EnableExtensions\r\n\
+         set \"PID={pid}\"\r\n\
+         set \"NEW_SIZE=\"\r\n\
+         for %%A in (\"{new_str}\") do set \"NEW_SIZE=%%~zA\"\r\n\
+         set /a TRIES=0\r\n\
+         :wait_pid\r\n\
+         tasklist /FI \"PID eq %PID%\" /FO CSV /NH 2>nul | find \",\"\"%PID%\"\",\" >nul\r\n\
+         if not errorlevel 1 (\r\n\
+           set /a TRIES+=1\r\n\
+           if %TRIES% LSS 30 (\r\n\
+             ping -n 1 -w 350 127.0.0.1 >nul 2>&1\r\n\
+             goto wait_pid\r\n\
+           )\r\n\
+         )\r\n\
+         set /a SWAPS=0\r\n\
+         :do_swap\r\n\
+         if exist \"{old_str}\" (\r\n\
+           del /F /Q \"{old_str}\" >nul 2>&1\r\n\
+         )\r\n\
+         if exist \"{cur_str}\" (\r\n\
+           move /Y \"{cur_str}\" \"{old_str}\" >nul 2>&1\r\n\
+           if errorlevel 1 goto swap_retry\r\n\
+         )\r\n\
+         copy /Y \"{new_str}\" \"{cur_str}\" >nul 2>&1\r\n\
+         if errorlevel 1 goto swap_retry\r\n\
+         if not exist \"{cur_str}\" goto swap_retry\r\n\
+         set \"CUR_SIZE=\"\r\n\
+         for %%B in (\"{cur_str}\") do set \"CUR_SIZE=%%~zB\"\r\n\
+         if \"%NEW_SIZE%\"==\"\" goto swap_retry\r\n\
+         if not \"%CUR_SIZE%\"==\"%NEW_SIZE%\" goto swap_retry\r\n\
+         del /F /Q \"{new_str}\" >nul 2>&1\r\n\
+         del /F /Q \"{old_str}\" >nul 2>&1\r\n\
+         start \"\" /D \"{cur_dir}\" \"{cur_str}\"\r\n\
+         del \"%~f0\" >nul 2>&1\r\n\
+         exit /b 0\r\n\
+         :swap_retry\r\n\
+         set /a SWAPS+=1\r\n\
+         if %SWAPS% LSS 20 (\r\n\
+           ping -n 1 -w 400 127.0.0.1 >nul 2>&1\r\n\
+           goto do_swap\r\n\
+         )\r\n\
+         if not exist \"{cur_str}\" (\r\n\
+           if exist \"{old_str}\" move /Y \"{old_str}\" \"{cur_str}\" >nul 2>&1\r\n\
+         )\r\n\
+         del \"%~f0\" >nul 2>&1\r\n\
+         exit /b 1\r\n"
+    )
+}
+
 /// Downloads a newer `rage-workshop-launcher.exe`, verifies SHA-256, and swaps the running binary cleanly on Windows.
 pub async fn self_update_launcher(
     app: &AppHandle,
@@ -1440,41 +1761,7 @@ pub async fn self_update_launcher(
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
 
-        // Exact CSV PID check + lightweight built-in ping wait (avoids PowerShell profile startup stalls).
-        let script = format!(
-            "@echo off\r\n\
-             setlocal EnableExtensions\r\n\
-             set \"PID={pid}\"\r\n\
-             set /a TRIES=0\r\n\
-             :wait_pid\r\n\
-             tasklist /FI \"PID eq %PID%\" /FO CSV /NH 2>nul | find \",\"\"%PID%\"\",\" >nul\r\n\
-             if not errorlevel 1 (\r\n\
-               set /a TRIES+=1\r\n\
-               if %TRIES% LSS 30 (\r\n\
-                 ping -n 1 -w 350 127.0.0.1 >nul 2>&1\r\n\
-                 goto wait_pid\r\n\
-               )\r\n\
-             )\r\n\
-             set /a SWAPS=0\r\n\
-             :do_swap\r\n\
-             if exist \"{old_str}\" del /F /Q \"{old_str}\" >nul 2>&1\r\n\
-             if exist \"{cur_str}\" move /Y \"{cur_str}\" \"{old_str}\" >nul 2>&1\r\n\
-             copy /Y \"{new_str}\" \"{cur_str}\" >nul 2>&1\r\n\
-             if exist \"{cur_str}\" (\r\n\
-               del /F /Q \"{new_str}\" >nul 2>&1\r\n\
-               del /F /Q \"{old_str}\" >nul 2>&1\r\n\
-               start \"\" /D \"{cur_dir}\" \"{cur_str}\"\r\n\
-               del \"%~f0\" >nul 2>&1\r\n\
-               exit /b 0\r\n\
-             )\r\n\
-             set /a SWAPS+=1\r\n\
-             if %SWAPS% LSS 15 (\r\n\
-               ping -n 1 -w 400 127.0.0.1 >nul 2>&1\r\n\
-               goto do_swap\r\n\
-             )\r\n\
-             if exist \"{old_str}\" move /Y \"{old_str}\" \"{cur_str}\" >nul 2>&1\r\n\
-             del \"%~f0\" >nul 2>&1\r\n"
-        );
+        let script = build_self_update_cmd_script(pid, &cur_str, &old_str, &new_str, &cur_dir);
         if let Err(e) = fs::write(&cmd_path, script) {
             return fail(format!("Write update script: {e}"));
         }
@@ -1654,5 +1941,120 @@ mod tests {
         assert!(!is_same_release_tag("v1.2.0", "v1.3.0"));
         assert!(!is_version_newer("v1.3.0", "v1.3.0"));
         assert!(is_version_newer("v1.3.0", "v1.3.1"));
+    }
+
+    #[test]
+    fn is_version_newer_compares_rc_and_prerelease_identifiers() {
+        assert!(is_version_newer("v1.3.1-rc.2", "v1.3.1-rc.3"));
+        assert!(is_version_newer("v1.3.1-rc.3", "v1.3.1-rc.4"));
+        assert!(is_version_newer("v1.3.1-rc.4", "v1.3.1"));
+        assert!(is_version_newer("v1.3.1-rc.2", "v1.3.1-rc.10"));
+        assert!(!is_version_newer("v1.3.1-rc.4", "v1.3.1-rc.3"));
+        assert!(!is_version_newer("v1.3.1", "v1.3.1-rc.4"));
+        assert!(!is_version_newer("v1.3.1-rc.3", "v1.3.1-rc.3"));
+        assert!(is_version_newer("v1.3.1-rc.3", "v1.3.1-rc.3-test1"));
+        assert!(!is_version_newer("v1.3.1-rc.3-test1", "v1.3.1-rc.3"));
+        assert!(is_version_newer("v1.3.1-rc.3-test1", "v1.3.1-rc.4"));
+        assert!(is_version_newer("v1.3.1-rc.3-test1", "v1.3.1"));
+    }
+
+    #[test]
+    fn gitea_repo_spec_and_release_json_parsing_and_arc_filtering() {
+        let gitea = parse_repo_spec("https://git.larpcity.xyz/larpcity/larp");
+        assert_eq!(gitea.kind, ForgeKind::Gitea);
+        assert_eq!(gitea.base_url, "https://git.larpcity.xyz");
+        assert_eq!(gitea.slug, "larpcity/larp");
+        assert_eq!(
+            gitea.releases_api_url(),
+            "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/releases?limit=25"
+        );
+        assert_eq!(
+            gitea.commits_api_url(),
+            "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/commits?limit=15"
+        );
+        assert_eq!(
+            gitea.release_by_tag_api_url("v1.3.1-rc.3"),
+            "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/releases/tags/v1.3.1-rc.3"
+        );
+
+        let gh = parse_repo_spec("Mosno12/RAGE-WORKSHOP");
+        assert_eq!(gh.kind, ForgeKind::GitHub);
+        assert!(is_launcher_self_repo("Mosno12/RAGE-WORKSHOP"));
+        assert!(!is_launcher_self_repo("https://git.larpcity.xyz/larpcity/larp"));
+
+        let gitea_json = r#"[
+            {
+                "tag_name": "v1.3.1-arc-rc.3",
+                "name": "v1.3.1-arc-rc.3",
+                "body": "Intel Arc test build",
+                "created_at": "2026-12-09T10:00:00Z",
+                "prerelease": true,
+                "draft": false,
+                "assets": [
+                    {"name": "larp-v1.3.1-arc-rc.3-windows-FULL.zip", "browser_download_url": "https://git.larpcity.xyz/larpcity/larp/releases/download/v1.3.1-arc-rc.3/larp-v1.3.1-arc-rc.3-windows-FULL.zip", "size": 12345}
+                ]
+            },
+            {
+                "tag_name": "v1.3.1-rc.3",
+                "name": "v1.3.1-rc.3",
+                "body": "Windows NVIDIA RC3",
+                "published_at": "2026-12-09T11:00:00Z",
+                "prerelease": true,
+                "draft": false,
+                "assets": [
+                    {"name": "larp-v1.3.1-rc.3-windows-FULL.zip", "browser_download_url": "https://git.larpcity.xyz/larpcity/larp/releases/download/v1.3.1-rc.3/larp-v1.3.1-rc.3-windows-FULL.zip", "size": 54321}
+                ]
+            },
+            {
+                "tag_name": "v1.3.1-linux-rc.3",
+                "name": "Linux RC3",
+                "prerelease": true,
+                "draft": false,
+                "assets": []
+            }
+        ]"#;
+        let parsed = parse_api_releases_json(&gitea, gitea_json).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0].html_url,
+            "https://git.larpcity.xyz/larpcity/larp/releases/tag/v1.3.1-arc-rc.3"
+        );
+        assert_eq!(parsed[0].published_at, "2026-12-09T10:00:00Z");
+
+        // `-arc` filtered from default Windows NVIDIA pick, but still selectable in Windows UI list
+        assert!(is_non_windows_nvidia_tag("v1.3.1-arc-rc.3"));
+        let selectable = filter_selectable_windows_releases(parsed);
+        assert_eq!(selectable.len(), 2);
+        assert!(selectable.iter().any(|r| r.tag_name == "v1.3.1-arc-rc.3"));
+        assert!(!selectable.iter().any(|r| r.tag_name == "v1.3.1-linux-rc.3"));
+        let picked = select_latest_release(
+            &selectable,
+            "https://git.larpcity.xyz/larpcity/larp",
+            "release-candidate",
+            true,
+        )
+        .unwrap();
+        assert_eq!(picked.tag_name, "v1.3.1-rc.3");
+    }
+
+    #[test]
+    fn self_update_cmd_script_uses_utf8_errorlevel_and_size_verification() {
+        let script = build_self_update_cmd_script(
+            4242,
+            r"C:\Пользователи\Иван\rage-workshop.exe",
+            r"C:\Пользователи\Иван\rage-workshop.exe.old",
+            r"C:\Temp\rage-workshop-new.exe",
+            r"C:\Пользователи\Иван",
+        );
+        assert!(script.contains("chcp 65001 >nul"));
+        assert!(script.contains("move /Y"));
+        assert!(script.contains("copy /Y"));
+        // Must check errorlevel 1 after BOTH move /Y and copy /Y
+        assert!(script.matches("if errorlevel 1 goto swap_retry").count() >= 2);
+        // Must verify matching byte size before deleting new_exe or exiting 0
+        assert!(script.contains("NEW_SIZE=%%~zA"));
+        assert!(script.contains("CUR_SIZE=%%~zB"));
+        assert!(script.contains("if not \"%CUR_SIZE%\"==\"%NEW_SIZE%\" goto swap_retry"));
+        assert!(script.contains(r"C:\Пользователи\Иван\rage-workshop.exe"));
     }
 }

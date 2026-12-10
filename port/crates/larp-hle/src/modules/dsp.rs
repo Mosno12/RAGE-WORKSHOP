@@ -237,18 +237,24 @@ fn run(job: Job) {
     // SAFETY: `in_flight > 0` guarantees `Stream` stays alive until we decrement it below.
     let stream = unsafe { &*job.stream };
     if !job.output.is_null() {
-        let mut conv = stream
-            .convolution
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let (Some(conv), Some(input)) = (conv.as_mut(), job.input.as_deref()) {
-            // SAFETY: mono 1024-sample convolution stream; title provides one `BLOCK_SIZE` output.
-            let output = unsafe { std::slice::from_raw_parts_mut(job.output, BLOCK_SIZE) };
-            conv.process(input, output, job.gains);
-        } else {
+        if super::apu::no_audio_output() {
             let samples = (stream.frames * stream.channels) as usize;
             // SAFETY: the title's output buffer holds one block of the stream.
             unsafe { std::ptr::write_bytes(job.output, 0, samples) };
+        } else {
+            let mut conv = stream
+                .convolution
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let (Some(conv), Some(input)) = (conv.as_mut(), job.input.as_deref()) {
+                // SAFETY: mono 1024-sample convolution stream; title provides one `BLOCK_SIZE` output.
+                let output = unsafe { std::slice::from_raw_parts_mut(job.output, BLOCK_SIZE) };
+                conv.process(input, output, job.gains);
+            } else {
+                let samples = (stream.frames * stream.channels) as usize;
+                // SAFETY: the title's output buffer holds one block of the stream.
+                unsafe { std::ptr::write_bytes(job.output, 0, samples) };
+            }
         }
     }
     if let Some(block) = job.input {

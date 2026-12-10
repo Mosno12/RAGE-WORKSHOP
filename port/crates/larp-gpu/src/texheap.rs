@@ -39,7 +39,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -52,11 +52,15 @@ unsafe extern "C" {
         block_main: u64,
         block_target: u64,
         block_small: u64,
+        block_compact: u64,
         min_memory_strategy: i32,
+        residency_priority: i32,
         reap_heap: Option<unsafe extern "C" fn(*mut c_void)>,
         heaps: *mut *mut c_void,
     ) -> HRESULT;
     fn larp_d3d12ma_set_tight(heaps: *mut c_void, tight: i32);
+    fn larp_d3d12ma_set_streamed_priority(heaps: *mut c_void, priority: u32);
+    fn larp_d3d12ma_trim_empty(heaps: *mut c_void);
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -99,6 +103,39 @@ fn pool_block_sizes(physical_vram: u64, tuned: bool, _wine: bool, env_mb: Option
     } else {
         [BLOCK, BLOCK, BLOCK]
     }
+}
+
+/// Selects the optional 4 MiB compact overflow pool block size used on `< 10 GiB`
+/// tuned cards when `!grow` and `pool[0]` is fragmented (0 disables).
+///
+/// Note on `D3D12MA::Pool::BeginDefragmentation`: live `Hosted` textures are held
+/// in immutable `OnceLock<Option<ID3D12Resource>>` slots shared across multiple
+/// handles, shader-visible descriptor heap entries, and in-flight graphics/compute
+/// command lists without a reverse allocation -> `Hosted` -> descriptor-slot map.
+/// Relocating live resources via GPU `CopyResource` without a full synchronized
+/// descriptor-rebind barrier would risk D3D12 use-after-free hazards. Instead,
+/// this 4 MiB compact overflow pool + empty-block trimming + streamed pool
+/// residency demotion (`pool[0]`/`pool[2]`/`pool[3]` -> `Low`, `pool[1]` RT/DS
+/// kept `High`) reclaims fragmented VRAM safely with zero GPU hazards.
+fn compact_overflow_block_size(main_block: u64, physical_vram: u64, tuned: bool, defrag_enabled: bool) -> u64 {
+    const COMPACT: u64 = 4 << 20;
+    if defrag_enabled && tuned && physical_vram > 0 && physical_vram < (10 << 30) && main_block > COMPACT {
+        COMPACT
+    } else {
+        0
+    }
+}
+
+fn env_texheap_defrag_on() -> bool {
+    std::env::var("LARP_TEXHEAP_DEFRAG")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
 }
 
 fn env_block_mb() -> Option<u64> {
@@ -161,7 +198,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .get_or_init(|| {
             let tuned = crate::cardmem::opt_vram_tune();
             let wine = crate::host::on_wine();
-            let blocks = pool_block_sizes(host.adapter_memory(), tuned, wine, env_block_mb());
+            let vram = host.adapter_memory();
+            let blocks = pool_block_sizes(vram, tuned, wine, env_block_mb());
+            let compact = compact_overflow_block_size(blocks[0], vram, tuned, env_texheap_defrag_on());
+            let res_prio = crate::residency::enabled();
             ACTIVE_BLOCK.store(blocks[0], Relaxed);
             let reaper: Option<unsafe extern "C" fn(*mut c_void)> = tuned.then_some(reap_heap_cb);
             // SAFETY: plain queries and object creation; the allocator
@@ -177,7 +217,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         blocks[0],
                         blocks[1],
                         blocks[2],
+                        compact,
                         i32::from(tuned),
+                        i32::from(res_prio),
                         reaper,
                         &mut allocator,
                     )
@@ -188,12 +230,13 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             match made {
                 Ok(allocator) => {
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {}/{}/{} MB \
-                         (main/rt/4k) in the layer's pools (min_mem={tuned}, async_heap_reap={tuned}), a heap made \
-                         while the card's budget allows",
+                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {}/{}/{}/{} MB \
+                         (main/rt/4k/compact) in the layer's pools (min_mem={tuned}, residency={res_prio}, async_heap_reap={tuned}), \
+                         a heap made while the card's budget allows",
                         blocks[0] >> 20,
                         blocks[1] >> 20,
                         blocks[2] >> 20,
+                        compact >> 20,
                     );
                     Some(allocator)
                 }
@@ -212,6 +255,37 @@ pub(crate) fn set_budget_tight(tight: bool) {
     if let Some(Some(allocator)) = ALLOCATOR.get() {
         // SAFETY: the allocator is live for the run; single atomic store.
         unsafe { larp_d3d12ma_set_tight(allocator.0, i32::from(tight)) };
+    }
+}
+
+const STREAMED_PRIO_NORMAL: u8 = 0;
+const STREAMED_PRIO_LOW: u8 = 1;
+static STREAMED_PRIO: AtomicU8 = AtomicU8::new(STREAMED_PRIO_NORMAL);
+
+/// Trims any cached empty D3D12MA blocks immediately under VRAM pressure and
+/// demotes streamed texture pools (`pool[0]`, `pool[2]`, `pool[3]`) to
+/// `Priority::Low` when `critical`, restoring to `Priority::Normal` once
+/// critical pressure clears. `pool[1]` (RT/DS targets) always stays `High`.
+pub(crate) fn trim_for_pressure(over_target: bool, critical: bool) {
+    let Some(Some(allocator)) = ALLOCATOR.get() else {
+        return;
+    };
+    if over_target || critical {
+        // SAFETY: the allocator is live for the run.
+        unsafe { larp_d3d12ma_trim_empty(allocator.0) };
+    }
+    if !crate::residency::enabled() {
+        return;
+    }
+    let want = if critical { STREAMED_PRIO_LOW } else { STREAMED_PRIO_NORMAL };
+    if STREAMED_PRIO.swap(want, Relaxed) != want {
+        let prio = if critical {
+            crate::residency::Priority::Low.raw().0 as u32
+        } else {
+            crate::residency::Priority::Normal.raw().0 as u32
+        };
+        // SAFETY: the allocator is live for the run.
+        unsafe { larp_d3d12ma_set_streamed_priority(allocator.0, prio) };
     }
 }
 
@@ -339,5 +413,18 @@ mod tests {
     #[test]
     fn stats_snapshot_defaults_to_zeros_before_allocator_init() {
         assert_eq!(stats_snapshot(), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn compact_overflow_pool_enables_4mib_blocks_only_on_small_tuned_cards() {
+        use super::compact_overflow_block_size;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(compact_overflow_block_size(8 * MIB, 7895 * MIB, true, true), 4 * MIB);
+        assert_eq!(compact_overflow_block_size(8 * MIB, 7895 * MIB, true, false), 0);
+        assert_eq!(compact_overflow_block_size(8 * MIB, 7895 * MIB, false, true), 0);
+        assert_eq!(compact_overflow_block_size(4 * MIB, 7895 * MIB, true, true), 0);
+        assert_eq!(compact_overflow_block_size(64 * MIB, 12 * GIB, true, true), 0);
     }
 }

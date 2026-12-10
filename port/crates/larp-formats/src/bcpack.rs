@@ -360,18 +360,25 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     };
     RECORDS.with(|scratch| {
         let mut records = scratch.borrow_mut();
-        records.clear();
-        records.resize(blocks * stride, 0);
+        let needed = blocks * stride;
+        // Keep the TLS scratch initialized up to its high-water mark so
+        // repeated texture mip decodes skip zero-filling up to 8 MiB per call:
+        // `lanes_fixed` unconditionally writes every byte of `0..needed`
+        // before returning `Ok(())`, and any `Err` returns before reading it.
+        if records.len() < needed {
+            records.resize(needed, 0);
+        }
+        let buf = &mut records[..needed];
         let res = (|| {
             match bc {
-                1 => lanes_fixed::<12, 1>(tables, &BC1_WIDTHS, &OFFSETS_12_1, blocks, src, &mut records)?,
-                3 => lanes_fixed::<12, 2>(tables, &BC3_WIDTHS, &OFFSETS_12_2, blocks, src, &mut records)?,
-                4 => lanes_fixed::<12, 1>(tables, &BC4_WIDTHS, &OFFSETS_12_1, blocks, src, &mut records)?,
-                5 => lanes_fixed::<12, 2>(tables, &BC5_WIDTHS, &OFFSETS_12_2, blocks, src, &mut records)?,
-                6 => lanes_fixed::<16, 2>(tables, &BC6_WIDTHS, &OFFSETS_16_2, blocks, src, &mut records)?,
-                _ => lanes_fixed::<16, 2>(tables, &BC7_WIDTHS, &OFFSETS_16_2, blocks, src, &mut records)?,
+                1 => lanes_fixed::<12, 1>(tables, &BC1_WIDTHS, &OFFSETS_12_1, blocks, src, buf)?,
+                3 => lanes_fixed::<12, 2>(tables, &BC3_WIDTHS, &OFFSETS_12_2, blocks, src, buf)?,
+                4 => lanes_fixed::<12, 1>(tables, &BC4_WIDTHS, &OFFSETS_12_1, blocks, src, buf)?,
+                5 => lanes_fixed::<12, 2>(tables, &BC5_WIDTHS, &OFFSETS_12_2, blocks, src, buf)?,
+                6 => lanes_fixed::<16, 2>(tables, &BC6_WIDTHS, &OFFSETS_16_2, blocks, src, buf)?,
+                _ => lanes_fixed::<16, 2>(tables, &BC7_WIDTHS, &OFFSETS_16_2, blocks, src, buf)?,
             }
-            let records = records.chunks_exact(stride);
+            let records = buf.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
             match bc {
@@ -384,7 +391,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
             }
         })();
         if records.capacity() > MAX_RETAINED_RECORDS {
-            records.clear();
+            records.truncate(MAX_RETAINED_RECORDS);
             records.shrink_to(MAX_RETAINED_RECORDS);
         }
         res
@@ -1541,6 +1548,41 @@ mod tests {
                 if r_opt.is_ok() {
                     assert_eq!(opt16_2, ref16_2);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_without_zero_fill_matches_poisoned_tls_scratch() {
+        let tables = Tables::parse_with(BUILTIN, false).unwrap();
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut src = Vec::with_capacity(4096);
+        for i in 0..4096 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            src.push((state as u8) | if i >= 32 { 0x01 } else { 0x00 });
+        }
+        for (bc, block_bytes) in [(1u8, 8usize), (3, 16), (4, 8), (5, 16), (6, 16), (7, 16)] {
+            RECORDS.with(|s| {
+                let mut r = s.borrow_mut();
+                r.clear();
+                r.resize(8192, 0x00);
+            });
+            let mut clean = vec![0u8; 16 * block_bytes];
+            let r_clean = decode(bc, &src, &mut clean, &tables);
+
+            // Poison the retained TLS scratch with non-zero bytes and verify identical output.
+            RECORDS.with(|s| {
+                let mut r = s.borrow_mut();
+                r.clear();
+                r.resize(8192, 0xAA);
+            });
+            let mut poisoned = vec![0u8; 16 * block_bytes];
+            let r_poison = decode(bc, &src, &mut poisoned, &tables);
+            assert_eq!(r_poison, r_clean, "bc={bc}");
+            if r_clean.is_ok() {
+                assert_eq!(poisoned, clean, "bc={bc} output differed with non-zero scratch");
             }
         }
     }

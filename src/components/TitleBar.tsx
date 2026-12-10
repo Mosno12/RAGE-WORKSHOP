@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { Language, PortProfile, ThemeMode } from '../types';
+import type { GithubCheckResponse, Language, PortProfile, ThemeMode } from '../types';
 import { t } from '../i18n/translations';
 import { Icon } from './Icon';
 import { Tooltip } from './Tooltip';
@@ -9,7 +9,10 @@ interface TitleBarProps {
   lang: Language;
   theme: ThemeMode;
   activePort?: PortProfile;
+  githubCheck?: GithubCheckResponse | null;
+  installingPortId?: string | null;
   showWizardButton: boolean;
+  onSwitchPortVersion?: (tagName: string) => void;
   onToggleLang: () => void;
   onToggleTheme: () => void;
   onOpenWizard: () => void;
@@ -19,7 +22,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   lang,
   theme,
   activePort,
+  githubCheck,
+  installingPortId,
   showWizardButton,
+  onSwitchPortVersion,
   onToggleLang,
   onToggleTheme,
   onOpenWizard,
@@ -64,12 +70,74 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         >
           {t(lang, 'brand')}
         </span>
-        <span
-          data-tauri-drag-region
-          className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface-container-low border border-outline-variant text-on-surface-variant tabular-nums shrink-0"
+        {/* Interactive Non-Drag Port Version Pill */}
+        <div
+          className="flex items-center gap-1 shrink-0"
+          onMouseDown={(e) => e.stopPropagation()}
         >
-          {t(lang, 'subtitle')} • {activePort?.installedVersion || 'local'}
-        </span>
+          <span
+            data-tauri-drag-region
+            className="font-mono text-[11px] text-on-surface-variant hidden sm:inline"
+          >
+            {t(lang, 'subtitle')} •
+          </span>
+          {githubCheck && githubCheck.releases.length > 0 && onSwitchPortVersion ? (
+            <Tooltip
+              placement="bottom"
+              text={
+                lang === 'ru'
+                  ? `Быстрое переключение версии порта (${activePort?.name ?? ''}) в 1 клик`
+                  : `Quick 1-click port version switcher (${activePort?.name ?? ''})`
+              }
+            >
+              <select
+                aria-label={lang === 'ru' ? 'Версия порта' : 'Port version'}
+                disabled={installingPortId !== null && installingPortId !== undefined}
+                value={
+                  githubCheck.releases.find(
+                    (r) =>
+                      r.tagName.replace(/^[vV]+/, '').toLowerCase() ===
+                      (activePort?.installedVersion ?? '').replace(/^[vV]+/, '').toLowerCase()
+                  )?.tagName ?? activePort?.installedVersion ?? ''
+                }
+                onChange={(e) => {
+                  const tag = e.target.value;
+                  if (tag && tag !== activePort?.installedVersion) {
+                    onSwitchPortVersion(tag);
+                  }
+                }}
+                className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface-container-low border border-outline-variant text-on-surface hover:border-primary focus:outline-none focus:border-primary tabular-nums cursor-pointer disabled:opacity-50 max-w-[175px]"
+              >
+                {!githubCheck.releases.some(
+                  (r) =>
+                    r.tagName.replace(/^[vV]+/, '').toLowerCase() ===
+                    (activePort?.installedVersion ?? '').replace(/^[vV]+/, '').toLowerCase()
+                ) && (
+                  <option value={activePort?.installedVersion || 'local'}>
+                    {activePort?.installedVersion || 'local'}
+                  </option>
+                )}
+                {githubCheck.releases.map((rel) => {
+                  const isLatest = githubCheck.latestRelease?.tagName === rel.tagName;
+                  const isPinned =
+                    activePort?.pinnedVersion &&
+                    activePort.pinnedVersion.replace(/^[vV]+/, '').toLowerCase() ===
+                      rel.tagName.replace(/^[vV]+/, '').toLowerCase();
+                  return (
+                    <option key={rel.tagName} value={rel.tagName}>
+                      {rel.tagName}
+                      {isPinned ? ' 📌' : isLatest ? ' ★' : rel.prerelease ? ' (pre)' : ''}
+                    </option>
+                  );
+                })}
+              </select>
+            </Tooltip>
+          ) : (
+            <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface-container-low border border-outline-variant text-on-surface-variant tabular-nums shrink-0">
+              {activePort?.installedVersion || 'local'}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Controls (Non-Draggable) */}

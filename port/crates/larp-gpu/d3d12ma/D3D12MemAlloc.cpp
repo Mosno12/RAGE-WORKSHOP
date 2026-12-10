@@ -5800,7 +5800,11 @@ public:
         D3D12_RESIDENCY_PRIORITY residencyPriority,
         PoolPimpl* pool = NULL);
     ~BlockVector();
-    D3D12_RESIDENCY_PRIORITY GetResidencyPriority() const { return m_ResidencyPriority; }
+    D3D12_RESIDENCY_PRIORITY GetResidencyPriority() const {
+        return static_cast<D3D12_RESIDENCY_PRIORITY>(m_ResidencyPriority.load(std::memory_order_relaxed));
+    }
+    void SetResidencyPriority(D3D12_RESIDENCY_PRIORITY priority);
+    void TrimEmptyBlocks();
 
     const D3D12_HEAP_PROPERTIES& GetHeapProperties() const { return m_HeapProps; }
     D3D12_HEAP_FLAGS GetHeapFlags() const { return m_HeapFlags; }
@@ -5852,7 +5856,7 @@ private:
     const UINT32 m_Algorithm;
     const bool m_DenyMsaaTextures;
     ID3D12ProtectedResourceSession* const m_ProtectedSession;
-    const D3D12_RESIDENCY_PRIORITY m_ResidencyPriority;
+    std::atomic<UINT32> m_ResidencyPriority;
     PoolPimpl* const m_Pool;
     /* There can be at most one allocation that is completely empty - a
     hysteresis to avoid pessimistic case of alternating creation and destruction
@@ -6157,6 +6161,8 @@ public:
     void CalculateStatistics(DetailedStatistics& outStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
     void SetName(LPCWSTR Name);
+    void SetResidencyPriority(D3D12_RESIDENCY_PRIORITY priority);
+    void TrimEmptyBlocks();
 
 private:
     AllocatorPimpl* m_Allocator; // Externally owned object.
@@ -8662,7 +8668,7 @@ BlockVector::BlockVector(
     m_Algorithm(algorithm),
     m_DenyMsaaTextures(denyMsaaTextures),
     m_ProtectedSession(pProtectedSession),
-    m_ResidencyPriority(residencyPriority),
+    m_ResidencyPriority(static_cast<UINT32>(residencyPriority)),
     m_Pool(pool),
     m_HasEmptyBlock(false),
     m_Blocks(hAllocator->GetAllocs()),
@@ -9137,9 +9143,54 @@ HRESULT BlockVector::CreateBlockUnlocked(
         return hr;
     }
 
-    m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
+    m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), GetResidencyPriority());
     *ppBlock = pBlock;
     return hr;
+}
+
+void BlockVector::SetResidencyPriority(D3D12_RESIDENCY_PRIORITY priority)
+{
+    m_ResidencyPriority.store(static_cast<UINT32>(priority), std::memory_order_relaxed);
+    Vector<ID3D12Heap*> heaps(m_hAllocator->GetAllocs());
+    {
+        MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+        heaps.reserve(m_Blocks.size());
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+        {
+            ID3D12Heap* heap = m_Blocks[i]->GetHeap();
+            if (heap != NULL)
+            {
+                heap->AddRef();
+                heaps.push_back(heap);
+            }
+        }
+    }
+    for (size_t i = 0; i < heaps.size(); ++i)
+    {
+        m_hAllocator->SetResidencyPriority(heaps[i], priority);
+        heaps[i]->Release();
+    }
+}
+
+void BlockVector::TrimEmptyBlocks()
+{
+    Vector<NormalBlock*> toDelete(m_hAllocator->GetAllocs());
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        while (m_Blocks.size() > m_MinBlockCount)
+        {
+            NormalBlock* pLastBlock = m_Blocks.back();
+            if (!pLastBlock->m_pMetadata->IsEmpty())
+                break;
+            toDelete.push_back(pLastBlock);
+            m_Blocks.pop_back();
+        }
+        m_HasEmptyBlock = !m_Blocks.empty() && m_Blocks.back()->m_pMetadata->IsEmpty();
+    }
+    for (size_t i = 0; i < toDelete.size(); ++i)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), toDelete[i]);
+    }
 }
 
 void BlockVector::SortByFreeSize()
@@ -9344,7 +9395,7 @@ HRESULT BlockVector::CreateBlock(
         return hr;
     }
 
-    m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
+    m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), GetResidencyPriority());
 
     m_Blocks.push_back(pBlock);
     if (pNewBlockIndex != NULL)
@@ -10058,6 +10109,19 @@ void PoolPimpl::SetName(LPCWSTR Name)
     }
 }
 
+void PoolPimpl::SetResidencyPriority(D3D12_RESIDENCY_PRIORITY priority)
+{
+    m_Desc.ResidencyPriority = priority;
+    if (m_BlockVector != NULL)
+        m_BlockVector->SetResidencyPriority(priority);
+}
+
+void PoolPimpl::TrimEmptyBlocks()
+{
+    if (m_BlockVector != NULL)
+        m_BlockVector->TrimEmptyBlocks();
+}
+
 void PoolPimpl::FreeName()
 {
     if (m_Name)
@@ -10416,6 +10480,18 @@ void Pool::SetName(LPCWSTR Name)
 LPCWSTR Pool::GetName() const
 {
     return m_Pimpl->GetName();
+}
+
+void Pool::SetResidencyPriority(D3D12_RESIDENCY_PRIORITY priority)
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    m_Pimpl->SetResidencyPriority(priority);
+}
+
+void Pool::TrimEmptyBlocks()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    m_Pimpl->TrimEmptyBlocks();
 }
 
 HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)

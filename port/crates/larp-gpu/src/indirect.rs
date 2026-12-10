@@ -496,22 +496,60 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
-/// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
+/// How an [`OVER`] program's worst-case indirect group count scales with render size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OverKind {
+    /// Content-dependent (can exceed 65,535 groups at any render resolution).
+    Content,
+    /// Up to 1 group per 8x8 tile (`ceil(w/8) * ceil(h/8)`: 32,400 at 1080p,
+    /// 57,600 at 1440p, 129,600 at 2160p).
+    Tiles8,
+    /// Up to 8 groups per 16x16 tile (`8 * ceil(w/16) * ceil(h/16)`: 65,280 at
+    /// 1080p, 115,200 at 1440p, 259,200 at 2160p).
+    Tiles16x8,
+}
+
+impl OverKind {
+    fn exceeds_part(self, render_size: Option<(u32, u32)>) -> bool {
+        let Some((w, h)) = render_size else {
+            return true;
+        };
+        if w == 0 || h == 0 {
+            return true;
+        }
+        match self {
+            Self::Content => true,
+            Self::Tiles8 => {
+                let groups = u64::from(w.div_ceil(8)).saturating_mul(u64::from(h.div_ceil(8)));
+                groups > u64::from(PART)
+            }
+            Self::Tiles16x8 => {
+                let groups = 8u64
+                    .saturating_mul(u64::from(w.div_ceil(16)))
+                    .saturating_mul(u64::from(h.div_ceil(16)));
+                groups > u64::from(PART)
+            }
+        }
+    }
+}
+
+/// The programs whose indirect dispatches may require splitting into parts
+/// ([`bound_split`]): gated on active render resolution so shaders that only
+/// exceed [`PART`] (65,535) groups above 1080p run natively without a clamp
+/// shader or global barrier at `<= 1080p` / DLSS.
 /// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+const OVER: &[(&str, OverKind)] = &[
+    ("0ea6fac38d096770", OverKind::Content),   // DenoiseShadowMaskLDSPacked: by content
+    ("1f1fbd86759b3da2", OverKind::Tiles8),    // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    ("2dc364df5d3278b8", OverKind::Tiles16x8), // FinalGather_0_1_1_0: 65,280 at 1080p, 115,200 at 1440p
+    ("34992f2b65a789a5", OverKind::Tiles8),    // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("559d9f0184e15fe3", OverKind::Content),   // TraceShadowRays_Checkerboard: by content
+    ("71883e40620a567a", OverKind::Tiles8),    // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    ("940c2635dc1312f4", OverKind::Tiles16x8), // FinalGather_1_1_1_0: 65,280 at 1080p, 115,200 at 1440p
+    ("b96880482a17f632", OverKind::Tiles8),    // ProjDecalReduceClassification_Vectorized: 129,600 at 2160p
+    ("c4183d3cbee28e8e", OverKind::Tiles8),    // ProjDecalResolve_Vectorized: 129,600 at 2160p
+    ("cad2edef5ecea3ba", OverKind::Tiles8),    // Transmission: 129,600 at 2160p
+    ("e4a9f58e3acfcf7b", OverKind::Tiles8),    // ProjDecalResolve_Scalarized: 129,600 at 2160p
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -602,13 +640,36 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
-/// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
-pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
-        return None;
+/// Returns the active render resolution `(width, height)` for resolution-gated
+/// [`OVER`] indirect clamping, accounting for DLSS/FSR upscaling when active.
+/// Returns `None` if output resolution is not yet known (conservatively clamps).
+pub(crate) fn active_render_size() -> Option<(u32, u32)> {
+    let &(ow, oh) = larp_core::NATIVE_OUTPUT.get()?;
+    if crate::dlss::answers() {
+        let (rw, rh) = crate::dlss::render_size(ow as i32, oh as i32);
+        Some((rw.max(1) as u32, rh.max(1) as u32))
+    } else {
+        Some((ow, oh))
+    }
+}
+
+/// Whether an indirect dispatch of program `hash` is bounded at `render_size`
+/// (`Some(Bound)`) or must be clamped/split in parts (`None`).
+pub(crate) fn bounded_for_render_size(hash: &str, render_size: Option<(u32, u32)>) -> Option<Bound> {
+    if let Ok(i) = OVER.binary_search_by(|(h, _)| (*h).cmp(hash)) {
+        if OVER[i].1.exceeds_part(render_size) {
+            return None;
+        }
+        return Some(Bound::Screen);
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+}
+
+/// Whether an indirect dispatch of program `hash` is executed as the title
+/// made it, and why: every program except those of [`OVER`] whose worst-case
+/// group count can exceed [`PART`] (65,535) at the active render resolution.
+pub(crate) fn bounded(hash: &str) -> Option<Bound> {
+    bounded_for_render_size(hash, active_render_size())
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -825,6 +886,44 @@ mod clamp_shader_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn over_indirect_clamp_is_gated_on_active_render_resolution() {
+        use super::{Bound, OVER, bounded_for_render_size};
+
+        // Ensure OVER table stays strictly sorted for binary_search_by.
+        for pair in OVER.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "OVER table not sorted: {} >= {}", pair[0].0, pair[1].0);
+        }
+
+        let content_shader = "0ea6fac38d096770"; // DenoiseShadowMaskLDSPacked
+        let final_gather = "2dc364df5d3278b8";   // FinalGather_0_1_1_0 (8 * 16x16 tiles)
+        let temporal = "34992f2b65a789a5";       // TemporalResolve1_Alpha (8x8 tiles)
+
+        // Unknown resolution conservatively clamps every OVER entry.
+        assert_eq!(bounded_for_render_size(content_shader, None), None);
+        assert_eq!(bounded_for_render_size(final_gather, None), None);
+        assert_eq!(bounded_for_render_size(temporal, None), None);
+
+        // At 1080p (and DLSS render sizes <= 1080p): FinalGather (65,280 <= 65,535) and
+        // TemporalResolve (32,400 <= 65,535) run natively without clamping; content shaders still clamp.
+        assert_eq!(bounded_for_render_size(content_shader, Some((1920, 1080))), None);
+        assert_eq!(bounded_for_render_size(final_gather, Some((1920, 1080))), Some(Bound::Screen));
+        assert_eq!(bounded_for_render_size(temporal, Some((1920, 1080))), Some(Bound::Screen));
+        assert_eq!(bounded_for_render_size(final_gather, Some((1280, 720))), Some(Bound::Screen));
+
+        // At 1440p native: FinalGather (115,200 > 65,535) clamps, TemporalResolve (57,600 <= 65,535) stays native.
+        assert_eq!(bounded_for_render_size(final_gather, Some((2560, 1440))), None);
+        assert_eq!(bounded_for_render_size(temporal, Some((2560, 1440))), Some(Bound::Screen));
+
+        // At 1440p with DLSS Quality (1712x960): both run natively!
+        assert_eq!(bounded_for_render_size(final_gather, Some((1712, 960))), Some(Bound::Screen));
+        assert_eq!(bounded_for_render_size(temporal, Some((1712, 960))), Some(Bound::Screen));
+
+        // At 2160p native: all OVER shaders clamp.
+        assert_eq!(bounded_for_render_size(final_gather, Some((3840, 2160))), None);
+        assert_eq!(bounded_for_render_size(temporal, Some((3840, 2160))), None);
     }
 
     #[test]

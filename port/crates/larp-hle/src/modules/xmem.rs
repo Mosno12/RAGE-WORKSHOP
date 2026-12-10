@@ -73,13 +73,17 @@ pub(crate) fn lift_streaming_priority() {
     if prio != i32::MAX && prio < 0 {
         // SAFETY: lifts low-priority streaming thread to above-normal.
         let ok = unsafe { SetThreadPriority(current, THREAD_PRIORITY_ABOVE_NORMAL) } != 0;
+        // Return the boosted streaming thread from E-cores (`12-15`) to P-cores
+        // (`0-11`) with HighQoS instead of leaving it trapped on E-cores after
+        // bypassing `placement::SetThreadPriority`.
+        crate::modules::placement::title_thread();
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
             tracing::info!(
                 was = prio,
                 now = THREAD_PRIORITY_ABOVE_NORMAL,
                 ok,
-                "xmem: lifted low-priority streaming thread (LARP_STREAM_PRIORITY=0 to disable)"
+                "xmem: lifted low-priority streaming thread to P-cores (LARP_STREAM_PRIORITY=0 to disable)"
             );
         });
     }
