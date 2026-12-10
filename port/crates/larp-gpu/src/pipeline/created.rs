@@ -203,15 +203,17 @@ pub(crate) fn note_quad(key: &str) {
 
 /// A draw asked for the graphics pipeline with `key` (called at most once per
 /// pipeline per run from `make::ready`).
-pub(crate) fn note_drawn(key: &str) {
+pub(crate) fn note_drawn(key: &str) -> bool {
     if super::blobs::dir().is_none() {
-        return;
+        return false;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.drawn.insert(key.to_owned()) {
         noted.fresh_drawn.push(key.to_owned());
+        return true;
     }
+    false
 }
 
 /// Whether anything waits for a save.
@@ -531,6 +533,12 @@ struct DebounceState {
     stop: bool,
 }
 
+impl DebounceState {
+    fn schedule(&mut self, now: Instant, delay: Duration) {
+        self.deadline.get_or_insert(now + delay);
+    }
+}
+
 static IN_PLAY_DEBOUNCE: (Mutex<DebounceState>, Condvar) = (
     Mutex::new(DebounceState { deadline: None, started: false, stop: false }),
     Condvar::new(),
@@ -567,7 +575,7 @@ fn run_debounced_save_loop(debounce: &(Mutex<DebounceState>, Condvar), flush: im
 fn schedule_debounced_in(debounce: &'static (Mutex<DebounceState>, Condvar), delay: Duration, flush: fn()) {
     let (lock, cv) = debounce;
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    state.deadline = Some(Instant::now() + delay);
+    state.schedule(Instant::now(), delay);
     if !state.started {
         state.started = true;
         let spawned = std::thread::Builder::new().name("larp-created-flush".into()).spawn(move || {
@@ -583,11 +591,10 @@ fn schedule_debounced_in(debounce: &'static (Mutex<DebounceState>, Condvar), del
     cv.notify_one();
 }
 
-/// Schedules a debounced background [`save()`] ~10 s after an in-play compile
-/// burst so newly discovered pipelines (e.g. Series X compute PSOs) persist
-/// promptly to `drawn-pipelines.txt` and `created-pipelines.bin` even if the
-/// run exits abnormally.
-pub(crate) fn schedule_debounced_save() {
+/// Batches the pipeline usages discovered over the next 10 s. Later requests
+/// do not push the deadline back, so a sustained burst of first uses can be
+/// saved for the next launch even if the title never finishes the frame.
+pub(crate) fn schedule_in_play_save() {
     if super::blobs::dir().is_none() {
         return;
     }
@@ -1878,6 +1885,19 @@ mod seed_tests {
     }
 
     #[test]
+    fn continued_pipeline_requests_do_not_postpone_the_first_save() {
+        let mut state = DebounceState { deadline: None, started: false, stop: false };
+        let first = Instant::now();
+        state.schedule(first, IN_PLAY_SAVE_DEBOUNCE);
+        state.schedule(first + Duration::from_secs(9), IN_PLAY_SAVE_DEBOUNCE);
+        assert_eq!(state.deadline.take(), Some(first + IN_PLAY_SAVE_DEBOUNCE));
+
+        let next = first + Duration::from_secs(11);
+        state.schedule(next, IN_PLAY_SAVE_DEBOUNCE);
+        assert_eq!(state.deadline, Some(next + IN_PLAY_SAVE_DEBOUNCE));
+    }
+
+    #[test]
     fn debounced_in_play_flush_coalesces_burst_and_persists_drawn_keys() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1904,16 +1924,16 @@ mod seed_tests {
                 });
             });
 
-            // Trigger two compiles inside the debounce window: they must coalesce into 1 flush.
+            // Two first uses inside the batch window must coalesce into 1 flush.
             {
                 let mut st = debounce.0.lock().unwrap();
-                st.deadline = Some(Instant::now() + delay);
+                st.schedule(Instant::now(), delay);
                 debounce.1.notify_one();
             }
             std::thread::sleep(Duration::from_millis(20));
             {
                 let mut st = debounce.0.lock().unwrap();
-                st.deadline = Some(Instant::now() + delay);
+                st.schedule(Instant::now(), delay);
                 debounce.1.notify_one();
             }
 
@@ -1927,7 +1947,7 @@ mod seed_tests {
                 HashSet::from(["compute01".to_owned(), "compute02".to_owned()])
             );
 
-            // Subsequent in-play compile triggers a fresh flush and appends cleanly.
+            // A subsequent in-play first use triggers a fresh flush and appends cleanly.
             {
                 let mut n = noted.lock().unwrap();
                 let n = n.as_mut().unwrap();
@@ -1936,7 +1956,7 @@ mod seed_tests {
             }
             {
                 let mut st = debounce.0.lock().unwrap();
-                st.deadline = Some(Instant::now() + delay);
+                st.schedule(Instant::now(), delay);
                 debounce.1.notify_one();
             }
             let deadline = Instant::now() + Duration::from_secs(2);

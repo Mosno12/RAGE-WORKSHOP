@@ -269,7 +269,6 @@ impl Pending {
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
-        let made_before = super::blobs::MADE.load(Ordering::Relaxed);
         let compute = self.computes();
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         let small_vram_tuned = is_small_vram_tuned();
@@ -383,13 +382,6 @@ impl Pending {
                 {
                     refresh_drawn_commit_guard();
                 }
-            }
-            if should_schedule_in_play_save(
-                HOLD_ENDED.load(Ordering::Acquire),
-                self.asked.load(Ordering::Relaxed) != u64::MAX,
-                super::blobs::MADE.load(Ordering::Relaxed) > made_before,
-            ) {
-                super::created::schedule_debounced_save();
             }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -560,11 +552,22 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+/// Pause background E-core compute trickle only while live Windows commit
+/// headroom drops below 2 GiB; unlike `DRAWN_COMMIT_LOW`, trickle releases each
+/// PSO immediately after writing its disk blob and can resume once headroom recovers.
+const TRICKLE_LOW_COMMIT_HEADROOM_BYTES: u64 = 2 << 30;
+const TRICKLE_COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+static STARTER_PIPELINES: OnceLock<&'static str> = OnceLock::new();
+
+/// Sets the starter catalog for the verified title build before it creates pipelines.
+pub fn configure_starter_pipelines(keys: &'static str) {
+    let _ = STARTER_PIPELINES.set(keys);
+}
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -584,6 +587,10 @@ fn keep_drawn_pipelines_enabled() -> bool {
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+}
+
+fn trickle_commit_headroom_low(headroom_bytes: u64) -> bool {
+    headroom_bytes < TRICKLE_LOW_COMMIT_HEADROOM_BYTES
 }
 
 fn refresh_drawn_commit_guard() {
@@ -611,7 +618,15 @@ fn drawn_before(key: &str) -> bool {
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn: FxHashSet<String> = super::created::drawn().into_iter().collect();
+            let mut drawn: FxHashSet<String> = super::created::drawn().into_iter().collect();
+            if keep_drawn_pipelines_enabled() && let Some(starter) = STARTER_PIPELINES.get() {
+                let before = drawn.len();
+                merge_starter_pipelines(&mut drawn, starter);
+                tracing::info!(
+                    extra = drawn.len() - before,
+                    "pipelines: added Series X starter keys to the prewarm catalog"
+                );
+            }
             tracing::info!(
                 count = drawn.len(),
                 "pipelines: graphics and compute pipelines draws/dispatches asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
@@ -619,6 +634,16 @@ fn drawn_before(key: &str) -> bool {
             drawn
         })
         .contains(key)
+}
+
+fn merge_starter_pipelines(drawn: &mut FxHashSet<String>, starter: &str) {
+    drawn.extend(
+        starter
+            .lines()
+            .map(str::trim)
+            .filter(|key| key.len() == 32 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .map(str::to_owned),
+    );
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -787,10 +812,6 @@ fn compute_prewarm_residency_room(
 ) -> bool {
     let (_, cs_cap) = runtime_pso_caps_for(small_vram_tuned);
     !commit_low && !vram_tight && kept_compute < cs_cap
-}
-
-fn should_schedule_in_play_save(hold_ended: bool, asked: bool, compiled_without_blob: bool) -> bool {
-    hold_ended && asked && compiled_without_blob
 }
 
 fn keep_lru_limit() -> u64 {
@@ -1211,7 +1232,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         // Record every pipeline (graphics and compute) that a draw or dispatch
         // actually asked for so subsequent boots prewarm it eagerly in smart mode
         // and keep drawn graphics pipelines resident (`drawn_before`).
-        super::created::note_drawn(&p.key);
+        if super::created::note_drawn(&p.key) && HOLD_ENDED.load(Ordering::Acquire) {
+            super::created::schedule_in_play_save();
+        }
     }
     if !p.is_made() {
         let budget = HOLD_ENDED.load(Ordering::Acquire).then(pipeline_wait_budget).flatten();
@@ -1557,14 +1580,21 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = episode.as_mut() {
+    let last_waiter = if let Some(e) = episode.as_mut() {
         e.waits += 1;
         e.longest = e.longest.max(waited);
-        if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
+        let was_last = IN_WAIT.fetch_sub(1, Ordering::AcqRel) == 1;
+        if was_last {
             e.ended = Some(Instant::now());
         }
+        was_last
     } else {
-        IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+        IN_WAIT.fetch_sub(1, Ordering::AcqRel) == 1
+    };
+    drop(episode);
+    if last_waiter {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
     }
 }
 
@@ -1788,10 +1818,29 @@ fn claim_direct(p: &Pending) -> bool {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
+struct HereNowGuard;
+
+impl HereNowGuard {
+    fn enter() -> Self {
+        HERE_NOW.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for HereNowGuard {
+    fn drop(&mut self) {
+        if HERE_NOW.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            AVAILABLE.notify_all();
+        }
+    }
+}
+
 fn make_here(p: &Pending) {
-    HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
-    HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+    {
+        let _here = HereNowGuard::enter();
+        super::blobs::in_play(|| p.make());
+    }
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
 }
@@ -2178,6 +2227,7 @@ fn start_compute_trickle() {
             let mut announced_done = false;
             let mut prev_in_active_3d = false;
             let mut active_3d_cooldown_until: Option<Instant> = None;
+            let mut last_commit_sample: Option<(Instant, bool)> = None;
             let pause_in_3d = crate::perf_flags::trickle_pause_3d();
             loop {
                 let p = {
@@ -2223,6 +2273,15 @@ fn start_compute_trickle() {
                         in_active_3d,
                         Instant::now(),
                     );
+                    let commit_low = match last_commit_sample {
+                        Some((at, low)) if at.elapsed() < TRICKLE_COMMIT_SAMPLE_INTERVAL => low,
+                        _ => {
+                            let low = SystemCommit::sample()
+                                .is_some_and(|commit| trickle_commit_headroom_low(commit.headroom()));
+                            last_commit_sample = Some((Instant::now(), low));
+                            low
+                        }
+                    };
                     if let Some(delay) = trickle_yield_delay(
                         pause_in_3d,
                         in_active_3d,
@@ -2230,7 +2289,7 @@ fn start_compute_trickle() {
                         in_3d_entry_cooldown,
                         WAITING.load(Ordering::Relaxed),
                         IN_WAIT.load(Ordering::Relaxed),
-                        DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                        commit_low,
                         crate::cardmem::is_tight(),
                         crate::cardmem::is_critical(),
                         crate::host::gpu_busy_high(),
@@ -3050,10 +3109,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+fn title_waiting_or_making(here_now: u64, in_wait: u64) -> bool {
+    here_now > 0 || in_wait > 0
+}
+
 fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        if !title_waiting_or_making(
+            HERE_NOW.load(Ordering::Acquire),
+            IN_WAIT.load(Ordering::Acquire),
+        ) && let Some(p) = queue.pop(worker)
+        {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -3783,6 +3850,18 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starter_prewarm_preserves_learned_keys_and_ignores_invalid_lines() {
+        let learned = "00000000000000000000000000000000";
+        let starter = "0123456789abcdef0123456789abcdef";
+        let mut keys = FxHashSet::default();
+        keys.insert(learned.to_owned());
+        merge_starter_pipelines(&mut keys, &format!("# catalog\n{learned}\n {starter}\r\ntruncated\n"));
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(learned));
+        assert!(keys.contains(starter));
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
@@ -5017,6 +5096,19 @@ mod tests {
     }
 
     #[test]
+    fn trickle_commit_guard_uses_two_gib_floor_and_workers_yield_to_stalled_title_threads() {
+        assert!(trickle_commit_headroom_low((2 << 30) - 1));
+        assert!(!trickle_commit_headroom_low(2 << 30));
+        assert!(drawn_commit_headroom_low(3_709 << 20));
+        assert!(!trickle_commit_headroom_low(3_709 << 20));
+
+        assert!(!title_waiting_or_making(0, 0));
+        assert!(title_waiting_or_making(1, 0));
+        assert!(title_waiting_or_making(0, 1));
+        assert!(title_waiting_or_making(1, 1));
+    }
+
+    #[test]
     fn drawn_compute_prewarm_residency_caps_at_runtime_cs_cap_and_respects_pressure() {
         // < 10 GiB tuned card caps startup prewarm drawn compute PSOs at LRU_CS_CAP_SMALL_VRAM (1,536).
         assert!(compute_prewarm_residency_room(true, false, false, 0));
@@ -5085,12 +5177,6 @@ mod tests {
 
         // >= 10 GiB or Wine or untuned cards ignore the small-VRAM prewarm cap.
         assert!(prewarm_residency_room(false, true, 100_000, 4_096));
-
-        // Debounced in-play save triggers only after hold ended, for an asked pipeline compiled cold.
-        assert!(should_schedule_in_play_save(true, true, true));
-        assert!(!should_schedule_in_play_save(false, true, true));
-        assert!(!should_schedule_in_play_save(true, false, true));
-        assert!(!should_schedule_in_play_save(true, true, false));
     }
 
     #[test]
