@@ -1,6 +1,6 @@
 <div align="center">
 
-# RAGE Workshop (`v1.4.0`)
+# RAGE Workshop (`v1.4.1`)
 
 **🇬🇧 English** &nbsp;|&nbsp; **🇷🇺 [Русский (README.ru.md)](README.ru.md)**
 
@@ -32,7 +32,19 @@
 
 ---
 
-## Patch Notes (`v1.4.0`)
+## Patch Notes (`v1.4.1`)
+
+**Fixed — Fast Cache Packing (`.pak` / `.idx`)**
+- **Incremental `O(delta)` `blobs.pak` append**: new post-session PSO blobs are appended to `blobs.pak` with a 4 MiB write buffer and only `blobs.idx` is atomically replaced instead of rewriting >1 GB from scratch every exit.
+- **Parallel read/validate & cleanup**: `pack-cache` validates new loose shader/pipeline entries across 4–12 threads, skips rewriting on `0` new entries (instant no-op), and cleans up already-packed loose files after atomic commit (`LARP_KEEP_LOOSE_CACHE=1` to keep).
+- **Single-pass launcher cache scan**: removed duplicate `WalkDir` traversal over 60k+ pipeline files in `get_cache_status_at` and skipped `pack-cache` when `loose == 0`.
+
+---
+
+<details>
+<summary>Previous Release: v1.4.0</summary>
+
+### Patch Notes (`v1.4.0`)
 
 **Added**
 - **PR `#2` integrated** (`rdj415`): 2,818 verified Series X starter pipelines, batched in-play `drawn-pipelines.txt` persistence, 2 GiB live commit headroom for compute trickle, and worker pause during synchronous PSO compiles.
@@ -49,6 +61,8 @@
 - **VISE Trainer**: added runtime `vise_core.dll` TLS Slot 0 -> title TLS slot patcher (+ `LdrRegisterDllNotification` watcher) so trainer actions (godmode, spawn, teleport, weapons) work inside `rage-workshop-port.exe`; removed static `xinput1_4.dll` import so `pack-cache` never wipes `vise.log`; added full VISE integrity check, 1-click Repair, safe uninstall, and restored `enable_luau_watch=true`.
 - **OptiScaler Hotkey**: default switched to **`Home (0x24)`** (no collision with VISE `F4/Insert` or `FGShortcutKey=End`), interactive Key Capture, `ManualInputPolling=true`, and dedicated shortcut patching without overwriting `[FrameGen]`/`[XeFG]`.
 - **Launcher Updater & Presets**: fixed `.cmd` self-update `errorlevel` + byte-size verification (`chcp 65001`), fixed SemVer `-rc.*` comparison, broke `App.tsx` `useEffect` reload cycle, fixed sticky `mfgUnlocker`, `MaxClarity1080p`/`EsportsMaxFPSBoost`/`CustomF10`, and `texLodScale_SLOD1..4` slider clamping.
+
+</details>
 
 ---
 

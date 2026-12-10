@@ -1,7 +1,7 @@
 {
   "name": "rage-workshop",
   "private": true,
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "RAGE Workshop — GTA 6 PC Port Launcher (larp / RAGE compatibility layer)",
   "type": "module",
   "scripts": {

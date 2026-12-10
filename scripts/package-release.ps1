@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v1.4.0",
+    [string]$Version = "v1.4.1",
     [string]$PortRoot = "",
     [string]$PortExePath = "",
     [string]$OutDir = "D:\work\rage-workshop\dist-release"
