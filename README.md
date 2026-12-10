@@ -41,7 +41,7 @@
 - **Unified Visual Graphics Editor**: 6 one-click profiles (`Potato` / `Low` / `Medium` / `High` / `Ultra` / `Stock`) + 5 visual categories controlling both `settings.xml` and 60+ live `settings.ini [untested]` parameters.
 - **`OptiStreamlineMFG3x` preset**: real **3× Multi-Frame Generation** via OptiScaler upscaling/overlay + native NVIDIA Streamline DLSS-G 3× (`HookOriginalNvngxOnly=true`).
 
-**Changed / Optimized (`i5-13400F` + `RTX 5060 8 GB` + `32 GB DDR4`)**
+**Changed / Optimized**
 - **8 GB VRAM anti-cliff**: automatic dynamic mip-band pressure hysteresis (`LARP_AUTO_MIP_DROP=1`), D3D12MA pool residency priorities + empty-block trimming + 4 MiB compact overflow pool, `Pool::Copies` isolated & capped (`512 MiB` on `<10 GB`), dynamic PSO LRU tightening under critical VRAM, and 8 GB `--stream-budget` raised to `3840 MB`.
 - **CPU & DX12 throughput**: fixed async compute `sends_at` post-graphics fence stall, pre-created `Hosted::texture` off `larp-submit`, merged prelude uploads into one command list, recording-thread `Step::Refresh` dedup, deferred idle `sparse` unmaps, resolution-gated `OVER` indirect clamp, fixed `xmem` E-core trap, added Win11 Soft Affinity (`SetThreadSelectedCpuSets`) + P-core ideal-processor spreading, removed `bcpack` 8 MiB zero-fill, single-lock `dstorage`, and no-device audio/DSP fast-skip.
 
