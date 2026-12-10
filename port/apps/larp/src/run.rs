@@ -113,6 +113,11 @@ pub fn run(
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
+    if matches!(console, Console::SeriesX)
+        && let Some(keys) = build.and_then(larp_game::series_x_starter_pipelines)
+    {
+        larp_hle::modules::d3d12x::configure_starter_pipelines(keys);
+    }
     say_out!("console        {}", larp_hle::console::current().name());
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;

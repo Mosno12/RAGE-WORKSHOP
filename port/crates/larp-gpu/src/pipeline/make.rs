@@ -557,6 +557,12 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+static STARTER_PIPELINES: OnceLock<&'static str> = OnceLock::new();
+
+/// Sets the starter catalog for the verified title build before it creates pipelines.
+pub fn configure_starter_pipelines(keys: &'static str) {
+    let _ = STARTER_PIPELINES.set(keys);
+}
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -603,7 +609,15 @@ fn drawn_before(key: &str) -> bool {
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn: FxHashSet<String> = super::created::drawn().into_iter().collect();
+            let mut drawn: FxHashSet<String> = super::created::drawn().into_iter().collect();
+            if keep_drawn_pipelines_enabled() && let Some(starter) = STARTER_PIPELINES.get() {
+                let before = drawn.len();
+                merge_starter_pipelines(&mut drawn, starter);
+                tracing::info!(
+                    extra = drawn.len() - before,
+                    "pipelines: added Series X starter keys to the prewarm catalog"
+                );
+            }
             tracing::info!(
                 count = drawn.len(),
                 "pipelines: graphics and compute pipelines draws/dispatches asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
@@ -611,6 +625,16 @@ fn drawn_before(key: &str) -> bool {
             drawn
         })
         .contains(key)
+}
+
+fn merge_starter_pipelines(drawn: &mut FxHashSet<String>, starter: &str) {
+    drawn.extend(
+        starter
+            .lines()
+            .map(str::trim)
+            .filter(|key| key.len() == 32 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .map(str::to_owned),
+    );
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -3773,6 +3797,18 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starter_prewarm_preserves_learned_keys_and_ignores_invalid_lines() {
+        let learned = "00000000000000000000000000000000";
+        let starter = "0123456789abcdef0123456789abcdef";
+        let mut keys = FxHashSet::default();
+        keys.insert(learned.to_owned());
+        merge_starter_pipelines(&mut keys, &format!("# catalog\n{learned}\n {starter}\r\ntruncated\n"));
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(learned));
+        assert!(keys.contains(starter));
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {

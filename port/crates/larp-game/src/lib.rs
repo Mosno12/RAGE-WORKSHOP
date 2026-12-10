@@ -36,3 +36,13 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
         .iter()
         .find(|b| b.blake3.eq_ignore_ascii_case(blake3_hex))
 }
+
+/// Early pipeline keys observed on Series X for a verified title build.
+pub fn series_x_starter_pipelines(build: &KnownBuild) -> Option<&'static str> {
+    match build.blake3 {
+        "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93" => {
+            Some(include_str!("early_pipelines/b99f876b74d4a77f.txt"))
+        }
+        _ => None,
+    }
+}
