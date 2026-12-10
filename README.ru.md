@@ -41,7 +41,7 @@
 - **Единый визуальный редактор графики**: 6 профилей в 1 клик (`Potato` / `Low` / `Medium` / `High` / `Ultra` / `Stock`) и 5 категорий для `settings.xml` + 60+ параметров `settings.ini [untested]`.
 - **Пресет `OptiStreamlineMFG3x`**: реальная **3× генерация кадров** через связку OptiScaler (апскейл/оверлей) + нативный Streamline DLSS-G MFG 3× (`HookOriginalNvngxOnly=true`).
 
-**Оптимизации порта (`i5-13400F` + `RTX 5060 8 ГБ` + `32 ГБ DDR4`)**
+**Оптимизации порта**
 - **Защита от переполнения 8 ГБ VRAM**: авто-гистерезис mip-band (`LARP_AUTO_MIP_DROP=1`), приоритеты резидентности D3D12MA + очистка пустых блоков + компактный пул 4 МиБ, изоляция и лимит `Pool::Copies` (`512 МиБ`), динамическое сжатие PSO LRU при нехватке VRAM и `--stream-budget` `3840 МБ`.
 - **Ускорение CPU и DX12**: устранён затор async compute на `sends_at`, предсоздание `Hosted::texture` вынесено с `larp-submit`, слияние prelude-команд в 1 command list, дедуп `Step::Refresh` на рабочих потоках, перенос idle `sparse` unmap на границу кадра, гейт `OVER` clamp по разрешению, фикс ловушки E-ядер `xmem`, Win11 Soft Affinity (`SetThreadSelectedCpuSets`) + распределение по физическим P-ядрам, удаление 8 МиБ zero-fill в `bcpack`, единый lock в `dstorage` и fast-skip аудио/DSP без звукового устройства.
 
