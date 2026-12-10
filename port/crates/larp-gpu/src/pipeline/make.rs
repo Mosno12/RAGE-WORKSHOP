@@ -552,6 +552,11 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+/// Pause background E-core compute trickle only while live Windows commit
+/// headroom drops below 2 GiB; unlike `DRAWN_COMMIT_LOW`, trickle releases each
+/// PSO immediately after writing its disk blob and can resume once headroom recovers.
+const TRICKLE_LOW_COMMIT_HEADROOM_BYTES: u64 = 2 << 30;
+const TRICKLE_COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -582,6 +587,10 @@ fn keep_drawn_pipelines_enabled() -> bool {
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+}
+
+fn trickle_commit_headroom_low(headroom_bytes: u64) -> bool {
+    headroom_bytes < TRICKLE_LOW_COMMIT_HEADROOM_BYTES
 }
 
 fn refresh_drawn_commit_guard() {
@@ -1571,14 +1580,21 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = episode.as_mut() {
+    let last_waiter = if let Some(e) = episode.as_mut() {
         e.waits += 1;
         e.longest = e.longest.max(waited);
-        if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
+        let was_last = IN_WAIT.fetch_sub(1, Ordering::AcqRel) == 1;
+        if was_last {
             e.ended = Some(Instant::now());
         }
+        was_last
     } else {
-        IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+        IN_WAIT.fetch_sub(1, Ordering::AcqRel) == 1
+    };
+    drop(episode);
+    if last_waiter {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
     }
 }
 
@@ -1802,10 +1818,29 @@ fn claim_direct(p: &Pending) -> bool {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
+struct HereNowGuard;
+
+impl HereNowGuard {
+    fn enter() -> Self {
+        HERE_NOW.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for HereNowGuard {
+    fn drop(&mut self) {
+        if HERE_NOW.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            AVAILABLE.notify_all();
+        }
+    }
+}
+
 fn make_here(p: &Pending) {
-    HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
-    HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+    {
+        let _here = HereNowGuard::enter();
+        super::blobs::in_play(|| p.make());
+    }
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
 }
@@ -2192,6 +2227,7 @@ fn start_compute_trickle() {
             let mut announced_done = false;
             let mut prev_in_active_3d = false;
             let mut active_3d_cooldown_until: Option<Instant> = None;
+            let mut last_commit_sample: Option<(Instant, bool)> = None;
             let pause_in_3d = crate::perf_flags::trickle_pause_3d();
             loop {
                 let p = {
@@ -2237,6 +2273,15 @@ fn start_compute_trickle() {
                         in_active_3d,
                         Instant::now(),
                     );
+                    let commit_low = match last_commit_sample {
+                        Some((at, low)) if at.elapsed() < TRICKLE_COMMIT_SAMPLE_INTERVAL => low,
+                        _ => {
+                            let low = SystemCommit::sample()
+                                .is_some_and(|commit| trickle_commit_headroom_low(commit.headroom()));
+                            last_commit_sample = Some((Instant::now(), low));
+                            low
+                        }
+                    };
                     if let Some(delay) = trickle_yield_delay(
                         pause_in_3d,
                         in_active_3d,
@@ -2244,7 +2289,7 @@ fn start_compute_trickle() {
                         in_3d_entry_cooldown,
                         WAITING.load(Ordering::Relaxed),
                         IN_WAIT.load(Ordering::Relaxed),
-                        DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                        commit_low,
                         crate::cardmem::is_tight(),
                         crate::cardmem::is_critical(),
                         crate::host::gpu_busy_high(),
@@ -3064,10 +3109,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+fn title_waiting_or_making(here_now: u64, in_wait: u64) -> bool {
+    here_now > 0 || in_wait > 0
+}
+
 fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        if !title_waiting_or_making(
+            HERE_NOW.load(Ordering::Acquire),
+            IN_WAIT.load(Ordering::Acquire),
+        ) && let Some(p) = queue.pop(worker)
+        {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -5040,6 +5093,19 @@ mod tests {
         assert!(!update_3d_entry_cooldown(&mut prev, &mut until, false, t0 + Duration::from_secs(16)));
         assert!(update_3d_entry_cooldown(&mut prev, &mut until, true, t0 + Duration::from_secs(20)));
         assert!(!update_3d_entry_cooldown(&mut prev, &mut until, true, t0 + Duration::from_secs(35)));
+    }
+
+    #[test]
+    fn trickle_commit_guard_uses_two_gib_floor_and_workers_yield_to_stalled_title_threads() {
+        assert!(trickle_commit_headroom_low((2 << 30) - 1));
+        assert!(!trickle_commit_headroom_low(2 << 30));
+        assert!(drawn_commit_headroom_low(3_709 << 20));
+        assert!(!trickle_commit_headroom_low(3_709 << 20));
+
+        assert!(!title_waiting_or_making(0, 0));
+        assert!(title_waiting_or_making(1, 0));
+        assert!(title_waiting_or_making(0, 1));
+        assert!(title_waiting_or_making(1, 1));
     }
 
     #[test]
