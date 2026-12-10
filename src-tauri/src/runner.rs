@@ -1088,9 +1088,8 @@ fn launch_process_internal(
                     }
                 } else if !cancelled && auto_pack_enabled {
                     let post_cache = get_cache_status(&cfg_after);
-                    let has_any_loose =
-                        post_cache.loose_shader_files + post_cache.loose_blob_files > 0;
-                    if has_any_loose || should_auto_pack(&pre_cache, &post_cache, is_first_compile) {
+                    let total_loose = post_cache.loose_shader_files + post_cache.loose_blob_files;
+                    if total_loose > 0 {
                         if dev_log_enabled {
                             let _ = app_w.emit(
                                 "game-log",
@@ -1106,7 +1105,10 @@ fn launch_process_internal(
                                 task_id: "pack-auto".into(),
                                 phase: "packing".into(),
                                 percent: 25.0,
-                                message: "Packing compiled shaders & pipelines into shaders.pak / blobs.pak...".into(),
+                                message: format!(
+                                    "Packing {} shaders & {} PSOs into shaders.pak / blobs.pak...",
+                                    post_cache.loose_shader_files, post_cache.loose_blob_files
+                                ),
                                 speed_mb_s: None,
                                 done: false,
                                 error: None,
@@ -1778,20 +1780,26 @@ pub fn get_cache_status_at(cache_dir: &Path) -> CacheStatus {
     let mut total_cache_bytes = 0u64;
 
     if shaders_dir.is_dir() {
-        for entry in WalkDir::new(&shaders_dir).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                total_cache_bytes += sz;
-                let fname = entry.file_name().to_string_lossy();
-                if !is_non_loose_cache_file(&fname) {
-                    if let Some(parent) = entry.path().parent() {
-                        let parent_name = parent
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("");
-                        if is_two_hex_dir(parent_name) && parent.parent() == Some(shaders_dir.as_path())
-                        {
-                            loose_shader_files += 1;
+        if let Ok(rd) = fs::read_dir(&shaders_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_file() {
+                    total_cache_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                } else if ft.is_dir() {
+                    let dir_name = entry.file_name().to_string_lossy().to_string();
+                    if is_two_hex_dir(&dir_name) {
+                        if let Ok(files) = fs::read_dir(&path) {
+                            for f in files.flatten() {
+                                if f.file_type().is_ok_and(|t| t.is_file()) {
+                                    let fname_os = f.file_name();
+                                    let fname = fname_os.to_string_lossy();
+                                    if !is_non_loose_cache_file(&fname) {
+                                        loose_shader_files += 1;
+                                    }
+                                    total_cache_bytes += f.metadata().map(|m| m.len()).unwrap_or(0);
+                                }
+                            }
                         }
                     }
                 }
@@ -1800,24 +1808,26 @@ pub fn get_cache_status_at(cache_dir: &Path) -> CacheStatus {
     }
 
     if pipelines_dir.is_dir() {
-        for entry in WalkDir::new(&pipelines_dir).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                total_cache_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            }
-        }
-
-        // Select the most recently modified `pipelines/blobs-*` directory.
+        // Single-pass scan: sum top-level files, locate the most recently active `blobs-*` dir,
+        // and count loose files inside the active dir without traversing 60k+ files twice!
         let mut best_dir: Option<(SystemTime, u64, String, PathBuf)> = None;
+        let mut blob_dirs: Vec<PathBuf> = Vec::new();
         if let Ok(rd) = fs::read_dir(&pipelines_dir) {
             for entry in rd.flatten() {
                 let path = entry.path();
-                if !path.is_dir() {
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_file() {
+                    total_cache_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    continue;
+                }
+                if !ft.is_dir() {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !name.to_ascii_lowercase().starts_with("blobs-") {
+                if !name.to_ascii_lowercase().starts_with("blobs") {
                     continue;
                 }
+                blob_dirs.push(path.clone());
                 let mtime = blob_dir_activity_time(&path);
                 let idx_count = parse_blobs_idx_count(&path.join("blobs.idx"));
                 let replace = match &best_dir {
@@ -1834,25 +1844,39 @@ pub fn get_cache_status_at(cache_dir: &Path) -> CacheStatus {
             }
         }
 
+        // Add `.pak`/`.idx` sizes for non-active blob dirs cheaply (avoid scanning 256 subdirs of old dirs).
+        let active_dir_path = best_dir.as_ref().map(|(_, _, _, p)| p.clone());
+        for dir in &blob_dirs {
+            if active_dir_path.as_ref() == Some(dir) {
+                continue;
+            }
+            for f in ["blobs.pak", "blobs.idx"] {
+                total_cache_bytes += fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0);
+            }
+        }
+
         if let Some((_, idx_count, name, active_path)) = best_dir {
             active_blob_dir = Some(name);
             blobs_pak_bytes = fs::metadata(active_path.join("blobs.pak"))
                 .map(|m| m.len())
                 .unwrap_or(0);
+            let idx_bytes = fs::metadata(active_path.join("blobs.idx"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            total_cache_bytes += blobs_pak_bytes + idx_bytes;
             packed_blob_count = idx_count;
 
-            // Count only real loose blob files inside `<active_blob_dir>/<2-hex>/`.
+            // Single pass over `<active_blob_dir>/<2-hex>/` for loose count + byte size.
             if let Ok(rd) = fs::read_dir(&active_path) {
                 for sub in rd.flatten() {
-                    let sub_path = sub.path();
-                    if !sub_path.is_dir() {
+                    if !sub.file_type().is_ok_and(|t| t.is_dir()) {
                         continue;
                     }
                     let sub_name = sub.file_name().to_string_lossy().to_string();
                     if !is_two_hex_dir(&sub_name) {
                         continue;
                     }
-                    if let Ok(files) = fs::read_dir(&sub_path) {
+                    if let Ok(files) = fs::read_dir(sub.path()) {
                         for f in files.flatten() {
                             if f.file_type().is_ok_and(|t| t.is_file()) {
                                 let fname_os = f.file_name();
@@ -1860,6 +1884,7 @@ pub fn get_cache_status_at(cache_dir: &Path) -> CacheStatus {
                                 if !is_non_loose_cache_file(&fname) {
                                     loose_blob_files += 1;
                                 }
+                                total_cache_bytes += f.metadata().map(|m| m.len()).unwrap_or(0);
                             }
                         }
                     }

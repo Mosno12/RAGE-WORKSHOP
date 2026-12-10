@@ -1511,62 +1511,336 @@ fn is_hex_subdir(name: &std::ffi::OsStr) -> bool {
     s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn keep_loose_cache_files() -> bool {
+    std::env::var("LARP_KEEP_LOOSE_CACHE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn pack_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 12)
+}
+
+fn parallel_remove_files(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let workers = pack_worker_count().min(paths.len().max(1));
+    if workers <= 1 || paths.len() < 32 {
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+        return;
+    }
+    let chunk_size = paths.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        for chunk in paths.chunks(chunk_size) {
+            s.spawn(move || {
+                for p in chunk {
+                    let _ = std::fs::remove_file(p);
+                }
+            });
+        }
+    });
+}
+
+fn validate_loose_blob(path: &Path) -> Option<(Vec<u8>, [u8; 16])> {
+    let bytes = std::fs::read(path).ok()?;
+    let valid = bytes.len() > HEADER
+        && &bytes[..8] == TAG
+        && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64;
+    if !valid {
+        return None;
+    }
+    let payload = &bytes[HEADER..];
+    let hash: [u8; 16] = blake3::hash(payload).as_bytes()[..16].try_into().unwrap_or_default();
+    if hash != bytes[16..HEADER] {
+        return None;
+    }
+    u32::try_from(payload.len()).ok()?;
+    Some((payload.to_vec(), hash))
+}
+
+fn write_blob_index_atomic(
+    dir: &Path,
+    records: &mut [([u8; 16], u64, u32, [u8; 16])],
+) -> anyhow::Result<()> {
+    use std::io::{BufWriter, Write};
+    records.sort_unstable_by_key(|r| r.0);
+    let pid = std::process::id();
+    let idx_tmp = dir.join(format!("{PACK_INDEX_FILE}.{pid}.tmp"));
+    let idx_final = dir.join(PACK_INDEX_FILE);
+    let mut idx_out = BufWriter::with_capacity(512 << 10, std::fs::File::create(&idx_tmp)?);
+    idx_out.write_all(PACK_IDX_MAGIC)?;
+    idx_out.write_all(&(records.len() as u64).to_le_bytes())?;
+    for &(key, off, len, hash) in records.iter() {
+        idx_out.write_all(&key)?;
+        idx_out.write_all(&off.to_le_bytes())?;
+        idx_out.write_all(&len.to_le_bytes())?;
+        idx_out.write_all(&0u32.to_le_bytes())?;
+        idx_out.write_all(&hash)?;
+    }
+    idx_out.flush()?;
+    drop(idx_out);
+    let _ = std::fs::remove_file(&idx_final);
+    std::fs::rename(&idx_tmp, &idx_final)?;
+    Ok(())
+}
+
+/// Validates and streams `keys` in bounded parallel chunks (keeping peak RAM small while saturating
+/// NVMe random IOPS + CPU cores), returning `(written_bytes, skipped, successfully_packed_paths)`.
+fn append_loose_blobs_parallel<W: std::io::Write>(
+    keys: &[([u8; 16], PathBuf)],
+    pak_out: &mut W,
+    offset: &mut u64,
+    records: &mut Vec<([u8; 16], u64, u32, [u8; 16])>,
+) -> anyhow::Result<(u64, Vec<PathBuf>)> {
+    const BATCH_SIZE: usize = 512;
+    let workers = pack_worker_count();
+    let mut skipped = 0u64;
+    let mut packed_paths = Vec::with_capacity(keys.len());
+
+    for batch in keys.chunks(BATCH_SIZE) {
+        let validated: Vec<Option<([u8; 16], Vec<u8>, [u8; 16], PathBuf)>> = if batch.len() < 16 {
+            batch
+                .iter()
+                .map(|(k, p)| validate_loose_blob(p).map(|(payload, hash)| (*k, payload, hash, p.clone())))
+                .collect()
+        } else {
+            let chunk_len = batch.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for sub in batch.chunks(chunk_len) {
+                    handles.push(s.spawn(move || {
+                        sub.iter()
+                            .map(|(k, p)| {
+                                validate_loose_blob(p)
+                                    .map(|(payload, hash)| (*k, payload, hash, p.clone()))
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut merged = Vec::with_capacity(batch.len());
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        merged.extend(part);
+                    }
+                }
+                merged
+            })
+        };
+
+        for item in validated {
+            let Some((key, payload, hash, path)) = item else {
+                skipped += 1;
+                continue;
+            };
+            let len = payload.len() as u32;
+            pak_out.write_all(&payload)?;
+            records.push((key, *offset, len, hash));
+            *offset += u64::from(len);
+            packed_paths.push(path);
+        }
+    }
+    Ok((skipped, packed_paths))
+}
+
 fn pack_one_blob_dir(dir: &Path) -> anyhow::Result<(u64, u64, u64)> {
     use std::io::{BufWriter, Write};
 
-    // Collect loose entries first so repaired loose blobs override older packed ones.
-    let mut loose_keys: HashMap<[u8; 16], PathBuf> = HashMap::new();
-    let mut skipped = 0u64;
+    let existing = PackArchive::open(dir);
+    let idx_mtime = std::fs::metadata(dir.join(PACK_INDEX_FILE))
+        .and_then(|m| m.modified())
+        .ok();
+
+    // Scan 00..ff hex subdirectories in parallel so 60k+ loose entries are enumerated rapidly.
+    let mut hex_dirs: Vec<(String, PathBuf)> = Vec::new();
     if let Ok(read_dir) = std::fs::read_dir(dir) {
         for sub in read_dir.flatten() {
             let sub_path = sub.path();
-            if !sub_path.is_dir() || !is_hex_subdir(&sub.file_name()) {
-                continue;
+            if sub_path.is_dir() && is_hex_subdir(&sub.file_name()) {
+                hex_dirs.push((sub.file_name().to_string_lossy().into_owned(), sub_path));
             }
-            let prefix = sub.file_name().to_string_lossy().into_owned();
-            if let Ok(files) = std::fs::read_dir(&sub_path) {
+        }
+    }
+
+    let workers = pack_worker_count();
+    let scanned: Vec<([u8; 16], PathBuf, Option<std::time::SystemTime>)> = if hex_dirs.len() >= 16 {
+        let chunk_len = hex_dirs.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in hex_dirs.chunks(chunk_len) {
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    for (prefix, sub_path) in chunk {
+                        if let Ok(files) = std::fs::read_dir(sub_path) {
+                            for entry in files.flatten() {
+                                let Ok(ft) = entry.file_type() else { continue };
+                                if !ft.is_file() {
+                                    continue;
+                                }
+                                let rest = entry.file_name().to_string_lossy().into_owned();
+                                let full_hex = format!("{prefix}{rest}");
+                                if let Some(key) = parse_key16(&full_hex) {
+                                    let mtime = if idx_mtime.is_some() {
+                                        entry.metadata().and_then(|m| m.modified()).ok()
+                                    } else {
+                                        None
+                                    };
+                                    local.push((key, entry.path(), mtime));
+                                }
+                            }
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::new();
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    all.extend(part);
+                }
+            }
+            all
+        })
+    } else {
+        let mut all = Vec::new();
+        for (prefix, sub_path) in &hex_dirs {
+            if let Ok(files) = std::fs::read_dir(sub_path) {
                 for entry in files.flatten() {
-                    let path = entry.path();
-                    if !path.is_file() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if !ft.is_file() {
                         continue;
                     }
                     let rest = entry.file_name().to_string_lossy().into_owned();
                     let full_hex = format!("{prefix}{rest}");
                     if let Some(key) = parse_key16(&full_hex) {
-                        loose_keys.insert(key, path);
+                        let mtime = if idx_mtime.is_some() {
+                            entry.metadata().and_then(|m| m.modified()).ok()
+                        } else {
+                            None
+                        };
+                        all.push((key, entry.path(), mtime));
                     }
                 }
             }
         }
-    }
+        all
+    };
 
-    let existing = PackArchive::open(dir);
-    if loose_keys.is_empty() && existing.is_none() {
+    if scanned.is_empty() && existing.is_none() {
         return Ok((0, 0, 0));
     }
 
+    let mut already_packed_paths: Vec<PathBuf> = Vec::new();
+    let mut to_pack: HashMap<[u8; 16], PathBuf> = HashMap::new();
+    let mut has_overwrite = false;
+
+    for (key, path, mtime) in scanned {
+        if let Some(old) = &existing {
+            if old.entries.contains_key(&key) {
+                let is_newer = match (mtime, idx_mtime) {
+                    (Some(fm), Some(im)) => fm > im,
+                    _ => false,
+                };
+                if !is_newer {
+                    already_packed_paths.push(path);
+                    continue;
+                }
+                has_overwrite = true;
+            }
+        }
+        to_pack.insert(key, path);
+    }
+
+    let keep_loose = keep_loose_cache_files();
+
+    // Fast-path 1: Everything is already safely inside `blobs.pak` + `blobs.idx` -> 0 bytes rewritten!
+    if to_pack.is_empty() {
+        if let Some(old) = existing {
+            let count = old.entries.len() as u64;
+            let total_bytes = old.data_len;
+            drop(old);
+            if !keep_loose && !already_packed_paths.is_empty() {
+                parallel_remove_files(&already_packed_paths);
+            }
+            return Ok((count, total_bytes, 0));
+        }
+        return Ok((0, 0, 0));
+    }
+
+    let mut keys: Vec<([u8; 16], PathBuf)> = to_pack.into_iter().collect();
+    keys.sort_unstable_by_key(|(k, _)| *k);
+
+    let pak_final = dir.join(PACK_DATA_FILE);
+
+    // Fast-path 2: O(delta) incremental append! Only new blobs are read, validated, and appended to
+    // the end of `blobs.pak`, then only the compact `blobs.idx` is atomically replaced.
+    if !has_overwrite
+        && let Some(old) = existing
+        && std::fs::metadata(&pak_final).is_ok_and(|m| m.len() == old.data_len)
+    {
+        let mut offset = old.data_len;
+        let mut records: Vec<([u8; 16], u64, u32, [u8; 16])> = old
+            .entries
+            .iter()
+            .map(|(&k, e)| (k, e.offset, e.len, e.hash))
+            .collect();
+        records.reserve(keys.len());
+        // Release the read-only mmap before opening `blobs.pak` for append on Windows.
+        drop(old);
+
+        let pak_file = std::fs::OpenOptions::new().append(true).open(&pak_final)?;
+        let mut pak_out = BufWriter::with_capacity(4 << 20, pak_file);
+        let (skipped, packed_paths) =
+            append_loose_blobs_parallel(&keys, &mut pak_out, &mut offset, &mut records)?;
+        pak_out.flush()?;
+        drop(pak_out);
+
+        write_blob_index_atomic(dir, &mut records)?;
+        if !keep_loose {
+            parallel_remove_files(&packed_paths);
+            parallel_remove_files(&already_packed_paths);
+        }
+        return Ok((records.len() as u64, offset, skipped));
+    }
+
+    // Full rebuild path (initial pack or overwritten/repaired loose entries): parallel read + 4 MiB write buffer.
+    let existing = PackArchive::open(dir);
     let pid = std::process::id();
     let pak_tmp = dir.join(format!("{PACK_DATA_FILE}.{pid}.tmp"));
-    let idx_tmp = dir.join(format!("{PACK_INDEX_FILE}.{pid}.tmp"));
-    let pak_final = dir.join(PACK_DATA_FILE);
-    let idx_final = dir.join(PACK_INDEX_FILE);
-
-    let mut pak_out = BufWriter::with_capacity(1 << 20, std::fs::File::create(&pak_tmp)?);
+    let mut pak_out = BufWriter::with_capacity(4 << 20, std::fs::File::create(&pak_tmp)?);
     let mut records: Vec<([u8; 16], u64, u32, [u8; 16])> =
-        Vec::with_capacity(loose_keys.len() + existing.as_ref().map_or(0, |e| e.entries.len()));
+        Vec::with_capacity(keys.len() + existing.as_ref().map_or(0, |e| e.entries.len()));
     let mut offset = 0u64;
+    let mut skipped = 0u64;
 
-    // 1. Copy surviving entries from any prior `blobs.pak` not superseded by a loose file.
     if let Some(old) = &existing {
-        let mut old_keys: Vec<[u8; 16]> = old.entries.keys().copied().filter(|k| !loose_keys.contains_key(k)).collect();
+        let overwrite_set: std::collections::HashSet<[u8; 16]> = keys.iter().map(|(k, _)| *k).collect();
+        let mut old_keys: Vec<[u8; 16]> = old
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| !overwrite_set.contains(k))
+            .collect();
         old_keys.sort_unstable();
         for key in old_keys {
             let entry = old.entries[&key];
-            let bytes = if let Some(mapped) = &old.mapped {
-                mapped.slice(entry.offset, entry.len).map(|s| s.to_vec())
+            let slice_opt = old.mapped.as_ref().and_then(|m| m.slice(entry.offset, entry.len));
+            if let Some(bytes) = slice_opt {
+                if blake3::hash(bytes).as_bytes()[..16] != entry.hash {
+                    skipped += 1;
+                    continue;
+                }
+                pak_out.write_all(bytes)?;
+                records.push((key, offset, entry.len, entry.hash));
+                offset += u64::from(entry.len);
             } else {
                 use std::os::windows::fs::FileExt;
-                std::fs::File::open(&old.data_path).ok().and_then(|f| {
+                let bytes = std::fs::File::open(&old.data_path).ok().and_then(|f| {
                     let mut buf = vec![0u8; entry.len as usize];
                     let mut got = 0usize;
                     while got < buf.len() {
@@ -1577,78 +1851,38 @@ fn pack_one_blob_dir(dir: &Path) -> anyhow::Result<(u64, u64, u64)> {
                         got += n;
                     }
                     Some(buf)
-                })
-            };
-            let Some(bytes) = bytes else {
-                skipped += 1;
-                continue;
-            };
-            if blake3::hash(&bytes).as_bytes()[..16] != entry.hash {
-                skipped += 1;
-                continue;
+                });
+                let Some(bytes) = bytes else {
+                    skipped += 1;
+                    continue;
+                };
+                if blake3::hash(&bytes).as_bytes()[..16] != entry.hash {
+                    skipped += 1;
+                    continue;
+                }
+                pak_out.write_all(&bytes)?;
+                records.push((key, offset, entry.len, entry.hash));
+                offset += u64::from(entry.len);
             }
-            let Ok(len) = u32::try_from(bytes.len()) else {
-                skipped += 1;
-                continue;
-            };
-            pak_out.write_all(&bytes)?;
-            records.push((key, offset, len, entry.hash));
-            offset += u64::from(len);
         }
     }
 
-    // 2. Append validated loose `VICBLOB1` entries in deterministic key order.
-    let mut keys: Vec<([u8; 16], PathBuf)> = loose_keys.into_iter().collect();
-    keys.sort_unstable_by_key(|(k, _)| *k);
-    for (key, path) in keys {
-        let Ok(bytes) = std::fs::read(&path) else {
-            skipped += 1;
-            continue;
-        };
-        let valid = bytes.len() > HEADER
-            && &bytes[..8] == TAG
-            && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64;
-        if !valid {
-            skipped += 1;
-            continue;
-        }
-        let payload = &bytes[HEADER..];
-        let hash: [u8; 16] = blake3::hash(payload).as_bytes()[..16].try_into().unwrap_or_default();
-        if hash != bytes[16..HEADER] {
-            skipped += 1;
-            continue;
-        }
-        let Ok(len) = u32::try_from(payload.len()) else {
-            skipped += 1;
-            continue;
-        };
-        pak_out.write_all(payload)?;
-        records.push((key, offset, len, hash));
-        offset += u64::from(len);
-    }
+    let (loose_skipped, packed_paths) =
+        append_loose_blobs_parallel(&keys, &mut pak_out, &mut offset, &mut records)?;
+    skipped += loose_skipped;
     pak_out.flush()?;
     drop(pak_out);
     // Drop prior mmap before replacing `blobs.pak` on Windows.
     drop(existing);
 
-    records.sort_unstable_by_key(|r| r.0);
-    let mut idx_out = BufWriter::with_capacity(256 << 10, std::fs::File::create(&idx_tmp)?);
-    idx_out.write_all(PACK_IDX_MAGIC)?;
-    idx_out.write_all(&(records.len() as u64).to_le_bytes())?;
-    for &(key, off, len, hash) in &records {
-        idx_out.write_all(&key)?;
-        idx_out.write_all(&off.to_le_bytes())?;
-        idx_out.write_all(&len.to_le_bytes())?;
-        idx_out.write_all(&0u32.to_le_bytes())?;
-        idx_out.write_all(&hash)?;
-    }
-    idx_out.flush()?;
-    drop(idx_out);
-
     let _ = std::fs::remove_file(&pak_final);
     std::fs::rename(&pak_tmp, &pak_final)?;
-    let _ = std::fs::remove_file(&idx_final);
-    std::fs::rename(&idx_tmp, &idx_final)?;
+    write_blob_index_atomic(dir, &mut records)?;
+
+    if !keep_loose {
+        parallel_remove_files(&packed_paths);
+        parallel_remove_files(&already_packed_paths);
+    }
 
     Ok((records.len() as u64, offset, skipped))
 }
@@ -1775,6 +2009,48 @@ mod zero_copy_tests {
         }
 
         drop(found);
+        drop(pack);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_one_blob_dir_incremental_append_noop_and_cleanup() {
+        let dir = temp_dir("incremental_append");
+        let k1 = "00112233445566778899aabbccddeeff";
+        let k2 = "ffeeddccbbaa99887766554433221100";
+        let p1 = b"initial-packed-pipeline-blob-payload-1";
+        let p2 = b"appended-incremental-pipeline-blob-payload-2";
+
+        let l1 = path_of(&dir, k1);
+        std::fs::create_dir_all(l1.parent().unwrap()).unwrap();
+        let mut r1 = header(p1).to_vec();
+        r1.extend_from_slice(p1);
+        std::fs::write(&l1, &r1).unwrap();
+
+        // 1. Initial full pack creates blobs.pak/blobs.idx and cleans up packed loose file.
+        let (c1, b1, s1) = pack_one_blob_dir(&dir).expect("initial pack");
+        assert_eq!((c1, b1, s1), (1, p1.len() as u64, 0));
+        assert!(!l1.exists(), "packed loose blob should be removed after atomic commit");
+
+        // 2. Immediate second pack is a no-op with identical count/size.
+        let (c_noop, b_noop, s_noop) = pack_one_blob_dir(&dir).expect("noop pack");
+        assert_eq!((c_noop, b_noop, s_noop), (1, p1.len() as u64, 0));
+
+        // 3. Add one new loose blob -> O(delta) append preserves k1 and appends k2.
+        let l2 = path_of(&dir, k2);
+        std::fs::create_dir_all(l2.parent().unwrap()).unwrap();
+        let mut r2 = header(p2).to_vec();
+        r2.extend_from_slice(p2);
+        std::fs::write(&l2, &r2).unwrap();
+
+        let (c2, b2, s2) = pack_one_blob_dir(&dir).expect("incremental append");
+        assert_eq!((c2, b2, s2), (2, (p1.len() + p2.len()) as u64, 0));
+        assert!(!l2.exists(), "newly appended loose blob should be removed");
+
+        let pack = PackArchive::open(&dir).expect("open appended pack");
+        assert_eq!(pack.read(k1, true).unwrap().as_bytes(), Some(&p1[..]));
+        assert_eq!(pack.read(k2, true).unwrap().as_bytes(), Some(&p2[..]));
+
         drop(pack);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -791,7 +791,7 @@ fn write_pack(path: &Path, map: &BTreeMap<[u8; 32], Vec<u8>>) -> anyhow::Result<
 
     let write_res = (|| -> anyhow::Result<()> {
         let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        let mut w = BufWriter::new(file);
+        let mut w = BufWriter::with_capacity(4 << 20, file);
         w.write_all(SHPK_MAGIC)?;
         w.write_all(&SHPK_VERSION.to_le_bytes())?;
         w.write_all(&entry_count.to_le_bytes())?;
@@ -857,9 +857,44 @@ fn parse_hex_key(bucket: &str, name: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+fn keep_loose_shader_files() -> bool {
+    std::env::var("LARP_KEEP_LOOSE_CACHE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn remove_shader_files_parallel(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(paths.len());
+    if workers <= 1 || paths.len() < 32 {
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+        return;
+    }
+    let chunk = paths.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        for slice in paths.chunks(chunk) {
+            s.spawn(move || {
+                for p in slice {
+                    let _ = std::fs::remove_file(p);
+                }
+            });
+        }
+    });
+}
+
 /// Packs loose `00..ff` shader cache files (and any existing `shaders.pak`
 /// entries) under `dir` into a single sorted-TOC `shaders.pak` (`SHPK` v1)
-/// archive, preserving loose files and skipping corrupt entries.
+/// archive, skipping already-packed entries, reading/decoding new files in
+/// parallel, and removing loose copies once atomically committed (unless
+/// `LARP_KEEP_LOOSE_CACHE=1`).
 pub fn pack_cache_dir(dir: &Path) -> anyhow::Result<String> {
     flush_async_writes();
     larp_core::ensure_outside_repo(dir)?;
@@ -867,11 +902,16 @@ pub fn pack_cache_dir(dir: &Path) -> anyhow::Result<String> {
         return Ok(format!("0 entries ({} does not exist yet)", dir.display()));
     }
 
+    let pack_path = dir.join(PACK_FILE);
+    let pack_next_path = dir.join(PACK_NEXT_FILE);
+    let had_existing_pack = pack_path.is_file() && !pack_next_path.is_file();
+    let existing_pack_bytes = std::fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0);
+
     let mut entries: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
     // Preserve any existing valid entries from `shaders.pak` and `shaders.pak.next`.
-    for existing in [dir.join(PACK_FILE), dir.join(PACK_NEXT_FILE)] {
+    for existing in [&pack_path, &pack_next_path] {
         if existing.is_file()
-            && let Ok(raw) = std::fs::read(&existing)
+            && let Ok(raw) = std::fs::read(existing)
             && let Ok(view) = PackView::parse(&raw)
         {
             for (k, payload) in view.iter() {
@@ -880,8 +920,9 @@ pub fn pack_cache_dir(dir: &Path) -> anyhow::Result<String> {
         }
     }
 
-    let mut loose_added = 0usize;
-    let mut skipped_corrupt = 0usize;
+    let mut already_packed_paths: Vec<PathBuf> = Vec::new();
+    let mut new_files: Vec<([u8; 32], PathBuf)> = Vec::new();
+
     for bucket_ent in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?
     {
         let Ok(bucket_ent) = bucket_ent else { continue };
@@ -912,21 +953,89 @@ pub fn pack_cache_dir(dir: &Path) -> anyhow::Result<String> {
             let Some(key) = parse_hex_key(bucket_str, name_str) else {
                 continue;
             };
-            let Ok(bytes) = std::fs::read(file_ent.path()) else {
-                skipped_corrupt += 1;
-                continue;
-            };
-            if decode(&bytes).is_some() {
-                entries.insert(key, bytes);
-                loose_added += 1;
+            if entries.contains_key(&key) {
+                already_packed_paths.push(file_ent.path());
             } else {
-                skipped_corrupt += 1;
+                new_files.push((key, file_ent.path()));
             }
         }
     }
 
-    let pack_path = dir.join(PACK_FILE);
+    let keep_loose = keep_loose_shader_files();
+
+    // Fast-path: no newly compiled loose shaders -> skip rewriting `shaders.pak` completely!
+    if new_files.is_empty() && had_existing_pack && !entries.is_empty() {
+        if !keep_loose && !already_packed_paths.is_empty() {
+            remove_shader_files_parallel(&already_packed_paths);
+        }
+        let mib = existing_pack_bytes as f64 / (1024.0 * 1024.0);
+        return Ok(format!(
+            "packed {} entries (0 new, up to date, {mib:.1} MiB) -> {}",
+            entries.len(),
+            pack_path.display()
+        ));
+    }
+
+    // Parallel read & decode validation for all new loose shader files.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 12);
+    let mut loose_added = 0usize;
+    let mut skipped_corrupt = 0usize;
+    let mut newly_packed_paths: Vec<PathBuf> = Vec::with_capacity(new_files.len());
+
+    let decoded_batches: Vec<Option<([u8; 32], Vec<u8>, PathBuf)>> = if new_files.len() < 16 {
+        new_files
+            .into_iter()
+            .map(|(key, path)| {
+                let bytes = std::fs::read(&path).ok()?;
+                decode(&bytes)?;
+                Some((key, bytes, path))
+            })
+            .collect()
+    } else {
+        let chunk_len = new_files.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in new_files.chunks(chunk_len) {
+                handles.push(s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(key, path)| {
+                            let bytes = std::fs::read(path).ok()?;
+                            decode(&bytes)?;
+                            Some((*key, bytes, path.clone()))
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut merged = Vec::with_capacity(new_files.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        })
+    };
+
+    for item in decoded_batches {
+        if let Some((key, bytes, path)) = item {
+            entries.insert(key, bytes);
+            newly_packed_paths.push(path);
+            loose_added += 1;
+        } else {
+            skipped_corrupt += 1;
+        }
+    }
+
     let (file_bytes, published) = write_pack(&pack_path, &entries)?;
+    if !keep_loose && published == pack_path {
+        remove_shader_files_parallel(&newly_packed_paths);
+        remove_shader_files_parallel(&already_packed_paths);
+    }
+
     let mib = file_bytes as f64 / (1024.0 * 1024.0);
     if skipped_corrupt > 0 {
         Ok(format!(
@@ -1482,12 +1591,28 @@ mod unit_tests {
         let msg = pack_cache_dir(&dir).unwrap();
         assert!(msg.contains("packed 2 entries"), "unexpected summary: {msg}");
 
+        // Second pack with no new loose files is an instant no-op.
+        let msg_noop = pack_cache_dir(&dir).unwrap();
+        assert!(
+            msg_noop.contains("0 new, up to date"),
+            "expected no-op summary: {msg_noop}"
+        );
+
+        // Adding a 3rd loose shader merges cleanly with existing shaders.pak entries.
+        let (k3, rk3) = make_key("shader-extra.dxil", SHADER_CACHE_VERSION, &[b"three"]);
+        let s3 = dummy_shader(48, 0xCC);
+        write_atomic(&cache, &k3, &encode(&s3)).unwrap();
+        let msg3 = pack_cache_dir(&dir).unwrap();
+        assert!(msg3.contains("packed 3 entries"), "unexpected merge summary: {msg3}");
+
         let pak_path = open_pack_path(&dir).expect("shaders.pak present");
         let mapped = MappedPack::open(&pak_path).expect("mmap shaders.pak");
         let got1 = decode(mapped.get(&rk1).expect("k1 in pack")).unwrap();
         let got2 = decode(mapped.get(&rk2).expect("k2 in pack")).unwrap();
+        let got3 = decode(mapped.get(&rk3).expect("k3 in pack")).unwrap();
         assert_eq!(got1.dxil, s1.dxil);
         assert_eq!(got2.dxil, s2.dxil);
+        assert_eq!(got3.dxil, s3.dxil);
         assert!(mapped.get(&[0xEE; 32]).is_none());
         drop(mapped);
 
