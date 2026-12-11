@@ -944,7 +944,11 @@ impl Lanes {
         let staged = self.staged;
         let staging = self.staging;
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
-        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        // A request that stages nothing (a memory source) is never held
+        // back by staging, even while an oversized request has `staged`
+        // past the budget: it cannot starve anyone of bytes it does not
+        // take.
+        let fits = |bytes: u64| bytes == 0 || staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
             .lanes

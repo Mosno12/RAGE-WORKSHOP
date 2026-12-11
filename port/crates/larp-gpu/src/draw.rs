@@ -2797,6 +2797,11 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     let Some(old) = old.filter(|v| v.len() == new.len()) else {
         return 0..new.len();
     };
+    // Nothing changed is the common case: slice equality is a memcmp (SIMD),
+    // where the scan below walks a word at a time.
+    if old == new {
+        return 0..0;
+    }
     let Some(first) = old.iter().zip(new).position(|(a, b)| a != b) else {
         return 0..0;
     };
