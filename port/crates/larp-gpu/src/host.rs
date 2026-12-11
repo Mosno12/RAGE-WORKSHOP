@@ -4858,8 +4858,28 @@ fn record_plane_pass(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
-    for slice in 0..slices {
-        for mip in 0..mips {
+    for mip in 0..mips {
+        let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
+        // The viewport and scissor are the mip's, not the slice's: set once
+        // for all its slices.
+        // SAFETY: an open list.
+        unsafe {
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+        }
+        for slice in 0..slices {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -4888,7 +4908,6 @@ fn record_plane_pass(
                 ..Default::default()
             };
             let target = host.dsv(depth, Some(&target));
-            let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: pass.cpu + (slot * pass.step) as usize,
             };
@@ -4903,20 +4922,6 @@ fn record_plane_pass(
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
-                list.RSSetViewports(&[D3D12_VIEWPORT {
-                    TopLeftX: 0.0,
-                    TopLeftY: 0.0,
-                    Width: width as f32,
-                    Height: height as f32,
-                    MinDepth: 0.0,
-                    MaxDepth: 1.0,
-                }]);
-                list.RSSetScissorRects(&[RECT {
-                    left: 0,
-                    top: 0,
-                    right: width as i32,
-                    bottom: height as i32,
-                }]);
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
