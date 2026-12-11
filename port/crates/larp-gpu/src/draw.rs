@@ -1352,15 +1352,29 @@ impl Built {
         }
     }
 
-    /// Notes the entries a bind reads (its stage's named entries and the
-    /// ones it picks beside them) in `read_before`.
+    /// The entry words this stage reads through picks that no bind read
+    /// before: a slot it picks may point at a view staged since, whose word
+    /// the standing list does not have (the per-entry path below resolves
+    /// it). The named entries are covered by `read_before_has`.
+    fn stand_read_unused(&self, reads: &Reads<'_>) -> bool {
+        reads.picks.iter().all(|&k| reads.names(k))
+    }
+
+    /// Notes the entries this bind reads (its stage's named entries and the
+    /// ones it picks beside them) in `read_before`, replacing what a bind
+    /// before noted: the fast path in [`State::stand`] may skip resolving an
+    /// entry only if the bind that built the words now standing read it.
+    /// Accumulating across binds (or across a `Built` box recycled by
+    /// [`Built::reuse`] / the slot LRU, whose words are another list's)
+    /// would let a slot claim "read" for a word it was never resolved to.
     fn note_reads(&mut self, reads: &Reads<'_>) {
+        self.read_before.clear();
         let words = reads.bits.len();
         if self.read_before.len() < words {
             self.read_before.resize(words, 0);
         }
         for (i, &w) in reads.bits.iter().enumerate() {
-            self.read_before[i] |= w;
+            self.read_before[i] = w;
         }
         for &k in reads.picks {
             let i = k as usize / 64;
@@ -1369,6 +1383,25 @@ impl Built {
             }
             self.read_before[i] |= 1 << (k % 64);
         }
+    }
+
+    /// Whether every entry `reads` names or picks has a word in this list
+    /// (`at[k] != 0`): the fast path may only skip resolving entries the
+    /// standing list already places. (A slot the layout never named reads
+    /// the null word in the slow path; skipping it here would leave the
+    /// post-`stand` consumer with no place for it.)
+    fn reads_placed(&self, reads: &Reads<'_>) -> bool {
+        reads.bits.iter().enumerate().all(|(word, &bits)| {
+            let mut bits = bits;
+            while bits != 0 {
+                let k = word * 64 + bits.trailing_zeros() as usize;
+                if self.at.get(k).copied().unwrap_or(0) == 0 {
+                    return false;
+                }
+                bits &= bits - 1;
+            }
+            true
+        }) && reads.picks.iter().all(|&k| self.at.get(k as usize).copied().unwrap_or(0) != 0)
     }
 
     /// Whether every entry `reads` names was read by the list's last bind.
@@ -1434,6 +1467,8 @@ impl Built {
         reuse_built_vec(&mut self.found);
         reuse_built_vec(&mut self.found_gen);
         self.found_stamp = 0;
+        self.read_before.clear();
+        self.staged_here = false;
     }
 }
 
@@ -6773,6 +6808,8 @@ impl State {
                 && built.owed == 0
                 && built.staged_here == staged_here
                 && built.read_before_has(&reads)
+                && built.reads_placed(&reads)
+                && built.stand_read_unused(&reads)
             {
                 std::mem::swap(&mut built.bytes, &mut built.before_bytes);
                 built.before_bytes.clear();
