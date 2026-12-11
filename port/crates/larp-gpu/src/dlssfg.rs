@@ -244,16 +244,20 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     })
 }
 
-/// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// The generator [`ask_generator`] named; unless it named one, the first of
+/// DLSS, FSR, MVFG, Ditto that can generate. (Before, DLSS unless only FSR
+/// could: on a machine with neither, or with FSR's runtime absent, frame
+/// generation stayed off although MVFG could run.)
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
-        _ => Generator::Dlss,
+        _ => [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto]
+            .into_iter()
+            .find(|&g| can(g))
+            .unwrap_or(Generator::Dlss),
     }
 }
 
