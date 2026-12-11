@@ -43,3 +43,16 @@ IDA database for research: `F:\gta6\game_scarlett_master.exe.i64`.
 ## Environment notes
 - `hermes` config.yaml had a YAML error (misindented `verify_guidance` / `max_verify_nudges` outside `agent:`); fixed, `hermes config check` passes.
 - On this host prefer `execute_code` (subprocess shell=True -> cmd.exe) for file I/O and commands; POSIX redirects do not work in cmd.
+
+### 2026-12-11 (later): analysis batch landed (deleg_fc20c192)
+- Landed, tested (larp-gpu 637, larp-hle 346), committed:
+  - `fix(dstorage)`: `fits` no longer holds a zero-staging request behind an oversized one (a memory source could wait forever while `staged > staging`).
+  - `perf(draw)`: `constant_span` memcmp fast path (nothing changed is the common case).
+  - `perf(mips)`: `Hosted::sub_footprint` caches `GetCopyableFootprints` per subresource (was a device call per piece per read).
+- Ranked next from the 9 analyses (all in D:\work\rage-workshop-study + delegation transcripts):
+  1. warm-manifest identity: exe hash -> translator hash + description version (keeps ~84k entries across rebuilds) [task 2 P1a]
+  2. sibling-scope blob packs (2.7GB / 74k blobs invisible after SDK switch) [task 2 P1b]
+  3. present pacing on back buffers (`Host::present`, latency ~80ms -> 2-3 frames) [task 7 P1]
+  4. descriptor slots: SINGLES/STAGED 2^17/2^18 -> 2^16/2^17 (+32% title slots) [task 4 P1]
+  5. dstorage workers: E-core count -> max(E, logical/2) (4 -> 8 here) [task 5 P2]
+  6. prepare sub-buckets (bind/input/targets) for finer profiling [task 1 P1]
