@@ -141,7 +141,7 @@ pub struct LaunchOptions {
     pub optiscaler_shortcut_key: String, // canonical VK hex e.g. "0x24" (Home)
     #[serde(default = "default_true")]
     pub optiscaler_manual_input_polling: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_apply_graphics_profile: bool,
 }
 

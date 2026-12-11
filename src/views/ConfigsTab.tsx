@@ -529,7 +529,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
     );
 
     if (
-      (nextOptions.autoApplyGraphicsProfile ?? true) &&
+      (nextOptions.autoApplyGraphicsProfile ?? false) &&
       preset.recommendedXmlProfile &&
       !preset.isCompileProfile
     ) {
@@ -1205,7 +1205,7 @@ export const ConfigsTab: React.FC<ConfigsTabProps> = ({
                 <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-xs font-medium text-on-surface hover:border-primary/40 transition-colors cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={launchDraft.autoApplyGraphicsProfile !== false}
+                    checked={Boolean(launchDraft.autoApplyGraphicsProfile)}
                     onChange={(e) =>
                       commitLaunchDraft(
                         { ...launchDraft, autoApplyGraphicsProfile: e.target.checked },

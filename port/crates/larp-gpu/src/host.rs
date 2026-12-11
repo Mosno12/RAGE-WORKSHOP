@@ -652,7 +652,9 @@ pub(crate) mod cpu_profile {
     pub(crate) const MAKE_FAST_HIT: usize = 8;
     pub(crate) const MAKE_NULL_FAST: usize = 9;
     pub(crate) const LIST_REUSED: usize = 10;
-    const BUCKETS: usize = 11;
+    pub(crate) const PREPARE: usize = 11;
+    pub(crate) const DRIVER: usize = 12;
+    const BUCKETS: usize = 13;
     const TLS_FLUSH_THRESHOLD: u32 = 64;
 
     #[repr(align(64))]
@@ -823,6 +825,7 @@ pub(crate) mod cpu_profile {
              draw_total={:.2}ms ({:.0}) build_list={:.2}ms ({:.0}) tablefill={:.2}ms ({:.0}) \
              placed_views={:.0}/f root_consts={:.2}ms ({:.0}) \
              desc_make={:.2}ms ({:.0}) desc_rel={:.2}ms ({:.0}) desc_rel_wait={:.2}ms ({:.0}) \
+             prepare={:.2}ms ({:.0}) driver={:.2}ms ({:.0}) \
              make_fast={make_fast_pct:.1}% null_fast={null_fast:.0} list_reuse={list_reuse_pct:.1}%",
             ms(DRAW_TOTAL),
             cnt(DRAW_TOTAL),
@@ -839,6 +842,10 @@ pub(crate) mod cpu_profile {
             cnt(DESCRIPTOR_RELEASE),
             ms(DESCRIPTOR_RELEASE_LOCK_WAIT),
             cnt(DESCRIPTOR_RELEASE_LOCK_WAIT),
+            ms(PREPARE),
+            cnt(PREPARE),
+            ms(DRIVER),
+            cnt(DRIVER),
         )
     }
 
@@ -5432,22 +5439,17 @@ mod spare_tests {
     }
 
     #[test]
-    fn merge_pre_lists_splits_when_async_compute_and_sends_made() {
+    fn merge_pre_lists_merges_on_graphics_whenever_opt_enabled() {
         use super::should_merge_pre_lists;
 
-        // Merges pre_lists into GRAPHICS ExecuteCommandLists when late + opt_merge
-        // are true and async compute does not need an early pre-graphics send fence.
-        assert!(should_merge_pre_lists(true, true, true, true, false));
-        // When async compute is active AND sends were made in pre_lists, split
-        // pre_lists into a leading ExecuteCommandLists + Signal(pre_fence) so
-        // COMPUTE waits only for <0.2 ms prelude work instead of the whole 10-25 ms
-        // graphics render pass.
-        assert!(!should_merge_pre_lists(true, true, true, true, true));
+        // Always merges pre_lists into GRAPHICS ExecuteCommandLists when late + opt_merge
+        // are true (splitting on sends_made 15-20x'd pre_exec overhead on RTX 5060).
+        assert!(should_merge_pre_lists(true, true, true, true));
         // Respects non-empty pre_lists, late mode, queue kind, and opt flag.
-        assert!(!should_merge_pre_lists(false, true, true, true, false));
-        assert!(!should_merge_pre_lists(true, false, true, true, false));
-        assert!(!should_merge_pre_lists(true, true, false, true, false));
-        assert!(!should_merge_pre_lists(true, true, true, false, false));
+        assert!(!should_merge_pre_lists(false, true, true, true));
+        assert!(!should_merge_pre_lists(true, false, true, true));
+        assert!(!should_merge_pre_lists(true, true, false, true));
+        assert!(!should_merge_pre_lists(true, true, true, false));
     }
 
     #[test]
@@ -6468,7 +6470,6 @@ fn scoped_sends_at() -> bool {
 }
 
 /// Whether async `COMPUTE` submitted within the last `<= 4` frames.
-#[cfg(test)]
 #[inline]
 fn async_compute_recent(current_frame: u64, last_frame_plus_one: u64) -> bool {
     if last_frame_plus_one == 0 {
@@ -7241,14 +7242,8 @@ fn advance_paging_stall_streak(streak: u32, frame_max_wait_us: u64, tuned: bool,
 }
 
 #[inline]
-fn should_merge_pre_lists(
-    has_pre_lists: bool,
-    late: bool,
-    is_graphics: bool,
-    opt_merge: bool,
-    async_compute_with_sends: bool,
-) -> bool {
-    has_pre_lists && late && is_graphics && opt_merge && !async_compute_with_sends
+fn should_merge_pre_lists(has_pre_lists: bool, late: bool, is_graphics: bool, opt_merge: bool) -> bool {
+    has_pre_lists && late && is_graphics && opt_merge
 }
 
 /// Shared open prelude command list coalescing `object_send`, `mips_send`,
@@ -9821,34 +9816,6 @@ impl Host {
         }
     }
 
-    /// Returns `true` if any active async `COMPUTE` flight could alias `owned_up`
-    /// shadows or unscoped `pieces` geometry copies, preventing `GRAPHICS`
-    /// inlining of those small copies.
-    fn compute_flights_alias_copies(
-        &self,
-        owned_up: &[crate::shadow::OwnedSend],
-        has_pieces: bool,
-    ) -> bool {
-        if !crate::queues::compute_is_async() || !self.has_flights(crate::queues::COMPUTE, 0) {
-            return false;
-        }
-        if has_pieces {
-            return true;
-        }
-        if owned_up.is_empty() {
-            return false;
-        }
-        self.flights(crate::queues::COMPUTE, 0, |flights, _| {
-            flights.iter().any(|&(_, touch)| match touch {
-                Some(t) => owned_up
-                    .iter()
-                    .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)),
-                None => true,
-            })
-        })
-        .unwrap_or(false)
-    }
-
     /// Drains due idle/dead sparse tile unmaps once per frame at `present()`
     /// under `submitted.lock()` so mid-frame `larp-submit` stays free of
     /// `SEND_TILES` cross-queue compute waits.
@@ -9958,15 +9925,19 @@ impl Host {
                         .saturating_mul(1024)
                 })
             };
-            // Allow inlining small copies onto `GRAPHICS` whenever this submission
-            // runs on `GRAPHICS` and the copies do not alias active `COMPUTE`
-            // flights (pre_lists now signals a leading `pre_fence` before main
-            // graphics lists when async compute is active, so inlining never
-            // stalls `COMPUTE` behind the graphics render pass).
-            let aliases_compute =
-                self.compute_flights_alias_copies(&owned_scratch.up, !pieces.is_empty());
+            // Only inline small copies onto `GRAPHICS` when the submission itself
+            // runs on `GRAPHICS`, and bypass inlining (routing via `copy_queue` ->
+            // `behind_copies`) while async `COMPUTE` has active or recent (<= 4
+            // frames) flights so graphics-inlined copies never force `COMPUTE` to
+            // stall behind a merged `GRAPHICS` render pass.
+            let async_compute_active = scoped_sends_at()
+                && crate::queues::compute_is_async()
+                && (async_compute_recent(
+                    crate::frame::current(),
+                    LAST_ASYNC_COMPUTE_FRAME.load(Ordering::Acquire),
+                ) || self.has_flights(crate::queues::COMPUTE, 0));
             let try_inline = queue == crate::queues::GRAPHICS
-                && !aliases_compute
+                && !async_compute_active
                 && heap.is_none()
                 && shared_prelude.is_some()
                 && crate::perf_flags::opt_inline_copy()
@@ -14299,19 +14270,14 @@ impl Host {
             }
         }
         // Merge pre-submission graphics lists directly into the main
-        // `ExecuteCommandLists` only when async compute does NOT need an early
-        // pre-graphics send fence; when async compute is active AND sends were
-        // recorded in `pre_lists`, execute `pre_lists` first + `sends_signal`
-        // (`pre_fence`) BEFORE the main graphics render pass so `COMPUTE` waits
-        // only on <0.2 ms prelude work instead of the entire 10-25 ms graphics pass.
-        let async_compute_with_sends =
-            crate::queues::compute_is_async() && self.sends_made.load(Ordering::Relaxed);
+        // `ExecuteCommandLists` whenever this submission runs on `GRAPHICS`
+        // (splitting `pre_lists` on `sends_made` 15-20x'd `pre_exec` overhead
+        // and doubled `gfx_wait` on RTX 5060 without improving `cmp_wait`).
         let merge_pre = should_merge_pre_lists(
             !pre_lists.is_empty(),
             late,
             queue == crate::queues::GRAPHICS,
             crate::perf_flags::opt_merge_pre_lists(),
-            async_compute_with_sends,
         );
         let mut mark_sends_after_merge = false;
         let mut merged_tex_sends = false;

@@ -947,12 +947,12 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
-/// Whether the small host copies are packed into heaps they share
-/// (`crate::copyheaps`): on Windows for cards whose budget is under
-/// [`SHARE_UNDER`] (`< 10 GiB`, covering 8 GB NVIDIA and AMD cards), packing
-/// up to four 64 KiB copies per 256 KiB heap to cut WDDM allocation / residency
-/// overhead and driver rounding waste. `LARP_PACK_COPIES=1` or `0` overrides
-/// for the run.
+/// Whether the small host copies are packed into shared 256 KiB heaps
+/// (`crate::copyheaps`): off by default when `opt_vram_tune()` is active
+/// (because `ownedslab` + `heaps::Kind::Copies` already suballocate copies into
+/// reusable slabs without hundreds of 256 KiB `CreateHeap` + `SetResidencyPriority`
+/// syscalls on `larp-submit`). Enabled by default only on untuned `< 10 GiB`
+/// native Windows cards; `LARP_PACK_COPIES=1` or `0` overrides for the run.
 pub(crate) fn pack_copies() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
@@ -964,16 +964,16 @@ pub(crate) fn pack_copies() -> bool {
     ASKED.unwrap_or_else(|| match BY_CARD.get() {
         Some(&pack) => pack,
         None => figures().is_some_and(|f| {
-            *BY_CARD.get_or_init(|| packs_on(crate::host::on_wine(), f.budget))
+            *BY_CARD.get_or_init(|| packs_on(crate::host::on_wine(), opt_vram_tune(), f.budget))
         }),
     })
 }
 
-/// [`pack_copies`]' rule by the card: any `< 10 GiB` card on native Windows.
-/// Under Wine (`vkd3d-proton`), small committed buffers are suballocated inside
-/// vkd3d already, so packing stays off unless `LARP_PACK_COPIES=1`.
-fn packs_on(wine: bool, budget: u64) -> bool {
-    !wine && budget > 0 && budget < SHARE_UNDER
+/// [`pack_copies`]' rule by the card: untuned `< 10 GiB` cards on native Windows.
+/// Under Wine (`vkd3d-proton`) or `opt_vram_tune()` (which uses reusable `ownedslab`
+/// and `Kind::Copies` slabs), packing into 256 KiB heaps stays off unless `LARP_PACK_COPIES=1`.
+fn packs_on(wine: bool, tuned: bool, budget: u64) -> bool {
+    !wine && !tuned && budget > 0 && budget < SHARE_UNDER
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -1349,19 +1349,21 @@ mod tests {
     }
 
     #[test]
-    fn pack_copies_applies_to_all_under_10gb_windows_cards_and_skips_wine() {
+    fn pack_copies_applies_to_untuned_under_10gb_windows_cards_and_skips_tuned_and_wine() {
         use super::packs_on;
 
         let gb = |n: u64| n << 30;
-        // 8 GB NVIDIA RTX 5060 / 8 GB AMD cards on Windows (~6.5-7.4 GB budget): packed.
-        assert!(packs_on(false, gb(6) + (512 << 20)));
-        assert!(packs_on(false, gb(10) - 1));
-        // >= 10 GB cards and Wine stay committed by default.
-        assert!(!packs_on(false, gb(10)));
-        assert!(!packs_on(false, gb(15)));
-        assert!(!packs_on(false, 0));
-        assert!(!packs_on(true, gb(6) + (512 << 20)));
-        assert!(!packs_on(true, gb(10) - 1));
+        // Untuned < 10 GiB native Windows cards: packed into 256 KiB heaps.
+        assert!(packs_on(false, false, gb(6) + (512 << 20)));
+        assert!(packs_on(false, false, gb(10) - 1));
+        // Tuned cards (ownedslab + Kind::Copies), >= 10 GiB cards, and Wine stay off by default.
+        assert!(!packs_on(false, true, gb(6) + (512 << 20)));
+        assert!(!packs_on(false, true, gb(10) - 1));
+        assert!(!packs_on(false, false, gb(10)));
+        assert!(!packs_on(false, false, gb(15)));
+        assert!(!packs_on(false, false, 0));
+        assert!(!packs_on(true, false, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, false, gb(10) - 1));
     }
 
     #[test]

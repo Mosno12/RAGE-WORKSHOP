@@ -669,20 +669,50 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             </button>
           </Tooltip>
 
-          <button
-            type="button"
-            onClick={() => onSelectTab('mods')}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-mono ${
-              workshopHealth.optiscalerInstalled && workshopHealth.streamlineReady
-                ? 'bg-success-container/60 border-success/35 text-on-success-container'
-                : 'bg-surface-container-lowest border-outline-variant text-on-surface-variant'
-            }`}
-          >
-            <span>
-              OptiScaler{workshopHealth.xefgReady ? '+XeFG' : ''}{' '}
-              {workshopHealth.optiscalerInstalled ? '✓' : '—'}
-            </span>
-          </button>
+          {(() => {
+            const optiMode = config.launchOptions.optiscalerMode.trim().toLowerCase();
+            const optiRequested =
+              optiMode !== 'off' &&
+              (config.launchOptions.presetId.startsWith('Opti') ||
+                (optiMode !== '' && optiMode !== 'auto'));
+            const optiMissingForPreset = optiRequested && !workshopHealth.optiscalerInstalled;
+            return (
+              <Tooltip
+                text={
+                  optiMissingForPreset
+                    ? lang === 'ru'
+                      ? 'Выбран пресет OptiScaler, но dxgi.dll не установлен в bin/. Нажмите, чтобы перейти во вкладку «Моды» и установить OptiScaler.'
+                      : 'An OptiScaler preset is active, but dxgi.dll is missing from bin/. Click to open Mods tab and install OptiScaler.'
+                    : lang === 'ru'
+                      ? 'Статус OptiScaler / Streamline / XeFG (нажмите для настройки во вкладке «Моды»)'
+                      : 'OptiScaler / Streamline / XeFG status (click to configure in Mods tab)'
+                }
+              >
+                <button
+                  type="button"
+                  onClick={() => onSelectTab('mods')}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-mono ${
+                    optiMissingForPreset
+                      ? 'bg-error-container/75 border-error/45 text-on-error-container font-semibold'
+                      : workshopHealth.optiscalerInstalled && workshopHealth.streamlineReady
+                        ? 'bg-success-container/60 border-success/35 text-on-success-container'
+                        : 'bg-surface-container-lowest border-outline-variant text-on-surface-variant'
+                  }`}
+                >
+                  <span>
+                    OptiScaler{workshopHealth.xefgReady ? '+XeFG' : ''}{' '}
+                    {workshopHealth.optiscalerInstalled
+                      ? '✓'
+                      : optiMissingForPreset
+                        ? lang === 'ru'
+                          ? 'НЕ УСТАНОВЛЕН!'
+                          : 'MISSING!'
+                        : '—'}
+                  </span>
+                </button>
+              </Tooltip>
+            );
+          })()}
 
           <button
             type="button"

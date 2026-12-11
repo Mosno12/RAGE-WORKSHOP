@@ -13,12 +13,18 @@ pub fn bg_ecores_enabled() -> bool {
     *ON.get_or_init(|| flag_on(std::env::var_os("LARP_BG_ECORES").as_deref()))
 }
 
-/// Opt-out switch (`LARP_SOFT_AFFINITY`, default ON; set `0`/`off`/`false`/`no`
-/// to fall back to hard `SetThreadAffinityMask` instead of Windows 10/11
-/// `SetThreadSelectedCpuSets` soft affinity for E-core workers).
+fn flag_opt_in(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(|s| s.to_str())
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Opt-in switch (`LARP_SOFT_AFFINITY=1`/`on`/`true`/`yes`, default OFF so
+/// low-priority / background E-core work stays isolated via hard affinity and
+/// never spills onto P-cores under load).
 pub fn soft_affinity_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| flag_on(std::env::var_os("LARP_SOFT_AFFINITY").as_deref()))
+    *ON.get_or_init(|| flag_opt_in(std::env::var_os("LARP_SOFT_AFFINITY").as_deref()))
 }
 
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {

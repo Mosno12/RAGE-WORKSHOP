@@ -2878,7 +2878,6 @@ pub(crate) fn ours(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let mut precreate: Vec<Arc<Hosted>> = Vec::new();
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
         with_registry(|r| {
@@ -2900,9 +2899,6 @@ pub(crate) fn ours(at: usize, len: usize) {
                         format!("write {start:#x}+{:#x}", end - start),
                     );
                     e.hosted.queued.fetch_add(1, Relaxed);
-                    if e.hosted.made().is_none() {
-                        precreate.push(e.hosted.clone());
-                    }
                     // (Read at the drain, after the write.)
                     q.uploads.push(Pending {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
@@ -2911,13 +2907,6 @@ pub(crate) fn ours(at: usize, len: usize) {
                 }
             });
         });
-    }
-    // Pre-create any unmade placed textures off `larp-submit` so `texture_drain`
-    // does not stall `Host::submitted.lock()` inside D3D12MA/CreatePlacedResource.
-    if crate::perf_flags::opt_tex_workers() {
-        for hosted in precreate {
-            let _ = hosted.texture(Maker::Thread);
-        }
     }
 }
 

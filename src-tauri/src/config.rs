@@ -395,7 +395,7 @@ pub fn builtin_launch_presets_for_port(has_dittosr: bool) -> Vec<LaunchPresetInf
         shader_compile_mode: "precompile_all".into(),
         optiscaler_shortcut_key: "0x24".into(),
         optiscaler_manual_input_polling: true,
-        auto_apply_graphics_profile: true,
+        auto_apply_graphics_profile: false,
     };
 
     let mut presets = vec![
@@ -1780,7 +1780,7 @@ mod tests {
         assert!(find("CpuLatencyBoost").desc_ru.contains("DSP Reverb: ВЫКЛ"));
         assert_eq!(find("Native1080Stock").options.optiscaler_shortcut_key, "0x24");
         assert!(find("Native1080Stock").options.optiscaler_manual_input_polling);
-        assert!(find("Native1080Stock").options.auto_apply_graphics_profile);
+        assert!(!find("Native1080Stock").options.auto_apply_graphics_profile);
 
         // Verify Series X visual presets and Series S low-VRAM preset preferred_console
         assert_eq!(find("Visual1440pDLSS").preferred_console, Some(ConsoleModel::SeriesX));

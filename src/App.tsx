@@ -425,7 +425,7 @@ export const App: React.FC = () => {
         : `Selected preset: ${preset.nameEn}`
     );
     if (
-      (nextOptions.autoApplyGraphicsProfile ?? true) &&
+      (nextOptions.autoApplyGraphicsProfile ?? false) &&
       preset.recommendedXmlProfile &&
       !preset.isCompileProfile
     ) {

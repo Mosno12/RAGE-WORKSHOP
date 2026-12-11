@@ -887,6 +887,15 @@ fn work(scheduler: &'static Scheduler, worker_id: usize) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref(), worker_id);
+        // Release source staging budget before synchronous mip landing so another
+        // queued read can enter staging without waiting on GPU upload scheduling.
+        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+            let mut lanes = scheduler.lock();
+            lanes.release_staging(&mut job);
+            if std::mem::take(&mut lanes.starved) && lanes.work_waiters > 0 {
+                scheduler.work.notify_all();
+            }
+        }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -1007,7 +1016,6 @@ impl Lanes {
         })
     }
 
-    #[cfg(test)]
     fn release_staging(&mut self, job: &mut Job) {
         self.staged -= std::mem::take(&mut job.staging);
     }

@@ -68,9 +68,9 @@ const MOST: u64 = 32 << 20;
 /// `Kind::Copies` isolates `Pool::Copies` out of `Kind::Card` (`Priority::Critical`)
 /// into its own `Priority::Normal` bucket (demoted to `Priority::Low` in
 /// `trim_for_pressure` under VRAM pressure).
-const SMALL_CARD_SMALL_HEAP: u64 = 8 << 20;
-const SMALL_CARD_LARGE_HEAP: u64 = 16 << 20;
-const SMALL_CARD_MOST: u64 = 16 << 20;
+const SMALL_CARD_SMALL_HEAP: u64 = 16 << 20;
+const SMALL_CARD_LARGE_HEAP: u64 = 32 << 20;
+const SMALL_CARD_MOST: u64 = 32 << 20;
 const CARD_SMALL_MAX: u64 = 1 << 20;
 const SMALL_CARD_VRAM: u64 = 10 << 30;
 /// Internal `POOLS` bucket index for `< 10 GiB` small `Kind::Card` pieces (`<= 1 MiB`).
@@ -734,19 +734,19 @@ mod tests {
         );
         assert_eq!(
             bucket_and_sizes_for(Kind::Card, 1 * MIB, true, 7895 * MIB, None),
-            (CARD_SMALL_BUCKET, 8 * MIB, 8 * MIB)
+            (CARD_SMALL_BUCKET, 16 * MIB, 16 * MIB)
         );
         assert_eq!(
             bucket_and_sizes_for(Kind::Card, 4 * MIB, true, 7895 * MIB, None),
             (Kind::Card as usize, SMALL_CARD_LARGE_HEAP, SMALL_CARD_MOST)
         );
         assert_eq!(
-            bucket_and_sizes_for(Kind::Card, 16 * MIB, true, 7895 * MIB, None),
-            (Kind::Card as usize, 16 * MIB, 16 * MIB)
+            bucket_and_sizes_for(Kind::Card, 32 * MIB, true, 7895 * MIB, None),
+            (Kind::Card as usize, 32 * MIB, 32 * MIB)
         );
         assert_eq!(
             bucket_and_sizes_for(Kind::Copies, 256 * KIB, true, 7895 * MIB, None),
-            (Kind::Copies as usize, 16 * MIB, 16 * MIB)
+            (Kind::Copies as usize, 32 * MIB, 32 * MIB)
         );
         assert!(is_card_bucket(Kind::Card as usize));
         assert!(is_card_bucket(Kind::Copies as usize));

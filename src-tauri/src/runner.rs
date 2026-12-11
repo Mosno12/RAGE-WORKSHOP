@@ -649,6 +649,13 @@ fn launch_process_internal(
     if let Some(dir) = port_exe.parent() {
         disabled_vise = crate::vise::sanitize_vise_conflicts(dir);
         let enable_opti = !compile_mode && crate::optiscaler::should_enable_optiscaler(&cfg.launch_options);
+        if enable_opti && crate::optiscaler::detect_optiscaler_proxy(dir).is_none() {
+            return Err(format!(
+                "Выбран пресет OptiScaler ({}), но dxgi.dll (OptiScaler) не найден в {}. Установите OptiScaler во вкладке «Моды» или выберите пресет без OptiScaler.",
+                cfg.launch_options.preset_id,
+                dir.display()
+            ));
+        }
         crate::optiscaler::set_optiscaler_runtime_active(dir, enable_opti);
         if enable_opti {
             crate::optiscaler::sync_optiscaler_before_launch(dir, &cfg.launch_options);

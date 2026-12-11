@@ -136,7 +136,7 @@ export function applyPresetToOptions(
     optiscalerManualInputPolling:
       prev.optiscalerManualInputPolling ?? preset.options.optiscalerManualInputPolling ?? true,
     autoApplyGraphicsProfile:
-      prev.autoApplyGraphicsProfile ?? preset.options.autoApplyGraphicsProfile ?? true,
+      prev.autoApplyGraphicsProfile ?? preset.options.autoApplyGraphicsProfile ?? false,
   };
 }
 

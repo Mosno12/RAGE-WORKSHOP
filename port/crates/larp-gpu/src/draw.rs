@@ -3969,6 +3969,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let _prof = crate::host::cpu_profile::span(crate::host::cpu_profile::PREPARE);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -5204,7 +5205,10 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => {
+                let _prof = crate::host::cpu_profile::span(crate::host::cpu_profile::DRIVER);
+                unsafe { list.list.Dispatch(x, y, z) }
+            }
         }
         list.mark_gpu_work();
         #[cfg(feature = "diagnostics")]
@@ -6024,7 +6028,10 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    {
+                        let _prof = crate::host::cpu_profile::span(crate::host::cpu_profile::DRIVER);
+                        unsafe { l6.DispatchMesh(x, 1, 1) };
+                    }
                     list.mark_gpu_work();
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
@@ -6694,9 +6701,6 @@ impl State {
                     Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
-                if from_before {
-                    built.mark_found(k);
-                }
                 let entry = if use_fast_entry {
                     let staged = if fast_table {
                         raw_rec.and_then(crate::descriptor::staged_record_from_raw)
@@ -6740,6 +6744,13 @@ impl State {
                         )?,
                     }
                 };
+                // `found` is read only for entries that are OWED (the work
+                // loop and the picks loop): a word that can never be owed this
+                // bind is not marked. A list's own lasts until the list goes,
+                // and only a count or an opening can set OWED again below.
+                if from_before && (entry.owed || entry.lasts != Lasts::List) {
+                    built.mark_found(k);
+                }
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
@@ -7590,10 +7601,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            {
+                let _prof = crate::host::cpu_profile::span(crate::host::cpu_profile::DRIVER);
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             list.mark_gpu_work();
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
@@ -7896,10 +7910,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            {
+                let _prof = crate::host::cpu_profile::span(crate::host::cpu_profile::DRIVER);
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             list.mark_gpu_work();
             if hud.is_some() {
                 scissors(list, &self.scissors);

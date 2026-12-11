@@ -487,6 +487,15 @@ fn parse_title_cores(raw: Option<&str>, allowed: usize, pcores: usize) -> Option
     mask
 }
 
+fn ideal_pcore_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_IDEAL_PCORE")
+            .and_then(|v| v.to_str().map(|s| s.trim().to_ascii_lowercase()))
+            .is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// Masks `(title_mask, layer_mask)` in [`Mode::Fast`]. Normally both equal the
 /// host's better cores (`0-11` on a 6P+4E CPU). With `LARP_SUBMIT_CORE_ALONE=1`,
 /// `layer_mask` gets its own dedicated P-core and `title_mask` gets the rest.
@@ -587,7 +596,7 @@ fn bind(thread: *mut c_void, side: Side) {
         }
         return;
     }
-    if matches!(side, Side::Title) {
+    if matches!(side, Side::Title) && ideal_pcore_enabled() {
         let ticket = NEXT_TITLE_PCORE.fetch_add(1, Relaxed);
         if let Some(ideal) = next_ideal_pcore(title_mask, larp_core::cpu::pcore_masks(), ticket) {
             // SAFETY: `thread` just succeeded `SetThreadAffinityMask`.

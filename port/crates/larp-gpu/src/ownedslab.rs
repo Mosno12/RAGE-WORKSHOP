@@ -36,8 +36,9 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The bytes of a heap on >= 10 GiB cards.
 const HEAP: u64 = 16 << 20;
-/// Shrunk heap size on < 10 GiB tuned non-Wine cards to cut slab pinning/fragmentation.
-const HEAP_SMALL_CARD: u64 = 8 << 20;
+/// Heap size on < 10 GiB tuned non-Wine cards (kept at 16 MiB to avoid doubling
+/// `CreateHeap` + `SetResidencyPriority` kernel syscalls on `larp-submit`).
+const HEAP_SMALL_CARD: u64 = 16 << 20;
 /// The largest copy placed: one heap holds 8-16 of them at least.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
@@ -643,11 +644,11 @@ mod tests {
     }
 
     #[test]
-    fn small_cards_use_8mib_slabs_and_track_per_book_size() {
+    fn small_cards_use_16mib_slabs_and_track_per_book_size() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         assert_eq!(slab_size_for(true, false, 7895 * MIB), HEAP_SMALL_CARD);
-        assert_eq!(HEAP_SMALL_CARD, 8 * MIB);
+        assert_eq!(HEAP_SMALL_CARD, 16 * MIB);
         assert_eq!(slab_size_for(true, false, 12 * GIB), HEAP);
         assert_eq!(slab_size_for(false, false, 7895 * MIB), HEAP);
         assert_eq!(slab_size_for(true, true, 7895 * MIB), HEAP);

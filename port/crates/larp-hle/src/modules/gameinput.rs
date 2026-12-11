@@ -84,8 +84,40 @@ mod xinput_dyn {
                 b'1' as u16, b'_' as u16, b'4' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
                 b'l' as u16, 0,
             ];
-            // SAFETY: NUL-terminated UTF-16 DLL name.
-            let module = unsafe { LoadLibraryW(DLL.as_ptr()) };
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn LoadLibraryExW(
+                    lpLibFileName: *const u16,
+                    hFile: *mut core::ffi::c_void,
+                    dwFlags: u32,
+                ) -> *mut core::ffi::c_void;
+            }
+            const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+            let no_mods = std::env::var_os("LARP_NO_MODS")
+                .and_then(|v| {
+                    v.to_str().map(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "1" | "on" | "true" | "yes"
+                        )
+                    })
+                })
+                .unwrap_or(false);
+
+            // SAFETY: NUL-terminated UTF-16 DLL name. Skip app-local `xinput1_4.dll`
+            // (VISE proxy in `bin\`) when `LARP_NO_MODS` is enabled (e.g. shader compile).
+            let module = unsafe {
+                if no_mods {
+                    LoadLibraryExW(
+                        DLL.as_ptr(),
+                        core::ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                } else {
+                    LoadLibraryW(DLL.as_ptr())
+                }
+            };
             if module.is_null() {
                 return Api { get_state: None, set_state: None };
             }
