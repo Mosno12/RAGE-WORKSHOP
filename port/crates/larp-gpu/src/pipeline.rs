@@ -1010,6 +1010,7 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+pub(crate) use make::blocked_us;
 pub use make::{configure_graphics_pipeline_residency, configure_starter_pipelines};
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title

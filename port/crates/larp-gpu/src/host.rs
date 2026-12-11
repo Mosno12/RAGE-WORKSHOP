@@ -3250,6 +3250,10 @@ pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// a late present then an early one each time the panel was made (every
 /// 250 ms).
 pub(crate) fn private_bytes() -> u64 {
+    process_memory().map_or(0, |c| c.PagefileUsage as u64)
+}
+
+fn process_memory() -> Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -3257,8 +3261,8 @@ pub(crate) fn private_bytes() -> u64 {
         ..Default::default()
     };
     // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PagefileUsage as u64
+    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+    filled.then_some(c)
 }
 
 /// The process's private memory that is in the PC's physical memory (the
@@ -18492,8 +18496,22 @@ impl Headline {
     }
 }
 
+/// Time in completed DirectStorage file reads, summed across workers.
+static DSTORAGE_FILE_READ_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Measures a DirectStorage file read when frame-spike diagnostics are enabled.
+pub fn time_dstorage_file_read<T>(read: impl FnOnce() -> T) -> T {
+    if !spike_log_on() || spike_threshold_us() == 0 {
+        return read();
+    }
+    let started = std::time::Instant::now();
+    let result = read();
+    DSTORAGE_FILE_READ_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    result
+}
+
 /// Per-frame stutter flight recorder (active whenever `LARP_HOSTMEM_LOG=1` or
-/// `LARP_CPU_PROFILE=1` is set). Runs once per `Present` (~15 ns/frame) and
+/// `LARP_CPU_PROFILE=1` is set). Runs once per `Present` and
 /// logs a `[SPIKE]` diagnostic line whenever an active 3D frame (`draws >= 50`)
 /// exceeds `LARP_SPIKE_MS` (default `65` ms; `0` disables), rate-limited to 5
 /// lines per second.
@@ -18502,6 +18520,8 @@ struct SpikeTracker {
     prev_drawn: u64,
     prev_started: u64,
     prev_pso_made: u64,
+    prev_pipeline_blocked_us: u64,
+    prev_dstorage_file_read_us: u64,
     prev_kept_drop: (u64, u64),
     prev_refusals: u64,
     prev_prep_tex_us: u64,
@@ -18534,6 +18554,8 @@ impl SpikeTracker {
             prev_drawn: crate::draw::drawn(),
             prev_started: STARTED.load(Ordering::Relaxed),
             prev_pso_made: crate::pipeline::blobs_made_total(),
+            prev_pipeline_blocked_us: crate::pipeline::blocked_us(),
+            prev_dstorage_file_read_us: DSTORAGE_FILE_READ_US.load(Ordering::Relaxed),
             prev_kept_drop: crate::cardmem::kept_dropped_totals(),
             prev_refusals: crate::pager::refused_budget_total(),
             prev_prep_tex_us: PREP_SUB_US[4].load(Ordering::Relaxed),
@@ -18557,6 +18579,15 @@ impl SpikeTracker {
 
         let draws_delta = drawn_now.saturating_sub(self.prev_drawn);
         let submits_delta = started_now.saturating_sub(self.prev_started);
+        // These are completion-based thread totals. Concurrent work can
+        // overlap the same interval, or have started before it.
+        let pipeline_blocked = crate::pipeline::blocked_us();
+        let pipeline_blocked_us = pipeline_blocked.saturating_sub(self.prev_pipeline_blocked_us);
+        self.prev_pipeline_blocked_us = pipeline_blocked;
+        let dstorage_read = DSTORAGE_FILE_READ_US.load(Ordering::Relaxed);
+        let dstorage_file_read_us = dstorage_read.saturating_sub(self.prev_dstorage_file_read_us);
+        self.prev_dstorage_file_read_us = dstorage_read;
+
         let pso_delta = pso_now.saturating_sub(self.prev_pso_made);
         let kd_cnt = kd_now.0.saturating_sub(self.prev_kept_drop.0);
         let kd_bytes = kd_now.1.saturating_sub(self.prev_kept_drop.1);
@@ -18580,26 +18611,25 @@ impl SpikeTracker {
         self.prev_prep_tex_us = tex_now;
         self.prev_prep_small_us = small_now;
 
-        if frame_us < self.threshold_us || draws_delta < 50 {
+        if !self.should_log(now, frame_us, draws_delta) {
             return;
         }
-        match self.sec_start {
-            Some(start) if now.saturating_duration_since(start) < std::time::Duration::from_secs(1) => {}
-            _ => {
-                self.sec_start = Some(now);
-                self.logged_in_sec = 0;
-            }
-        }
-        if self.logged_in_sec >= 5 {
-            return;
-        }
-        self.logged_in_sec += 1;
 
         let vram = match crate::cardmem::fast_snapshot_mb() {
             Some((used, target, sys, stall)) => format!("{used}/{target}MB(sys={sys}MB,stall={stall})"),
             None => "n/a".to_owned(),
         };
+        let process = process_memory();
+        let ram_available_mib = available_physical_ram().map(|bytes| bytes >> 20);
+        let working_set_mib = process.map(|c| c.WorkingSetSize >> 20);
+        let process_commit_mib = process.map(|c| c.PagefileUsage >> 20);
+        // Windows includes both soft and hard faults in this cumulative counter.
+        let page_faults_total = process.map(|c| c.PageFaultCount);
         tracing::info!(
+            title_frame = crate::frame::current(),
+            pipeline_blocked_thread_ms = pipeline_blocked_us as f64 / 1000.0,
+            dstorage_file_read_thread_ms = dstorage_file_read_us as f64 / 1000.0,
+            ?ram_available_mib, ?working_set_mib, ?process_commit_mib, ?page_faults_total,
             "[SPIKE] frame={:.1}ms card_wait={:.1}ms prep_tex={:.1}ms prep_small={:.1}ms \
              draws={draws_delta} submits={submits_delta} pso_made={pso_delta} \
              kept_dropped={kd_cnt}({:.1}MB) pager_refusals={ref_delta} vram={vram}",
@@ -18610,6 +18640,40 @@ impl SpikeTracker {
             kd_bytes as f64 / 1_048_576.0,
         );
     }
+
+    fn should_log(&mut self, now: std::time::Instant, frame_us: u64, draws: u64) -> bool {
+        if frame_us < self.threshold_us || draws < 50 {
+            return false;
+        }
+        match self.sec_start {
+            Some(start) if now.saturating_duration_since(start) < std::time::Duration::from_secs(1) => {}
+            _ => {
+                self.sec_start = Some(now);
+                self.logged_in_sec = 0;
+            }
+        }
+        if self.logged_in_sec >= 5 {
+            return false;
+        }
+        self.logged_in_sec += 1;
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn spike_sampling_limits_memory_queries_to_long_active_frames() {
+    use std::time::{Duration, Instant};
+
+    let mut tracker = SpikeTracker { threshold_us: 100_000, ..SpikeTracker::new() };
+    let now = Instant::now();
+    assert!(!tracker.should_log(now, 99_999, 50));
+    assert!(!tracker.should_log(now, 100_000, 49));
+    for _ in 0..5 {
+        assert!(tracker.should_log(now, 100_000, 50));
+    }
+    assert!(!tracker.should_log(now + Duration::from_millis(999), 100_000, 50));
+    assert!(tracker.should_log(now + Duration::from_secs(1), 100_000, 50));
 }
 
 /// The frame rate, shown in the window's caption every second and logged
