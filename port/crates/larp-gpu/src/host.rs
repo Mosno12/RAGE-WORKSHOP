@@ -654,7 +654,18 @@ pub(crate) mod cpu_profile {
     pub(crate) const LIST_REUSED: usize = 10;
     pub(crate) const PREPARE: usize = 11;
     pub(crate) const DRIVER: usize = 12;
-    const BUCKETS: usize = 13;
+    pub(crate) const INPUTS: usize = 13;
+    pub(crate) const TARGETS: usize = 14;
+    pub(crate) const STAGES: usize = 15;
+    pub(crate) const STAGE_TABLES: usize = 16;
+    pub(crate) const STAGE_USERDATA: usize = 17;
+    pub(crate) const STAGE_ROOTS: usize = 18;
+    pub(crate) const STAGE_UAVS: usize = 19;
+    pub(crate) const MEMORY_READY: usize = 20;
+    pub(crate) const SEEN: usize = 21;
+    pub(crate) const STAND: usize = 22;
+    pub(crate) const PUT: usize = 23;
+    const BUCKETS: usize = 24;
     const TLS_FLUSH_THRESHOLD: u32 = 64;
 
     #[repr(align(64))]
@@ -825,7 +836,9 @@ pub(crate) mod cpu_profile {
              draw_total={:.2}ms ({:.0}) build_list={:.2}ms ({:.0}) tablefill={:.2}ms ({:.0}) \
              placed_views={:.0}/f root_consts={:.2}ms ({:.0}) \
              desc_make={:.2}ms ({:.0}) desc_rel={:.2}ms ({:.0}) desc_rel_wait={:.2}ms ({:.0}) \
-             prepare={:.2}ms ({:.0}) driver={:.2}ms ({:.0}) \
+             prepare={:.2}ms ({:.0}) inputs={:.2}ms ({:.0}) targets_used={:.2}ms ({:.0}) \
+             stages={:.2}ms ({:.0}) st_tables={:.2}ms st_ud={:.2}ms st_roots={:.2}ms st_uavs={:.2}ms mem_ready={:.2}ms seen={:.2}ms stand={:.2}ms put={:.2}ms \
+             driver={:.2}ms ({:.0}) \
              make_fast={make_fast_pct:.1}% null_fast={null_fast:.0} list_reuse={list_reuse_pct:.1}%",
             ms(DRAW_TOTAL),
             cnt(DRAW_TOTAL),
@@ -844,6 +857,20 @@ pub(crate) mod cpu_profile {
             cnt(DESCRIPTOR_RELEASE_LOCK_WAIT),
             ms(PREPARE),
             cnt(PREPARE),
+            ms(INPUTS),
+            cnt(INPUTS),
+            ms(TARGETS),
+            cnt(TARGETS),
+            ms(STAGES),
+            cnt(STAGES),
+            ms(STAGE_TABLES),
+            ms(STAGE_USERDATA),
+            ms(STAGE_ROOTS),
+            ms(STAGE_UAVS),
+            ms(MEMORY_READY),
+            ms(SEEN),
+            ms(STAND),
+            ms(PUT),
             ms(DRIVER),
             cnt(DRIVER),
         )

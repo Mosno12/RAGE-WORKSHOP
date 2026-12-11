@@ -1252,6 +1252,12 @@ struct Built {
     found: Vec<u64>,
     found_gen: Vec<u32>,
     found_stamp: u32,
+    /// The entries the list's last bind read (a bit by the entry's slot of
+    /// the table), the memory of those it worked made readable: a later bind
+    /// of the same list that reads no other entry finds them readable.
+    read_before: Vec<u64>,
+    /// Whether the table's records were in the staging region at that bind.
+    staged_here: bool,
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -1337,6 +1343,32 @@ impl Built {
             self.found.resize(word_count, 0);
             self.found_gen.resize(word_count, 0);
         }
+    }
+
+    /// Notes the entries a bind reads (its stage's named entries and the
+    /// ones it picks beside them) in `read_before`.
+    fn note_reads(&mut self, reads: &Reads<'_>) {
+        let words = reads.bits.len();
+        if self.read_before.len() < words {
+            self.read_before.resize(words, 0);
+        }
+        for (i, &w) in reads.bits.iter().enumerate() {
+            self.read_before[i] |= w;
+        }
+        for &k in reads.picks {
+            let i = k as usize / 64;
+            if i >= self.read_before.len() {
+                self.read_before.resize(i + 1, 0);
+            }
+            self.read_before[i] |= 1 << (k % 64);
+        }
+    }
+
+    /// Whether every entry `reads` names was read by the list's last bind.
+    fn read_before_has(&self, reads: &Reads<'_>) -> bool {
+        let bit = |k: u32| self.read_before.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+        reads.bits.iter().enumerate().all(|(i, &w)| self.read_before.get(i).copied().unwrap_or(0) & w == w)
+            && reads.picks.iter().all(|&k| bit(k))
     }
 
     #[inline]
@@ -4039,6 +4071,7 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        let _prof = crate::host::cpu_profile::span(crate::host::cpu_profile::INPUTS);
         let l = &list.list;
         // The views are of one host list and one part of it: another starts
         // the input assembly from nothing.
@@ -4127,6 +4160,7 @@ impl State {
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
     fn targets_used(&mut self, list: &HostList) {
+        let _prof = crate::host::cpu_profile::span(crate::host::cpu_profile::TARGETS);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
@@ -4243,6 +4277,7 @@ impl State {
             }
         }
         for stage in &p.stages {
+            let _prof_stage = crate::host::cpu_profile::span(crate::host::cpu_profile::STAGES);
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -4273,7 +4308,9 @@ impl State {
             // its view tables through lists (`t<SLOT_TABLES>`).
             self.scratch.made_lut.clear();
             let mut lists_failed = false;
-            let list_view = if plan.lists {
+            let list_view = {
+            let _prof_tables = crate::host::cpu_profile::span(crate::host::cpu_profile::STAGE_TABLES);
+            if plan.lists {
                 match self.table_lists(list, t, plan, compute) {
                     Some(view) => Some(view),
                     None => {
@@ -4288,6 +4325,7 @@ impl State {
                 }
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
+            }
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
@@ -4308,6 +4346,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
+                let _prof_mem = crate::host::cpu_profile::span(crate::host::cpu_profile::MEMORY_READY);
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
@@ -4317,6 +4356,7 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                let _prof_ud = crate::host::cpu_profile::span(crate::host::cpu_profile::STAGE_USERDATA);
                 let n = dwords as usize;
                 let mut stack_values = [0u32; HAD_INLINE_WORDS];
                 let mut heap_values = if n > HAD_INLINE_WORDS {
@@ -4363,6 +4403,7 @@ impl State {
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+                let _prof_roots = crate::host::cpu_profile::span(crate::host::cpu_profile::STAGE_ROOTS);
                 for &(slot, param) in views {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
@@ -4464,6 +4505,7 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                let _prof_uavs = crate::host::cpu_profile::span(crate::host::cpu_profile::STAGE_UAVS);
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -6235,6 +6277,7 @@ impl State {
         // loaded: a count that moves after this is found moved at the next
         // bind.
         let now = {
+            let _prof_seen = crate::host::cpu_profile::span(crate::host::cpu_profile::SEEN);
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
@@ -6325,6 +6368,7 @@ impl State {
             }
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            let _prof_stand = crate::host::cpu_profile::span(crate::host::cpu_profile::STAND);
             let stood = self.stand(
                 list,
                 host,
@@ -6445,7 +6489,10 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset) = {
+                let _prof_put = crate::host::cpu_profile::span(crate::host::cpu_profile::PUT);
+                self.put(list, heap_key, host, words)?
+            };
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -6640,6 +6687,32 @@ impl State {
             }
             let persist_read = fast_table && matches!(described, Described::Persistent(_));
             let use_fast_entry = fast_table || crate::perf_flags::opt_draw_fastpath();
+            // A list that stood: nothing it stands under moved, nothing is
+            // owed, and every entry this stage reads was read by its last
+            // bind (made readable then, the list the same one): the walk
+            // below would find every entry as it is. Its words, places and
+            // bytes stand.
+            if in_place_reuse
+                && !persist_read
+                && built.counts == now
+                && built.owed == 0
+                && built.staged_here == staged_here
+                && built.read_before_has(&reads)
+            {
+                std::mem::swap(&mut built.bytes, &mut built.before_bytes);
+                built.before_bytes.clear();
+                built.part = self.part;
+                built.list = list.id();
+                built.live = self.live.serial();
+                built.heap = heap_key;
+                built.writes = writes;
+                built.made = true;
+                built.counts = now;
+                built.layout = layout;
+                built.layout_fp = layout_fp;
+                built.staged_here = staged_here;
+                return Some(());
+            }
             built.owe_start();
             for i in 0..built.entries.len() {
                 let raw_entry = built.entries[i];
@@ -6842,6 +6915,8 @@ impl State {
                 (built.chunk, built.offset) = place;
             }
             built.counts = now;
+            built.staged_here = staged_here;
+            built.note_reads(&reads);
             return Some(());
         }
         if built.counts != now {
@@ -6868,6 +6943,8 @@ impl State {
         // Nothing owed by any entry: nothing to read.
         if built.owed == 0 {
             built.clear_found();
+            built.staged_here = staged_here;
+            built.note_reads(&reads);
             if stands {
                 tablefill::add(N::Found, 1);
                 tablefill::add(N::Skipped, 1);
@@ -6908,6 +6985,8 @@ impl State {
             tablefill::add(N::Worked, 1);
             tablefill::add(N::WorkedEntries, worked);
         }
+        built.staged_here = staged_here;
+        built.note_reads(&reads);
         Some(())
     }
 

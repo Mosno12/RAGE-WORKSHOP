@@ -32,8 +32,11 @@ IDA database for research: `F:\gta6\game_scarlett_master.exe.i64`.
 - `larp-gpu/src/descriptor.rs` `VIEW_PAYLOAD_WORDS` 18 -> 16 (max used index is 15, `View::Placed`).
 - All 637 larp-gpu lib tests pass.
 - A/B run (scripted pad input `LARP_INPUT_SCRIPT`, data root Pictures\GTA6\rage-workshop): prep per 1000 draws 0.60 -> 0.32 ms (-47%), fps median 22.0 -> 26.8, card busy 77% -> 91% (scene not identical; the CPU ratio is the reliable part).
+- CPU profile (LARP_CPU_PROFILE=1, new sub-spans): stages dominate (draw_total 69-73 ms/frame), of it st_tables ~31-36 ms, stand ~25-29 ms; build_list ~16-20 ms.
+- stand fast path (a standing list, no counts moved, nothing owed, every entry this stage reads already read by the list's last bind): stand 29.3 -> 24.9 ms/frame, st_tables 35.8 -> 31.0, build_list 19.8 -> 15.9 (-15%). 637 larp-gpu tests pass.
 
 ## Open work
+- stand is still ~25 ms/frame: the remaining cost is the from-before walk over all entries and the full builds (~2.3k/frame). Next: extend the fast path to entries a stage newly reads (work them individually instead of the whole walk), and cut the full-build cost (record reads, entries_in).
 - More GPU-side headroom at 1080p (draw submission batching, pipeline switches, render-target bandwidth, frame generation); a GPU-focused analysis batch is running (deleg_6604fd52).
 - GPU-side work has the most FPS headroom at 1080p (draw submission batching, pipeline switches, render-target bandwidth, frame generation).
 
