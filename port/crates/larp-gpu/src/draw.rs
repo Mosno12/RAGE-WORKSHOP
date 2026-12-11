@@ -521,6 +521,10 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// What the host list's input assembly holds now: its id and part, the
+    /// vertex views set (count and array) and the index view. A draw sets
+    /// only what differs.
+    input_views: (u64, u64, u32, [D3D12_VERTEX_BUFFER_VIEW; 32], D3D12_INDEX_BUFFER_VIEW),
     /// Per-list lock-free cache of repeated `HostList::uses(SHADER_READ)`,
     /// `Shadow::refresh()`, and non-uploaded `only_held()` hits
     /// (`LARP_OPT_DRAW_FASTPATH`).
@@ -3037,6 +3041,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            input_views,
             read_cache,
             last_indirect,
         } = self;
@@ -3116,6 +3121,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *input_views = (0, 0, 0, [D3D12_VERTEX_BUFFER_VIEW::default(); 32], D3D12_INDEX_BUFFER_VIEW::default());
         read_cache.clear();
         *last_indirect = None;
     }
@@ -4034,6 +4040,11 @@ impl State {
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
+        // The views are of one host list and one part of it: another starts
+        // the input assembly from nothing.
+        if self.input_views.0 != list.id() || self.input_views.1 != self.part {
+            self.input_views = (list.id(), self.part, 0, [D3D12_VERTEX_BUFFER_VIEW::default(); 32], D3D12_INDEX_BUFFER_VIEW::default());
+        }
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
@@ -4077,11 +4088,11 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+            if count > 0 && (self.input_views.2 != count as u32 || self.input_views.3[..count] != views[..count]) {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
+                self.input_views.2 = count as u32;
+                self.input_views.3 = views;
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -4100,8 +4111,11 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if self.input_views.4 != view {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                self.input_views.4 = view;
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -6626,6 +6640,7 @@ impl State {
             }
             let persist_read = fast_table && matches!(described, Described::Persistent(_));
             let use_fast_entry = fast_table || crate::perf_flags::opt_draw_fastpath();
+            built.owe_start();
             for i in 0..built.entries.len() {
                 let raw_entry = built.entries[i];
                 let e = if in_place_reuse { raw_entry & SHAPE } else { raw_entry };
@@ -6693,6 +6708,7 @@ impl State {
                             built.bytes.push(slot);
                         }
                         carried += 1;
+                        built.owe_add(built.entries[i]);
                         continue;
                     }
                     // A single slot of the list's own with a view of the
@@ -6753,7 +6769,11 @@ impl State {
                 }
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
-                built.at[k as usize] = i as u16 + 1;
+                // Entries in the order of the list before: until a word
+                // changes, the place is the one it had.
+                if changed {
+                    built.at[k as usize] = i as u16 + 1;
+                }
                 match raw_rec {
                     Some(raw) => {
                         built.records[i] = raw;
@@ -6764,8 +6784,8 @@ impl State {
                     }
                 }
                 built.entries[i] = walked(e, &entry);
+                built.owe_add(built.entries[i]);
             }
-            built.owe();
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -7575,6 +7595,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.input_views.2 = 0;
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -8497,6 +8518,24 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// Starts owing anew: [`owe_add`](Self::owe_add) walks the entries.
+    fn owe_start(&mut self) {
+        self.owing.clear();
+        self.owing.resize(self.words.len().div_ceil(64), 0);
+        self.owed = 0;
+    }
+
+    /// Adds the work `e` is owed, if it is ([`owe_start`](Self::owe_start)'s
+    /// walk, entry by entry).
+    #[inline]
+    fn owe_add(&mut self, e: u32) {
+        if e & OWED != 0 {
+            let k = (e & crate::tablefill::INDEX) as usize;
+            self.owing[k / 64] |= 1 << (k % 64);
+            self.owed += 1;
+        }
+    }
+
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();

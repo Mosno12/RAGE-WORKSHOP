@@ -1,6 +1,6 @@
 # WORKLOG
 
-Updated: 2026-12-11 03:29
+Updated: 2026-12-11 04:40
 
 ## Goal
 Xbox -> Windows PC port of GTA VI (RAGE engine), maximum performance and stability.
@@ -20,9 +20,22 @@ IDA database for research: `F:\gta6\game_scarlett_master.exe.i64`.
 - Late window of a saturated scene: card ~100% busy; submitting thread waits on the card 14-20 ms; compute queue waits 55-62 ms behind graphics; Present -> frame landing 78-83 ms with 12-13 presents in flight.
 - Lighter scenes: CPU submission path is the bottleneck instead.
 
+## Bench baseline (native 1080p stock, real run)
+- `C:\Users\user\Pictures\GTA6\logs\rage-workshop-native1080stock-20261211-020040.log`: 43 fps lines, mean 27.3 fps / median 23.7 fps, frame median 42 ms, CPU preparing only 3.6 ms of it, card ~75% busy median (~90%+ in steady lines), 6.6-13k draws/frame.
+- Conclusion: at 1080p the GPU is the main limiter in steady scenes; CPU draw-path work pays off in lighter scenes and at high fps.
+
+## Applied 2026-12-11 (this session)
+- Restore point commit `ea06be6` (whole dirty tree).
+- `larp-gpu/src/draw.rs` input assembly elision: `State::input_views` (list id, part, vertex views, index view) - `input_buffers` sets IA only when the views differ; rect expansion invalidates it.
+- `larp-gpu/src/draw.rs` `Built::owe_start`/`owe_add`: the owed mask is accumulated in the build loop instead of a second pass over all entries (`owe()` remains for the moved/counts branches).
+- `larp-gpu/src/draw.rs` `at[k]` is only rewritten after the first changed word (entries keep the list-before order until then).
+- `larp-gpu/src/descriptor.rs` `VIEW_PAYLOAD_WORDS` 18 -> 16 (max used index is 15, `View::Placed`).
+- All 637 larp-gpu lib tests pass.
+- A/B run (scripted pad input `LARP_INPUT_SCRIPT`, data root Pictures\GTA6\rage-workshop): prep per 1000 draws 0.60 -> 0.32 ms (-47%), fps median 22.0 -> 26.8, card busy 77% -> 91% (scene not identical; the CPU ratio is the reliable part).
+
 ## Open work
-- 5 subagent analyses running (deleg_df6dacbc): draw.rs command-list hot path, descriptor view fast path, graphics/compute queue scheduling, draw submission CPU cost, VRAM/descriptor pressure.
-- Release build in progress; A/B measurement on the bench after it lands.
+- More GPU-side headroom at 1080p (draw submission batching, pipeline switches, render-target bandwidth, frame generation); a GPU-focused analysis batch is running (deleg_6604fd52).
+- GPU-side work has the most FPS headroom at 1080p (draw submission batching, pipeline switches, render-target bandwidth, frame generation).
 
 ## Environment notes
 - `hermes` config.yaml had a YAML error (misindented `verify_guidance` / `max_verify_nudges` outside `agent:`); fixed, `hermes config check` passes.

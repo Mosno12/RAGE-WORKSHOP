@@ -558,7 +558,9 @@ const VIEW_PAGE_BITS: usize = 12;
 const VIEW_PAGE_SIZE: usize = 1 << VIEW_PAGE_BITS;
 const VIEW_PAGES_COUNT: usize = 512;
 const VIEW_PAGES_MAX_SLOTS: usize = VIEW_PAGES_COUNT * VIEW_PAGE_SIZE;
-const VIEW_PAYLOAD_WORDS: usize = 18;
+/// The most a view's encoding takes: `View::Placed`'s tag and 15 words
+/// (8 of a resource, 8 of a description).
+const VIEW_PAYLOAD_WORDS: usize = 16;
 
 const VIEW_TAG_CONSTANT: u64 = 0;
 const VIEW_TAG_SHADER: u64 = 1;
