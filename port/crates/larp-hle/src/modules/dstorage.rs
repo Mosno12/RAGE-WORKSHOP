@@ -1667,7 +1667,13 @@ fn read_source(request: &Request, worker_id: usize) -> Result<SourceBuf, HRESULT
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8], worker_id: usize) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
-    stats::timed(Phase::Read, || read_from(request, out, worker_id))
+    stats::timed(Phase::Read, || {
+        if request.options & MEMORY_SOURCE != 0 {
+            read_from(request, out, worker_id)
+        } else {
+            larp_gpu::time_dstorage_file_read(|| read_from(request, out, worker_id))
+        }
+    })
 }
 
 fn read_from(request: &Request, out: &mut [u8], worker_id: usize) -> Result<(), HRESULT> {

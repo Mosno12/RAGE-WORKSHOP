@@ -1486,9 +1486,14 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waits for one draw add up; the scopes do not nest.
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
+/// Total time spent in completed pipeline wait scopes, summed across title threads.
+pub(crate) fn blocked_us() -> u64 {
+    BLOCKED_US.load(Ordering::Relaxed)
+}
+
 /// [`BLOCKED_US`] in ms, for the log.
 fn blocked_ms() -> f64 {
-    BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
+    blocked_us() as f64 / 1e3
 }
 
 /// Waits for `p` until it is made: on this thread if no worker has taken
