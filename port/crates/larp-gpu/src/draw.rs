@@ -2706,6 +2706,19 @@ impl Sent {
         }
     }
 
+    /// The descriptor heaps were set anew: a table's handle names a slot of
+    /// one of them, so every table is sent again. Root constants and root
+    /// views are values (a block's words, a buffer's GPU address) that no
+    /// heap bound or unbound moves, and D3D12 keeps the root signature
+    /// across `SetDescriptorHeaps`.
+    fn forget_tables(&mut self, compute: bool) {
+        for h in &mut self.had[usize::from(compute)] {
+            if h.kind == Arg::Table as u8 {
+                h.kind = 0;
+            }
+        }
+    }
+
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
         let had = &mut self.had[usize::from(compute)];
         if had.len() <= param as usize {
@@ -3382,7 +3395,11 @@ impl State {
             // SAFETY: an open list and shader-visible heaps.
             unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
             self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
+            // Not `host_roots = [0; 2]`: that made the next bind set the same
+            // root signature again and `Sent::begin` forget every argument,
+            // tables, views and constants alike. Only the tables name heaps.
+            self.sent.forget_tables(false);
+            self.sent.forget_tables(true);
         }
     }
 
@@ -3412,9 +3429,12 @@ impl State {
             list.keep(&host_heap.heap);
             // SAFETY: an open list and a live shader-visible view heap.
             unsafe { list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]) };
-            // Mark bound heaps dirty so the next draw/dispatch restores `self.heaps`.
+            // Mark bound heaps dirty so the next draw/dispatch restores
+            // `self.heaps`. The root signature and its values stand: only the
+            // tables name the heaps ([`Sent::forget_tables`]).
             self.host_heaps = [usize::MAX; 2];
-            self.host_roots = [0; 2];
+            self.sent.forget_tables(false);
+            self.sent.forget_tables(true);
             (h, host_heap)
         };
         let index = self.single(heap_key, host_heap)?;

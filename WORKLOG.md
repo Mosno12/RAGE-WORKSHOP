@@ -56,3 +56,13 @@ IDA database for research: `F:\gta6\game_scarlett_master.exe.i64`.
   4. descriptor slots: SINGLES/STAGED 2^17/2^18 -> 2^16/2^17 (+32% title slots) [task 4 P1]
   5. dstorage workers: E-core count -> max(E, logical/2) (4 -> 8 here) [task 5 P2]
   6. prepare sub-buckets (bind/input/targets) for finer profiling [task 1 P1]
+
+### 2026-12-11 (later still): second analysis batch (deleg_c894ba86, deleg_6604fd52)
+- Landed: `perf(draw)`: `Sent::forget_tables` - a descriptor-heap change no longer throws away the root-signature and root-argument shadows (D3D12 keeps them across SetDescriptorHeaps); only tables are re-sent. heap_of range test; constant_span 32-byte steps. 637 larp-gpu tests pass.
+- Top findings not yet landed:
+  1. Present pacing on back buffers (Host::present): depth is uncapped (12-13 presents ahead, 78-83 ms landing). [task 7 of previous batch]
+  2. set_again eagerly re-emits up to 7 fixed-function sets per cut/foreign pass -> make lazy with a dirty mask.
+  3. Barrier churn: texture barrier entries passed 1:1 (no dedupe of same-layout/duplicate entries); consecutive title Barrier calls never batched; same-buffer copy has a redundant global CopyBetween.
+  4. Descriptor dynamic slots (SINGLES=2^17) exhausted at ~3 slots/draw with 3 frames outstanding -> tables/draws silently dropped; raise or release at ExecuteCommandLists.
+  5. Pressure trimming gated on physical VRAM <10GiB, so on the 16 GB card spare heaps (256 MiB VRAM + 384 MiB host) are never shed when the DXGI budget is exceeded.
+  6. MVFG 6x + FSR ultra-performance + VRS foveated is already implemented but off by default (dlssfg.rs:249-258 fallback prefers DLSS even when it cannot run).
