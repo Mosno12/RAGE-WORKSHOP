@@ -223,16 +223,21 @@ impl<H> Heap<H> {
     }
 }
 
+/// How long a refused kind waits before one heap is tried again.
+const REFUSED_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
 struct Pool<H = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap<H>>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// When a heap of this kind was last refused: none is tried for
+    /// [`REFUSED_RETRY`] after it (the driver's answer does not change in a
+    /// frame), and one is tried again as soon as a heap is given back.
+    refused: Option<std::time::Instant>,
 }
 
 impl<H> Default for Pool<H> {
     fn default() -> Self {
-        Self { heaps: Vec::new(), refused: false }
+        Self { heaps: Vec::new(), refused: None }
     }
 }
 
@@ -254,6 +259,8 @@ impl<H> Pool<H> {
         h.free.insert(at, len);
         let other_empty = || self.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if self.heaps[heap].as_ref().is_some_and(Heap::empty) && (drop_spare || other_empty()) {
+            // Memory came back: a kind refused before is tried again.
+            self.refused = None;
             self.heaps[heap].take()
         } else {
             None
@@ -265,7 +272,7 @@ impl<H> Pool<H> {
 unsafe impl<H: Send> Send for Pool<H> {}
 
 static POOLS: Mutex<[Pool<ID3D12Heap>; POOL_BUCKETS]> = Mutex::new([const {
-    Pool { heaps: Vec::new(), refused: false }
+    Pool { heaps: Vec::new(), refused: None }
 }; POOL_BUCKETS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -318,7 +325,7 @@ fn take(device: &ID3D12Device, kind: Kind, bucket: usize, heap_bytes: u64, len: 
             }
             return Some((h.heap.clone(), i, at, zeroed));
         }
-        if pool.refused {
+        if pool.refused.is_some_and(|at| at.elapsed() < REFUSED_RETRY) {
             return None;
         }
     }
@@ -344,9 +351,9 @@ fn take(device: &ID3D12Device, kind: Kind, bucket: usize, heap_bytes: u64, len: 
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[bucket];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, bucket, "no heap for placed buffers: buffers of this kind are committed from now on");
+        if pool.refused.is_none_or(|at| at.elapsed() >= REFUSED_RETRY) {
+            pool.refused = Some(std::time::Instant::now());
+            tracing::warn!(kind = kind as usize, bucket, "no heap for placed buffers: buffers of this kind are committed until one can be made");
         }
         return None;
     };
@@ -816,13 +823,13 @@ mod tests {
         };
 
         // Not tight and not over target: single empty heap is retained as spare.
-        let mut pool = Pool { heaps: vec![Some(make_heap(1))], refused: false };
+        let mut pool = Pool { heaps: vec![Some(make_heap(1))], refused: None };
         let drop_spare = should_drop_spare(true, true, false, vram_8g, false, false);
         assert!(pool.put_back(0, 0, size, drop_spare).is_none());
         assert!(pool.heaps[0].as_ref().is_some_and(Heap::empty));
 
         // Tight mode (`over_target=false`, `tight=true`) on 8 GB tuned non-Wine: released immediately.
-        let mut pool_tight = Pool { heaps: vec![Some(make_heap(2))], refused: false };
+        let mut pool_tight = Pool { heaps: vec![Some(make_heap(2))], refused: None };
         let drop_spare_tight = should_drop_spare(true, true, false, vram_8g, true, false);
         let released = pool_tight.put_back(0, 0, size, drop_spare_tight);
         assert_eq!(released.map(|h| h.heap), Some(2));
@@ -830,7 +837,7 @@ mod tests {
 
         // >= 10 GiB and Wine preserve the spare heap even when tight and over_target.
         for (wine, vram) in [(false, 12 * GIB), (true, vram_8g)] {
-            let mut pool_preserved = Pool { heaps: vec![Some(make_heap(3))], refused: false };
+            let mut pool_preserved = Pool { heaps: vec![Some(make_heap(3))], refused: None };
             let drop_preserved = should_drop_spare(true, true, wine, vram, true, true);
             assert!(pool_preserved.put_back(0, 0, size, drop_preserved).is_none());
             assert!(pool_preserved.heaps[0].as_ref().is_some_and(Heap::empty));
