@@ -1,6 +1,6 @@
 <div align="center">
 
-# RAGE Workshop (`v1.4.1`)
+# RAGE Workshop (`v1.5.0`)
 
 **🇬🇧 English** &nbsp;|&nbsp; **🇷🇺 [Русский (README.ru.md)](README.ru.md)**
 
@@ -32,13 +32,23 @@
 
 ---
 
+## Patch Notes (`v1.5.0`)
+
+**Fixed — Corrupted faces/textures (descriptor list fast path)**
+- **Removed the `stand` fast-return in the draw path**: a just-built optimization skipped re-reading descriptor records and the owed-work pass whenever stage counts hadn't moved, so tables rewritten in place by a new fill kept showing the previous fill's descriptors (black faces, smeared geometry). The walk again re-reads records, carries unchanged entries, and re-resolves changed ones.
+- **Texture stability verified in-game**: faces, skin and clothing now render correctly with shader replacements and all upscalers.
+
+---
+
+<details>
+<summary>Previous Release: v1.4.1</summary>
+
 ## Patch Notes (`v1.4.1`)
 
 **Fixed — Fast Cache Packing (`.pak` / `.idx`)**
 - **Incremental `O(delta)` `blobs.pak` append**: new post-session PSO blobs are appended to `blobs.pak` with a 4 MiB write buffer and only `blobs.idx` is atomically replaced instead of rewriting >1 GB from scratch every exit.
 - **Parallel read/validate & cleanup**: `pack-cache` validates new loose shader/pipeline entries across 4–12 threads, skips rewriting on `0` new entries (instant no-op), and cleans up already-packed loose files after atomic commit (`LARP_KEEP_LOOSE_CACHE=1` to keep).
 - **Single-pass launcher cache scan**: removed duplicate `WalkDir` traversal over 60k+ pipeline files in `get_cache_status_at` and skipped `pack-cache` when `loose == 0`.
-
 ---
 
 <details>
