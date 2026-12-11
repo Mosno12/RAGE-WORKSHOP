@@ -2802,16 +2802,25 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     if old == new {
         return 0..0;
     }
-    let Some(first) = old.iter().zip(new).position(|(a, b)| a != b) else {
-        return 0..0;
-    };
-    let tail = old[first + 1..]
-        .iter()
-        .rev()
-        .zip(new.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    first..new.len() - tail
+    // The ends are found in 8-word (32-byte) steps, then word by word: a block
+    // of 100-250 dwords with one changed word is mostly equal stretches.
+    let n = new.len();
+    let eq8 = |i: usize| old[i..i + 8] == new[i..i + 8];
+    let mut first = 0;
+    while first + 8 <= n && eq8(first) {
+        first += 8;
+    }
+    while first < n && old[first] == new[first] {
+        first += 1;
+    }
+    let mut last = n;
+    while last >= first + 8 && eq8(last - 8) {
+        last -= 8;
+    }
+    while last > first && old[last - 1] == new[last - 1] {
+        last -= 1;
+    }
+    first..last
 }
 #[cfg(test)]
 mod names_the_same_tests {
@@ -4001,7 +4010,9 @@ impl State {
             .iter()
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| h.index(handle).is_some())
+            // The range test is the index test without the division
+            // ([`crate::descriptor::Heap::end`]).
+            .find(|h| handle >= h.start && handle < h.end())
     }
 
     /// Brings the host list up to date for a draw; false if the draw cannot
