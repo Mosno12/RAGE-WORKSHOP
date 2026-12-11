@@ -1383,28 +1383,6 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
 }
 
-/// The footprint of subresource `sub` of a texture of description `d`, its
-/// rows, the bytes of a row with no padding, and its bytes.
-fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
-    let host = crate::host::host()?;
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
-    // SAFETY: outputs for one subresource.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            d,
-            sub,
-            1,
-            0,
-            Some(&mut footprint),
-            Some(&mut rows),
-            Some(&mut row_bytes),
-            Some(&mut bytes),
-        );
-    }
-    (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
-}
-
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
 /// lie in a buffer that holds the range's image from `offset`, `len` bytes:
 /// one slice of the buffer's size, those levels at their offsets in it (the
@@ -1501,7 +1479,7 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        let Some((mut f, rows, row_bytes, n)) = hosted.sub_footprint(sub) else {
             d.misplaced = true;
             continue;
         };

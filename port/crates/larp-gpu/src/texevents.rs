@@ -446,6 +446,10 @@ pub(crate) struct Hosted {
     sent: AtomicU64,
     /// Copies into it queued and not drained yet.
     queued: std::sync::atomic::AtomicU32,
+    /// The footprint of each subresource asked for: (the footprint with
+    /// offset 0, rows, row bytes, bytes); `None` where the device has none.
+    /// Asked once: a mip read asked it again for every piece.
+    sub_footprints: Mutex<BTreeMap<u32, Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)>>>,
     /// Its entry left the registry (released, or replaced by a later event
     /// at its address): a slot held for it is decided again ([`due`]). A
     /// mip handle's texture may be the entry of several handles at once, and
@@ -520,6 +524,7 @@ impl Hosted {
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
+            sub_footprints: Mutex::new(BTreeMap::new()),
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
@@ -556,6 +561,26 @@ impl Hosted {
     /// The host's description of it.
     pub(crate) fn desc(&self) -> &D3D12_RESOURCE_DESC {
         &self.desc
+    }
+
+    /// The footprint of subresource `sub` of its texture: the footprint (with
+    /// offset 0), the rows, the bytes of a row, the bytes. Asked of the device
+    /// once per subresource: a mip read asked it again for every piece.
+    pub(crate) fn sub_footprint(&self, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+        let mut cache = self.sub_footprints.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = cache.get(&sub) {
+            return *known;
+        }
+        let host = crate::host::host()?;
+        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
+        // SAFETY: outputs for one subresource of a live texture.
+        unsafe {
+            host.device.GetCopyableFootprints(&self.desc, sub, 1, 0, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes));
+        }
+        let out = (bytes != u64::MAX && bytes > 0).then_some((f, rows, row_bytes, bytes));
+        cache.insert(sub, out);
+        out
     }
 
     /// A drain moved it to the shader-read state, ahead of a submission
