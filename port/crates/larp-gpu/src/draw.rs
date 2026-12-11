@@ -3828,7 +3828,7 @@ impl State {
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
-        self.set_again(list);
+        self.set_again(list, false);
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -3838,11 +3838,14 @@ impl State {
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
         list.mark_gpu_work();
         self.vrs_post_upscale = true;
-        self.set_again(list);
+        self.set_again(list, true);
         self.vrs_list_state = (list.id(), crate::vrs::STATE_UNKNOWN);
     }
 
-    fn set_again(&mut self, list: &HostList) {
+    /// `left_by_other`: a pass of the layer's or a foreign one left targets of
+    /// its own bound, which none of ours replaces (the empty set); at a cut the
+    /// new list has none, so nothing is recorded.
+    fn set_again(&mut self, list: &HostList, left_by_other: bool) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3859,7 +3862,7 @@ impl State {
         }
         if self.targets_set {
             self.targets_viewed(list);
-        } else {
+        } else if left_by_other {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
@@ -4270,7 +4273,7 @@ impl State {
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
-            self.set_again(list);
+            self.set_again(list, true);
             self.vrs_list_state = (list.id(), crate::vrs::STATE_UNKNOWN);
         }
         if compute || crate::cardzones::draws_by_pipeline() {
