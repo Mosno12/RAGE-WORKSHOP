@@ -408,6 +408,13 @@ pub(crate) struct State {
     scissors: Vec<RECT>,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
     hud_scissors: Vec<RECT>,
+    /// What the host list was last given by a viewport or scissor set,
+    /// whichever caller: the title's state or a draw's override for the HUD
+    /// or the frontend's legacy projection. The overrides put the title's
+    /// back after the draw, so a run of them sets the same two values twice a
+    /// draw; compared here, each is set once.
+    host_viewports: Vec<D3D12_VIEWPORT>,
+    host_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -3061,6 +3068,8 @@ impl State {
             viewports,
             scissors,
             hud_scissors,
+            host_viewports,
+            host_scissors,
             blend,
             stencil,
             depth_bounds,
@@ -3128,6 +3137,8 @@ impl State {
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
+        host_viewports.reuse();
+        host_scissors.reuse();
         hud_scissors.reuse();
         *blend = None;
         *stencil = None;
@@ -3732,9 +3743,19 @@ impl State {
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        if self.cache_viewports(viewports) {
-            crate::draw::viewports(list, viewports);
+        self.cache_viewports(viewports);
+        self.emit_viewports(list, viewports);
+    }
+
+    /// Sets `viewports` on the host list unless it was the last thing given
+    /// to it, by any caller ([`State::host_viewports`]).
+    fn emit_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if viewports_eq(&self.host_viewports, viewports) {
+            return;
         }
+        crate::draw::viewports(list, viewports);
+        self.host_viewports.clear();
+        self.host_viewports.extend_from_slice(viewports);
     }
 
     fn cache_scissors(&mut self, rects: &[RECT]) -> bool {
@@ -3747,9 +3768,18 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if self.cache_scissors(rects) {
-            crate::draw::scissors(list, rects);
+        self.cache_scissors(rects);
+        self.emit_scissors(list, rects);
+    }
+
+    /// As [`State::emit_viewports`], for scissors.
+    fn emit_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if rects_eq(&self.host_scissors, rects) {
+            return;
         }
+        crate::draw::scissors(list, rects);
+        self.host_scissors.clear();
+        self.host_scissors.extend_from_slice(rects);
     }
 
     fn cache_blend_factor(&mut self, factor: Option<&[f32; 4]>) -> bool {
@@ -3850,6 +3880,8 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_targets_valid = false;
+        self.host_viewports.clear();
+        self.host_scissors.clear();
         self.vrs_target_size = (0, 0);
         self.vrs_list_state = (0, 0);
         self.seen_pipelines.clear();
@@ -3872,10 +3904,14 @@ impl State {
             emit_topology(list, self.topology);
         }
         if !self.viewports.is_empty() {
-            crate::draw::viewports(list, &self.viewports);
+            let viewports = std::mem::take(&mut self.viewports);
+            self.emit_viewports(list, &viewports);
+            self.viewports = viewports;
         }
         if !self.scissors.is_empty() {
-            crate::draw::scissors(list, &self.scissors);
+            let scissors = std::mem::take(&mut self.scissors);
+            self.emit_scissors(list, &scissors);
+            self.scissors = scissors;
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -7737,7 +7773,7 @@ impl State {
             let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
-                viewports(list, &[viewport]);
+                self.emit_viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
             {
@@ -7748,9 +7784,15 @@ impl State {
                 };
             }
             list.mark_gpu_work();
-            if hud.is_some() { scissors(list, &self.scissors); }
+            if hud.is_some() {
+                let scissors = std::mem::take(&mut self.scissors);
+                self.emit_scissors(list, &scissors);
+                self.scissors = scissors;
+            }
             if frontend.is_some() {
-                viewports(list, &self.viewports);
+                let viewports = std::mem::take(&mut self.viewports);
+                self.emit_viewports(list, &viewports);
+                self.viewports = viewports;
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -7796,7 +7838,9 @@ impl State {
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
     fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
         map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
-        scissors(list, &self.hud_scissors);
+        let hud = std::mem::take(&mut self.hud_scissors);
+        self.emit_scissors(list, &hud);
+        self.hud_scissors = hud;
     }
 
     fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
@@ -8046,7 +8090,7 @@ impl State {
             let hud = self.hud_viewport();
             if let Some(viewport) = hud {
                 self.set_hud_scissors(list, viewport);
-                viewports(list, &[viewport]);
+                self.emit_viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
             {
@@ -8058,8 +8102,12 @@ impl State {
             }
             list.mark_gpu_work();
             if hud.is_some() {
-                scissors(list, &self.scissors);
-                viewports(list, &self.viewports);
+                let scissors = std::mem::take(&mut self.scissors);
+                self.emit_scissors(list, &scissors);
+                self.scissors = scissors;
+                let viewports = std::mem::take(&mut self.viewports);
+                self.emit_viewports(list, &viewports);
+                self.viewports = viewports;
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
